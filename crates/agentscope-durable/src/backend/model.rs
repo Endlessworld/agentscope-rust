@@ -433,13 +433,6 @@ impl TurnData {
         }
     }
 
-    /// Tools whose effect has not been settled yet.
-    pub fn unsettled_tool(&self) -> bool {
-        self.tools
-            .values()
-            .any(|tool| !tool.result_state().concluded() && tool.attempted)
-    }
-
     pub fn any_unsettled_tool(&self) -> bool {
         self.tools
             .values()

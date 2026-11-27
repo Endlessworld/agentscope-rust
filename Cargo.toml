@@ -55,7 +55,6 @@ edition = "2021"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/Endlessworld/agentscope-rust"
-homepage = "https://github.com/Endlessworld/agentscope-rust"
 keywords = ["agent", "llm", "ai", "agentscope","harness"]
 categories = ["development-tools", "asynchronous"]
 rust-version = "1.89.0"

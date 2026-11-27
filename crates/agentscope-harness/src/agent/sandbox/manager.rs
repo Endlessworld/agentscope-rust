@@ -8,8 +8,8 @@ use super::context::SandboxContext;
 use super::guard::{SandboxExecutionGuard, SandboxGuard};
 use super::key::SandboxIsolationKey;
 use super::lease::SandboxLease;
-use super::state::{SandboxState, SandboxStateStore};
-use super::{Sandbox, SandboxClient, SandboxSnapshotSpec, WorkspaceSpec};
+use super::state::SandboxStateStore;
+use super::{Sandbox, SandboxClient, SandboxSnapshotSpec};
 
 /// Result of acquiring a sandbox from `SandboxManager`.
 #[derive(Debug)]
@@ -442,12 +442,10 @@ impl SandboxManager {
     }
 }
 
-use super::ExecResult;
-
 #[cfg(test)]
 mod tests {
-    use super::super::state::InMemorySandboxStateStore;
-    use super::super::{SandboxClientOptions, SandboxSnapshotSpec};
+    use super::super::state::{InMemorySandboxStateStore, SandboxState};
+    use super::super::{ExecResult, SandboxClientOptions, SandboxSnapshotSpec, WorkspaceSpec};
     use super::*;
     use std::sync::Arc;
 

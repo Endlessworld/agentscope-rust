@@ -68,10 +68,6 @@ pub(crate) fn count_control_read() {
     CONTROL_READS.fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn count_scope_parse() {
-    SCOPE_PARSES.fetch_add(1, Ordering::Relaxed);
-}
-
 pub(crate) fn count_scope_pick() {
     SCOPE_PICKS.fetch_add(1, Ordering::Relaxed);
 }

@@ -177,9 +177,17 @@ pub trait SubagentMaterializer: Send + Sync {
 }
 
 /// A live, exposed subagent session held by this gateway (fast same-node path).
+///
+/// A record carries its own identity (`subagent_id`, `agent_id`) so a cached session stays
+/// self-describing once it is handed out as a value — the same shape as [`SubagentRecord`],
+/// which is what `resolve_exposed` rebuilds it from. Nothing reads those two fields today,
+/// so they are explicitly allowed rather than removed: a revoke/telemetry path can report
+/// which agent a live session belongs to without a second registry lookup.
 #[derive(Clone)]
 struct ExposedSession {
+    #[allow(dead_code)]
     subagent_id: String,
+    #[allow(dead_code)]
     agent_id: String,
     session_id: String,
     agent: Arc<dyn GatewayAgent>,

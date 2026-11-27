@@ -7,6 +7,12 @@
 //!
 //! Reference SDK: `agent-client-protocol` 2.2 (crates.io; schema 1.9, protocol v1).
 
+// The `acp-v2` router wraps a handler graph that is already six `ChainedHandler` layers deep,
+// and proving the connect future is `Send` overruns the default recursion budget of 128
+// (`recursion_depth_exceeding_limit`, rust-lang/rust#159228). The budget is a compile-time
+// parameter only: no runtime effect and no change to codegen.
+#![recursion_limit = "256"]
+
 pub mod coding_agent;
 pub mod config;
 #[cfg(feature = "durable")]

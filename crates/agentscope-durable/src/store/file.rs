@@ -202,14 +202,6 @@ impl Drop for HeldLock<'_> {
 /// The lock path of the readiness index, or of any other store-wide lock.
 const WORK_INDEX_LOCK: &str = "\u{1}work-index";
 
-/// How big a document must be for the legacy roll-out pass to be worth its walk.
-///
-/// The pass serializes every value of the document once to find the ones still inline. Below this
-/// size a rewrite is cheap enough that moving a few kilobytes out of line is not worth a pass;
-/// above it the pass is paid for once and the document cannot come back, because every new
-/// payload is stored out of line.
-const ROLL_OUT_BYTES: u64 = 1 << 20;
-
 /// How large a scope's append-only tail may grow before it is folded into the document.
 ///
 /// Every commit since the last fold lands in the tail as one line, so a session that writes a few
@@ -847,8 +839,8 @@ impl FileStore {
     ///
     /// New writes always externalize, so anything still inline is legacy, and a document only has
     /// legacy payloads until this pass has seen it once. Re-serializing every value to measure it
-    /// is a walk over the whole document, which is only worth paying above [`ROLL_OUT_BYTES`] —
-    /// below that a rewrite is cheap and the pass would cost more than the bytes it frees. The
+    /// is a walk over the whole document, which is only worth paying on a document of a megabyte
+    /// or more — below that a rewrite is cheap and the pass would cost more than it frees. The
     /// memo is per process and per scope: after the pass the document cannot go back to holding a
     /// large payload, so a second pass could not find one.
     fn roll_out(&self, scope: &str, committed: &mut RawDocument) -> Result<()> {
@@ -3106,6 +3098,12 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    /// How big a document must be for the legacy roll-out pass to be worth its walk.
+    ///
+    /// Only the legacy fixture below asserts against it, which is why it lives here: no
+    /// production path compares a document size against it.
+    const ROLL_OUT_BYTES: u64 = 1 << 20;
 
     #[test]
     fn only_the_windows_sharing_answers_are_retried() {

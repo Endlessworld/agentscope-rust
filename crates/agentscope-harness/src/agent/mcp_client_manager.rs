@@ -4,7 +4,6 @@
 //! client creation, connection, disconnection, and tool discovery.
 
 use agentscope_core::error::{Error, Result};
-use rust_mcp_sdk::error::SdkResult;
 use rust_mcp_sdk::mcp_client::{client_runtime, ClientHandler, McpClientOptions};
 use rust_mcp_sdk::schema::{
     ClientCapabilities, Implementation, InitializeRequestParams, LATEST_PROTOCOL_VERSION,
@@ -828,6 +827,7 @@ pub fn plan_transport(config: &McpServerConfig) -> Result<PlannedTransport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_mcp_sdk::error::SdkResult;
 
     #[test]
     fn sse_url_routing() {

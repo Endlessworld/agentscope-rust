@@ -1000,16 +1000,6 @@ impl ReActAgent {
         self.session_key(&crate::agent::RuntimeContext::new())
     }
 
-    /// Builds the (middleware-wrapped) event stream for a single agent invocation,
-    /// together with a slot the core loop writes its final result into.
-    fn run_stream(
-        &self,
-        messages: Vec<Msg>,
-        response_format: Option<ResponseFormat>,
-    ) -> (EventStream, Arc<Mutex<Option<Result<Msg>>>>) {
-        self.run_stream_with_extensions(messages, response_format, Default::default())
-    }
-
     /// Runs one invocation, merging `extensions` into the call-scoped context.
     ///
     /// This is the seam a session scheduler uses to attach per-run services (session
@@ -3023,20 +3013,6 @@ fn emit_delta(
     if let Some(tx) = delta_tx {
         let _ = tx.unbounded_send(Ok(ev));
     }
-}
-
-/// Builds an agent event carrying tool-call metadata fields.
-fn tool_event(event_type: AgentEventType, tool_call_id: &str, tool_name: &str) -> AgentEvent {
-    let mut fields = JsonMap::new();
-    fields.insert(
-        "tool_call_id".to_string(),
-        serde_json::Value::String(tool_call_id.to_string()),
-    );
-    fields.insert(
-        "tool_name".to_string(),
-        serde_json::Value::String(tool_name.to_string()),
-    );
-    AgentEvent::with_fields(event_type, fields)
 }
 
 /// Emits a ToolResultStart event through the delta_tx channel.
