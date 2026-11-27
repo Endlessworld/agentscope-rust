@@ -545,11 +545,7 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
                 toolkit.clone(),
                 agentscope_extensions_script::ScriptLimits::default(),
             )
-            .with_denied_tools([
-                "run_script",
-                "propose_skill",
-                "skill_manage",
-            ]),
+            .with_denied_tools(["run_script", "propose_skill", "skill_manage"]),
         );
         toolkit.register_tool(Arc::new(agentscope_extensions_script::RunScriptTool::new(
             engine,

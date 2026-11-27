@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use agent_client_protocol::v2::schema as v2;
-use agent_client_protocol::{Client, v2::ConnectionTo};
+use agent_client_protocol::{v2::ConnectionTo, Client};
 use tokio::sync::broadcast;
 
 /// Backlog per session. Same spirit as the desktop bridge: a client that falls behind loses
@@ -42,7 +42,7 @@ fn lock() -> MutexGuard<'static, HashMap<String, broadcast::Sender<Frame>>> {
 /// No attached connection means the frame is dropped: output from a turn nobody is watching
 /// must not pile up in memory while the client reloads.
 pub(crate) fn publish(frame: Frame) {
-    let key = frame.0.0.clone();
+    let key = frame.0 .0.clone();
     publish_routed(&key, frame);
 }
 

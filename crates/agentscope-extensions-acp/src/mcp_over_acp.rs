@@ -17,9 +17,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use agent_client_protocol::v1::schema::{
-    McpServerAcpId, MessageMcpRequest, MessageMcpResponse,
-};
+use agent_client_protocol::v1::schema::{McpServerAcpId, MessageMcpRequest, MessageMcpResponse};
 #[cfg(feature = "acp-v2")]
 use agent_client_protocol::v2::{schema as v2_schema, ConnectionTo as V2ConnectionTo};
 use agent_client_protocol::{v1::ConnectionTo, Client};

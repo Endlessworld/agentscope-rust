@@ -94,7 +94,11 @@ impl RootsDeclaration {
         match origin {
             RootOrigin::Client => {
                 let key = path_key(&path);
-                if self.clients.iter().any(|root| path_key(&root.path.to_string_lossy()) == key) {
+                if self
+                    .clients
+                    .iter()
+                    .any(|root| path_key(&root.path.to_string_lossy()) == key)
+                {
                     return;
                 }
                 self.clients.push(ClientRoot {
@@ -194,7 +198,10 @@ pub fn boundary_note(cwd: &Path, client_roots: &[ClientRoot]) -> Option<String> 
     ));
     note.push_str("- 客户端目录（另一台设备，必须用下列工具访问，参数写客户端绝对路径）：\n");
     for root in client_roots {
-        let tools = root.tools.as_deref().unwrap_or("client_fs_* / client_execute");
+        let tools = root
+            .tools
+            .as_deref()
+            .unwrap_or("client_fs_* / client_execute");
         match root.label.as_deref() {
             Some(label) if !label.trim().is_empty() => note.push_str(&format!(
                 "  - {}（{}）-> 用 {}、client_execute\n",
@@ -223,7 +230,11 @@ fn non_empty(value: Option<String>) -> Option<String> {
 fn path_key(raw: &str) -> String {
     let trimmed = raw.trim();
     let without_tail = trimmed.trim_end_matches(['/', '\\']);
-    let base = if without_tail.is_empty() { trimmed } else { without_tail };
+    let base = if without_tail.is_empty() {
+        trimmed
+    } else {
+        without_tail
+    };
     if cfg!(windows) {
         base.to_lowercase()
     } else {
@@ -251,10 +262,7 @@ mod tests {
                 {"path": "D:/work/proj", "origin": "client", "label": "本机", "tools": "animus-client-fs", "platform": "windows"}
             ]
         }))));
-        let paths = vec![
-            PathBuf::from("/srv/shared"),
-            PathBuf::from("D:/work/proj"),
-        ];
+        let paths = vec![PathBuf::from("/srv/shared"), PathBuf::from("D:/work/proj")];
         let (server, clients) = declaration.split(&paths);
         assert_eq!(server, vec![PathBuf::from("/srv/shared")]);
         assert_eq!(clients.len(), 1);
@@ -315,8 +323,9 @@ mod tests {
             tools: None,
             platform: None,
         }];
-        let merged = with_boundary_note(Some("keep it short".to_string()), Path::new("/srv"), &roots)
-            .expect("merged prompt");
+        let merged =
+            with_boundary_note(Some("keep it short".to_string()), Path::new("/srv"), &roots)
+                .expect("merged prompt");
         assert!(merged.starts_with("keep it short"));
         assert!(merged.contains("D:/work/proj"));
     }

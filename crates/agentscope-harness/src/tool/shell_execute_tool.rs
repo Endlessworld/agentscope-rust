@@ -449,8 +449,14 @@ mod tests {
 
     #[test]
     fn plain_command_output_is_untouched() {
-        let block =
-            format_execute_output(0, "hello\nworld", false, false, false, &CompactConfig::default());
+        let block = format_execute_output(
+            0,
+            "hello\nworld",
+            false,
+            false,
+            false,
+            &CompactConfig::default(),
+        );
         let text = block
             .output
             .iter()
@@ -471,7 +477,8 @@ mod tests {
     fn a_successful_run_carries_shell_execution_details() {
         use agentscope_core::message::{ToolExecutionDetails, ToolExecutionOutcome};
 
-        let block = format_execute_output(0, "hello", false, false, false, &CompactConfig::disabled());
+        let block =
+            format_execute_output(0, "hello", false, false, false, &CompactConfig::disabled());
         let details = block.execution_details().expect("shell execution details");
         assert_eq!(details.kind, "shell");
         assert_eq!(details.outcome, ToolExecutionOutcome::Succeeded);
@@ -491,7 +498,8 @@ mod tests {
     fn a_nonzero_exit_code_is_a_failed_execution() {
         use agentscope_core::message::ToolExecutionOutcome;
 
-        let block = format_execute_output(2, "boom", true, false, false, &CompactConfig::disabled());
+        let block =
+            format_execute_output(2, "boom", true, false, false, &CompactConfig::disabled());
         let details = block.execution_details().expect("shell execution details");
         assert_eq!(details.kind, "shell");
         assert_eq!(details.outcome, ToolExecutionOutcome::Failed);

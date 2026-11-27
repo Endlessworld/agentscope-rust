@@ -45,7 +45,7 @@ struct Entry {
 #[derive(Default)]
 pub struct ProcessRegistry {
     entries: Mutex<HashMap<String, Entry>>,
-    events: Mutex<Option<Arc<dyn ProcessEvents>>> ,
+    events: Mutex<Option<Arc<dyn ProcessEvents>>>,
 }
 
 impl ProcessRegistry {
@@ -207,10 +207,10 @@ mod tests {
         }
 
         fn output(&self, key: &str, bytes: &[u8]) {
-            self.seen.lock().unwrap().push(format!(
-                "output {key} {}",
-                String::from_utf8_lossy(bytes)
-            ));
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("output {key} {}", String::from_utf8_lossy(bytes)));
         }
 
         fn exited(&self, key: &str, exit_code: i32) {

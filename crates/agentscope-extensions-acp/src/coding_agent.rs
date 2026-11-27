@@ -1849,7 +1849,8 @@ impl AcpCodingAgent {
         // that does not ask for v2, so the existing wire behaviour is untouched.
         #[cfg(feature = "acp-v2")]
         let handlers = DynConnectTo::new(
-            Agent.protocol_router()
+            Agent
+                .protocol_router()
                 .with_v1(handlers)
                 .with_v2(super::v2::handlers(Arc::clone(&agent))),
         );
@@ -2458,7 +2459,9 @@ pub(crate) async fn handle_ext_fs_list<P: agent_client_protocol::Protocol>(
         .map(str::trim)
         .filter(|path| !path.is_empty());
     let result = match requested {
-        Some(raw) => crate::ext::list_directories(std::path::Path::new(raw), &roots, req.params.limit),
+        Some(raw) => {
+            crate::ext::list_directories(std::path::Path::new(raw), &roots, req.params.limit)
+        }
         None => Ok(crate::ext::roots_listing(&roots)),
     };
     match result {
@@ -2467,7 +2470,6 @@ pub(crate) async fn handle_ext_fs_list<P: agent_client_protocol::Protocol>(
             .respond_with_error(agent_client_protocol::Error::invalid_params().data(message)),
     }
 }
-
 
 #[cfg(test)]
 mod tests {

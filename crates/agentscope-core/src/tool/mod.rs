@@ -39,10 +39,10 @@ pub use group::{ToolGroup, ToolGroupBuilder, ToolGroupManager, ToolGroupScope};
 pub use interceptor::{InterceptorFuture, InterceptorNext, ToolCallInterceptor, ToolInvocation};
 pub use mcp::{McpAsyncHandler, McpTool};
 pub use meta::ToolCallParamBuilder;
+pub use meta::{ExtendedModel, MetaToolFactory, SimpleExtendedModel, ToolCallParam};
 pub use process_registry::{
     ProcessEvents, ProcessGuard, ProcessRegistry, PROCESS_REGISTRY_CONTEXT_KEY,
 };
-pub use meta::{ExtendedModel, MetaToolFactory, SimpleExtendedModel, ToolCallParam};
 pub use registration::ToolRegistration;
 pub use requirement::RequirementProposeTool;
 pub use result::{DefaultToolResultConverter, ToolResultConverter, ToolResultMessageBuilder};

@@ -3820,9 +3820,7 @@ fn tool_execution_context(
 }
 
 /// The session process registry carried by the runtime context, if any.
-fn run_processes(
-    ctx: &crate::agent::RuntimeContext,
-) -> Option<Arc<crate::tool::ProcessRegistry>> {
+fn run_processes(ctx: &crate::agent::RuntimeContext) -> Option<Arc<crate::tool::ProcessRegistry>> {
     ctx.extension::<crate::tool::ProcessRegistry>(crate::tool::PROCESS_REGISTRY_CONTEXT_KEY)
 }
 

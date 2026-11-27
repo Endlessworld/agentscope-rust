@@ -10,9 +10,7 @@ mod common;
 use common::prompt;
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::v1::schema::{
-    SessionId, SessionNotification, StopReason,
-};
+use agent_client_protocol::v1::schema::{SessionId, SessionNotification, StopReason};
 use agentscope_core::message::{ContentBlock as CoreBlock, Msg, TextBlock};
 use agentscope_core::model::{ChatResponse, GenerateOptions, Model, ToolSchema};
 use agentscope_extensions_acp::AcpAgentSession;

@@ -448,7 +448,6 @@ impl SandboxBackedFilesystem {
                     timed_out: true,
                     cancelled: false,
                 });
-
             }
         };
 
@@ -1152,7 +1151,12 @@ mod tests {
         let sent = chunks.lock().unwrap();
         assert_eq!(sent.concat(), expected, "no byte may be lost or reordered");
         assert!(!sent.is_empty(), "no output was forwarded");
-        assert!(sent.len() <= 8, "expected batched chunks, got {} sizes {:?}", sent.len(), sent.iter().map(|c| c.len()).collect::<Vec<_>>());
+        assert!(
+            sent.len() <= 8,
+            "expected batched chunks, got {} sizes {:?}",
+            sent.len(),
+            sent.iter().map(|c| c.len()).collect::<Vec<_>>()
+        );
     }
 
     /// 不足一批的输出最多压 50ms：交互式命令打印提示后不会一直不显示。

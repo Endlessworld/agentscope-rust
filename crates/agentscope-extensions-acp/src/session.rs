@@ -2603,11 +2603,7 @@ pub struct AcpAgentSession {
     subagent_sink: Arc<
         Mutex<
             Option<
-                Arc<
-                    dyn Fn(agent_client_protocol::v1::schema::SessionNotification)
-                        + Send
-                        + Sync,
-                >,
+                Arc<dyn Fn(agent_client_protocol::v1::schema::SessionNotification) + Send + Sync>,
             >,
         >,
     >,

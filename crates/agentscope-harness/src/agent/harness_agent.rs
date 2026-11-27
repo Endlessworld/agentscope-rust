@@ -993,11 +993,7 @@ fn recording_policy_for(record_model_requests: bool) -> agentscope_core::journal
 }
 
 /// Roots the default local filesystems accept: workspace + cwd + the client's roots.
-fn default_tool_roots(
-    workspace: &PathBuf,
-    cwd: &PathBuf,
-    extra: &[PathBuf],
-) -> Vec<PathBuf> {
+fn default_tool_roots(workspace: &PathBuf, cwd: &PathBuf, extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = vec![workspace.clone(), cwd.clone()];
     roots.extend(extra.iter().cloned());
     roots
@@ -1312,10 +1308,7 @@ impl Default for HarnessAgentBuilder {
 impl HarnessAgentBuilder {
     /// Wires the session process registry: shell commands register their child process so
     /// a client cancel can kill it and its output can be streamed.
-    pub fn processes(
-        mut self,
-        processes: Arc<agentscope_core::tool::ProcessRegistry>,
-    ) -> Self {
+    pub fn processes(mut self, processes: Arc<agentscope_core::tool::ProcessRegistry>) -> Self {
         self.processes = Some(processes);
         self
     }
@@ -1410,10 +1403,7 @@ impl HarnessAgentBuilder {
     /// Widens the default local filesystems with absolute roots beyond `cwd` and the
     /// workspace (ACP `additionalDirectories`). Only existing directories are added, and an
     /// explicit [`Self::filesystem`] keeps full control of its own roots.
-    pub fn additional_project_roots(
-        mut self,
-        roots: impl IntoIterator<Item = PathBuf>,
-    ) -> Self {
+    pub fn additional_project_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
         self.additional_project_roots = roots.into_iter().collect();
         self
     }
