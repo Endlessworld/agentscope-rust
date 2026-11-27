@@ -145,6 +145,13 @@ tokio-postgres = "0.7"
 mongodb = "3"
 redis = { version = "1.7", default-features = false, features = ["script", "tokio-comp", "connection-manager"] }
 
+# 开发/测试 profile：只生成行号级调试信息（debug = 1），不生成局部变量/类型信息。
+# 原因：MSVC 下 `.pdb` 是链接时间与磁盘的绝对大头（本仓单个测试二进制的 `.pdb` 曾达
+# 1.1GB，target/debug 下 acp 测试产物合计 21GB）。debug = 1 仍保留 backtrace 的
+# 文件:行号，测试失败定位不受影响；需要完整调试信息时临时改回 debug = 2。
+[profile.dev]
+debug = 1
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
