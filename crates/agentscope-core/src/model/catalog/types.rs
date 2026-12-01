@@ -322,6 +322,32 @@ impl CatalogSnapshot {
         self.entries.get(key)
     }
 
+    /// Union of `input_modalities` over every entry whose model id matches `model_id`.
+    ///
+    /// A local gateway namespaces the models it resells (`vendor/model`) and the same id is often
+    /// resold by many catalog providers, so a provider-exact lookup can legitimately find nothing
+    /// while the id itself is well known. Callers that only need media capabilities use this
+    /// instead of reading "no entry" as "text only": leading `/`-separated segments are dropped
+    /// in turn and the first id with entries wins. `None` means the catalog knows no entry at all.
+    pub fn modalities_by_model_id(&self, model_id: &str) -> Option<ModalitySet> {
+        let mut id = model_id.trim();
+        loop {
+            if let Some(candidates) = self.by_bare.get(&id.to_ascii_lowercase()) {
+                let mut modalities = ModalitySet::new();
+                for candidate in candidates {
+                    modalities.extend(candidate.input_modalities.iter().cloned());
+                }
+                if !modalities.is_empty() {
+                    return Some(modalities);
+                }
+            }
+            match id.split_once('/') {
+                Some((_, rest)) if !rest.is_empty() => id = rest,
+                _ => return None,
+            }
+        }
+    }
+
     /// Returns all providers whose API host matches `base_url`.
     pub fn providers_for_host(&self, base_url: &str) -> Vec<&str> {
         let Some(host) = host_of(base_url) else {

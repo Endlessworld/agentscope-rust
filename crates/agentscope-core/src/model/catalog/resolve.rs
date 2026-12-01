@@ -43,7 +43,7 @@ pub fn resolve(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>) -> Reso
     }
 
     let provider_candidates = provider_candidates(snapshot, request);
-    let bare = strip_provider_prefix(raw, request.provider_key);
+    let bare = strip_namespace(raw, request.provider_key, snapshot);
     let bare_lower = bare.to_ascii_lowercase();
     let raw_lower = raw.to_ascii_lowercase();
 
@@ -290,6 +290,29 @@ fn strip_provider_prefix<'a>(model_id: &'a str, provider_key: Option<&str>) -> &
     }
 }
 
+/// Strips the local provider key, then a leading segment that names a catalog provider.
+///
+/// A gateway namespaces the models it resells (`opencode-go/gemini-4-argon`), and that segment is
+/// not the local provider key, so the id kept its namespace and never matched an entry. Only a
+/// segment the catalog actually knows is stripped: a private namespace (`workbuddy/kimi-k3`)
+/// stays part of the id rather than being guessed away.
+fn strip_namespace<'a>(
+    model_id: &'a str,
+    provider_key: Option<&str>,
+    snapshot: &CatalogSnapshot,
+) -> &'a str {
+    let stripped = strip_provider_prefix(model_id, provider_key);
+    if stripped.len() != model_id.len() {
+        return stripped;
+    }
+    match stripped.split_once('/') {
+        Some((prefix, rest)) if !rest.is_empty() && snapshot.by_provider.contains_key(prefix) => {
+            rest
+        }
+        _ => stripped,
+    }
+}
+
 /// Returns `(normalized_id, stripped_free)`.
 fn normalize_for_match(model_id: &str, provider_key: Option<&str>) -> (String, bool) {
     let mut id = strip_provider_prefix(model_id, provider_key).to_ascii_lowercase();
@@ -469,6 +492,86 @@ mod tests {
         );
         let result = resolve(&snapshot, &ResolveRequest::new("nemotron-3-ultra-free"));
         assert_eq!(result.kind, MatchKind::PrefixConsensus);
+    }
+
+    #[test]
+    fn a_gateway_namespace_resolves_by_model_id() {
+        // A gateway namespaces the models it resells; the segment is not the local provider key, so
+        // the id kept its namespace and never reached an entry.
+        let snapshot = snapshot_from(
+            r#"{
+                "opencode-go/gemini-4-argon": {
+                    "limit": {"context": 1048576},
+                    "modalities": {"input": ["text", "image"]}
+                }
+            }"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("Gateway"),
+            model_id: "opencode-go/gemini-4-argon",
+            base_url: Some("http://127.0.0.1:3425/v1"),
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        assert_eq!(result.kind, MatchKind::ExactProvider);
+        let descriptor = result.descriptor.expect("namespace prefix resolved");
+        assert_eq!(descriptor.key, "opencode-go/gemini-4-argon");
+        assert!(descriptor.input_modalities.contains("image"));
+    }
+
+    #[test]
+    fn a_private_namespace_is_not_guessed_away() {
+        // `workbuddy` is not a catalog provider: stripping it would invent a match.
+        let snapshot = snapshot_from(r#"{"p/kimi-k3": {"limit": {"context": 1000}}}"#, None);
+        let request = ResolveRequest {
+            provider_key: Some("Gateway"),
+            model_id: "workbuddy/kimi-k3",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        assert_eq!(result.kind, MatchKind::Default);
+        assert!(result.descriptor.is_none());
+    }
+
+    #[test]
+    fn modalities_by_model_id_is_the_union_of_same_id_entries() {
+        let snapshot = snapshot_from(
+            r#"{
+                "p/vision-model": {
+                    "limit": {"context": 1000},
+                    "modalities": {"input": ["text", "image"]}
+                },
+                "q/vision-model": {
+                    "limit": {"context": 2000},
+                    "modalities": {"input": ["text"]}
+                },
+                "p/text-model": {
+                    "limit": {"context": 3000},
+                    "modalities": {"input": ["text"]}
+                }
+            }"#,
+            None,
+        );
+        // Every provider that sells the id is considered: one of them accepts images.
+        let modalities = snapshot
+            .modalities_by_model_id("vision-model")
+            .expect("known model id");
+        assert!(modalities.contains("image"));
+        // A gateway namespace is dropped until an id with entries is found.
+        assert!(snapshot
+            .modalities_by_model_id("workbuddy/vision-model")
+            .is_some_and(|modalities| modalities.contains("image")));
+        // Models every entry agrees are text-only stay text-only.
+        assert!(!snapshot
+            .modalities_by_model_id("text-model")
+            .expect("known model id")
+            .contains("image"));
+        // Nothing known is `None`, never "text only".
+        assert!(snapshot
+            .modalities_by_model_id("workbuddy/never-heard-of-it")
+            .is_none());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelect, SessionConfigSelectGroup, SessionConfigSelectOption,
     SessionConfigSelectOptions, SessionConfigValueId,
 };
-use agentscope_core::model::catalog::{ModelCatalog, ModelDescriptor, ResolveRequest};
+use agentscope_core::model::catalog::{ModalitySet, ModelCatalog, ModelDescriptor, ResolveRequest};
 use agentscope_core::{PermissionBehavior, PermissionContextState, PermissionMode, PermissionRule};
 
 /// Mode id for the read-only exploration/planning mode.
@@ -354,11 +354,35 @@ pub(crate) fn resolve_choice(choice: &ModelChoice) -> Option<std::sync::Arc<Mode
 /// `initialize` only needs this boolean, and answering it with [`resolve_choice`] forces the whole
 /// ~15 MB model table to be parsed. Hosts therefore compute it while the table is already resident
 /// (startup, each refresh) and cache it — see `AcpCodingAgent::image_support`.
+///
+/// A model the catalog cannot place counts as "may accept": the per-turn gate lets such a model
+/// through, so answering `false` here would hide the attach button for the one model that is only
+/// reachable through a private gateway alias — the same mistake in a different place.
 pub(crate) fn image_support(models: &[ModelChoice]) -> bool {
-    models
-        .iter()
-        .filter_map(resolve_choice)
-        .any(|descriptor| descriptor.input_modalities.contains("image"))
+    models.iter().any(|choice| {
+        choice_modalities(choice).is_none_or(|modalities| modalities.contains("image"))
+    })
+}
+
+/// Input modalities the catalog attributes to `choice`.
+///
+/// The provider-exact entry wins; when the provider cannot be identified (a local gateway, a
+/// self-hosted alias), the union over entries that share the model id stands in. `None` means the
+/// catalog knows nothing — which must not be read as "text only".
+fn choice_modalities(choice: &ModelChoice) -> Option<ModalitySet> {
+    resolve_choice(choice)
+        .map(|descriptor| descriptor.input_modalities.clone())
+        .or_else(|| ModelCatalog::global().input_modalities_by_model_id(&choice.id))
+}
+
+/// Media the catalog reports for `model_id` on this agent's model list.
+///
+/// The per-turn media gate has the selected id but not its [`ModelChoice`], so the lookup is by id.
+pub(crate) fn input_modalities_for(models: &[ModelChoice], model_id: &str) -> Option<ModalitySet> {
+    match models.iter().find(|choice| choice.id == model_id) {
+        Some(choice) => choice_modalities(choice),
+        None => ModelCatalog::global().input_modalities_by_model_id(model_id),
+    }
 }
 
 fn model_description(descriptor: &ModelDescriptor) -> String {
@@ -629,6 +653,21 @@ mod tests {
             thought.category,
             Some(SessionConfigOptionCategory::ThoughtLevel)
         );
+    }
+
+    #[test]
+    fn an_unknown_model_counts_as_maybe_vision_in_the_advertisement() {
+        // The per-turn gate lets an unknown model through, so advertising `false` here would hide
+        // the attach button for a vision model that is only reachable through a gateway alias.
+        let unknown = vec![ModelChoice {
+            id: "workbuddy/never-heard-of-it".into(),
+            name: "workbuddy/never-heard-of-it".into(),
+            provider: Some("Gateway".into()),
+            ..Default::default()
+        }];
+        assert!(image_support(&unknown));
+        // No models at all is still "nothing to advertise".
+        assert!(!image_support(&[]));
     }
 
     #[test]

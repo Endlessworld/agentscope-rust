@@ -25,7 +25,7 @@ use agentscope_core::event::{AgentEvent, AgentEventType, ConfirmResult};
 #[cfg(feature = "durable")]
 use agentscope_core::journal::{ThreadJournal, UncertaintyTracker};
 use agentscope_core::message::{ChatUsage, Msg, ToolUseBlock};
-use agentscope_core::model::catalog::ModelDescriptor;
+use agentscope_core::model::catalog::{ModalitySet, ModelDescriptor};
 use agentscope_core::model::{GenerateOptions, DEFAULT_CONTEXT_WINDOW};
 use agentscope_core::permission::{PermissionBehavior, PermissionRule};
 use agentscope_core::ConfirmHandler;
@@ -661,18 +661,60 @@ enum TurnInput {
 struct SelectedDescriptor {
     resolved: bool,
     descriptor: Option<Arc<ModelDescriptor>>,
+    /// Media capabilities, resolved here so a turn never has to ask the catalog again.
+    input: InputModalities,
 }
 
 impl SelectedDescriptor {
     /// Resolves `model` against the model list, so the answer needs no catalog lookup afterwards.
     fn resolve(models: &[ModelChoice], model: &str) -> Self {
+        let descriptor = models
+            .iter()
+            .find(|choice| choice.id == model)
+            .and_then(super::config::resolve_choice);
+        let input = InputModalities::new(models, model, descriptor.as_deref());
         Self {
             resolved: true,
-            descriptor: models
-                .iter()
-                .find(|choice| choice.id == model)
-                .and_then(super::config::resolve_choice),
+            descriptor,
+            input,
         }
+    }
+}
+
+/// What the catalog says about a model's input media.
+///
+/// `set` is `None` when nothing is known, and nothing known is **not** "text only": reading it
+/// that way rejected every image sent to a model that is merely absent from the catalog (a private
+/// gateway alias, a self-hosted endpoint), even when the model is vision-capable.
+#[derive(Clone, Default)]
+struct InputModalities {
+    /// `input_modalities` of the resolved descriptor, else the union over entries with the same id.
+    set: Option<ModalitySet>,
+    /// `attachment` flag of a resolved descriptor (PDF and arbitrary files).
+    attachment: Option<bool>,
+}
+
+impl InputModalities {
+    fn new(models: &[ModelChoice], model: &str, descriptor: Option<&ModelDescriptor>) -> Self {
+        let set = match descriptor {
+            Some(descriptor) => Some(descriptor.input_modalities.clone()),
+            None => super::config::input_modalities_for(models, model),
+        };
+        Self {
+            set,
+            attachment: descriptor.map(|descriptor| descriptor.attachment),
+        }
+    }
+
+    /// The model takes `modality`. An unknown model gets the benefit of the doubt: the provider is
+    /// then the only authority, and its own error is more truthful than a guess made here.
+    fn accepts(&self, modality: &str) -> bool {
+        self.set.as_ref().is_none_or(|set| set.contains(modality))
+    }
+
+    /// The model takes PDF / file attachments.
+    fn allows_attachment(&self) -> bool {
+        self.attachment.unwrap_or_else(|| self.accepts("pdf"))
     }
 }
 
@@ -3426,7 +3468,7 @@ impl AcpAgentSession {
         content: Vec<ContentBlock>,
         request_id: &str,
     ) -> std::result::Result<(String, u32), String> {
-        let message = Self::convert_prompt_blocks(content, self.selected_descriptor().as_deref())?;
+        let message = Self::convert_prompt_blocks(content, &self.selected_input())?;
         let runtime = self.durable_store()?.open_runtime().await?;
         // The recorder refuses to open a journal that still holds a dispatch without a result;
         // admitting a turn below writes one.
@@ -4393,6 +4435,16 @@ impl AcpAgentSession {
     /// A session that was built without the eager resolve resolves here once and remembers the
     /// answer, including "the catalog has nothing for this model".
     pub fn selected_descriptor(&self) -> Option<Arc<ModelDescriptor>> {
+        self.selected().descriptor
+    }
+
+    /// Media the selected model accepts; see [`InputModalities`].
+    fn selected_input(&self) -> InputModalities {
+        self.selected().input
+    }
+
+    /// The cached answer for the selected model, resolving it once on first use.
+    fn selected(&self) -> SelectedDescriptor {
         let mut slot = self
             .descriptor
             .lock()
@@ -4406,7 +4458,7 @@ impl AcpAgentSession {
                 .clone();
             *slot = SelectedDescriptor::resolve(&self.models, &model);
         }
-        slot.descriptor.clone()
+        slot.clone()
     }
 
     /// Whether the descriptor question for the selected model has been answered.
@@ -4975,7 +5027,7 @@ impl AcpAgentSession {
     /// before any model call is made.
     fn convert_prompt_blocks(
         content: Vec<ContentBlock>,
-        descriptor: Option<&agentscope_core::model::catalog::ModelDescriptor>,
+        input: &InputModalities,
     ) -> std::result::Result<Msg, String> {
         use agentscope_core::message::{
             AudioBlock, Base64Source, DataBlock, ImageBlock, Source, TextBlock,
@@ -4985,12 +5037,8 @@ impl AcpAgentSession {
         const MAX_IMAGES: usize = 8;
         const MAX_TOTAL_BYTES: usize = 30 * 1024 * 1024;
 
-        let accepts_image = descriptor
-            .map(|descriptor| descriptor.input_modalities.contains("image"))
-            .unwrap_or(false);
-        let accepts_audio = descriptor
-            .map(|descriptor| descriptor.input_modalities.contains("audio"))
-            .unwrap_or(false);
+        let accepts_image = input.accepts("image");
+        let accepts_audio = input.accepts("audio");
 
         let mut blocks: Vec<agentscope_core::message::ContentBlock> = Vec::new();
         let mut image_count = 0usize;
@@ -5076,10 +5124,7 @@ impl AcpAgentSession {
                                 ))),
                             ));
                         } else if mime == "application/pdf" {
-                            if !descriptor
-                                .map(|descriptor| descriptor.attachment)
-                                .unwrap_or(false)
-                            {
+                            if !input.allows_attachment() {
                                 return Err(
                                     "the selected model does not accept PDF attachments".to_string(),
                                 );
@@ -5216,10 +5261,10 @@ impl AcpAgentSession {
         // Convert ACP content blocks into a core user message; unsupported media is
         // rejected before any model call so the client gets a readable reason. A wakeup turn
         // carries no user message at all — the middlewares inject the pending context.
-        let descriptor = self.selected_descriptor();
+        let input_modalities = self.selected_input();
         let message = match input {
             TurnInput::Prompt(content) => {
-                match Self::convert_prompt_blocks(content, descriptor.as_deref()) {
+                match Self::convert_prompt_blocks(content, &input_modalities) {
                     Ok(message) => Some(message),
                     Err(error) => {
                         emit(super::event::message_chunk(
@@ -5435,8 +5480,10 @@ mod tests {
     #[cfg(feature = "durable")]
     use super::{prompt_idempotency_key, stall_cancel_after_value, RUNNING_STALL_CANCEL};
     use super::{
-        save_session_config, thought_level_params, turn_usage_to_response, SelectedDescriptor,
+        save_session_config, thought_level_params, turn_usage_to_response, AcpAgentSession,
+        InputModalities, SelectedDescriptor,
     };
+    use agent_client_protocol::v1::schema::{ContentBlock, ImageContent};
     use agentscope_core::message::ChatUsage;
     #[cfg(feature = "durable")]
     use agentscope_core::message::Msg;
@@ -5577,6 +5624,52 @@ mod tests {
         let resolved = SelectedDescriptor::resolve(&[], "not-in-any-catalog");
         assert!(resolved.resolved);
         assert!(resolved.descriptor.is_none());
+    }
+
+    fn png_block() -> ContentBlock {
+        ContentBlock::Image(ImageContent::new("aGk=", "image/png"))
+    }
+
+    #[test]
+    fn an_unknown_model_does_not_reject_image_input() {
+        // The catalog cannot place every model (a private gateway alias, a self-hosted endpoint).
+        // Reading that as "text only" rejected images the provider accepts, which is exactly what
+        // "the selected model does not accept image input" reported for vision models.
+        let message =
+            AcpAgentSession::convert_prompt_blocks(vec![png_block()], &InputModalities::default())
+                .expect("an unknown model is not a text-only model");
+        assert!(matches!(
+            message.content().first(),
+            Some(agentscope_core::message::ContentBlock::Image(_))
+        ));
+    }
+
+    #[test]
+    fn a_catalog_text_only_model_still_rejects_images() {
+        // A known model's modality set stays authoritative: the guess is only removed where there
+        // is nothing to go on.
+        let input = InputModalities {
+            set: Some(["text".to_string()].into_iter().collect()),
+            attachment: Some(false),
+        };
+        let error = AcpAgentSession::convert_prompt_blocks(vec![png_block()], &input)
+            .expect_err("rejected");
+        assert!(error.contains("does not accept image input"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_model_does_not_lose_text_only_prompts() {
+        let message = AcpAgentSession::convert_prompt_blocks(
+            vec![ContentBlock::Text(
+                agent_client_protocol::v1::schema::TextContent::new("hello"),
+            )],
+            &InputModalities::default(),
+        )
+        .expect("text always converts");
+        assert!(matches!(
+            message.content().first(),
+            Some(agentscope_core::message::ContentBlock::Text(_))
+        ));
     }
 
     #[cfg(feature = "durable")]

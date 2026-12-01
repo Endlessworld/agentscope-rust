@@ -292,6 +292,19 @@ impl ModelCatalog {
         resolution
     }
 
+    /// Input modalities reported for `model_id` by *any* provider in the catalog.
+    ///
+    /// The media gate needs one answer to "can this model take an image", and a local gateway
+    /// rarely maps onto a catalog provider. `None` means the catalog knows nothing about the id,
+    /// which is not the same as "text only". Only a resident table is consulted: a released one is
+    /// re-parsed by the next listing, not from a capability question.
+    pub fn input_modalities_by_model_id(&self, model_id: &str) -> Option<ModalitySet> {
+        if !self.is_loaded() {
+            return None;
+        }
+        self.snapshot().modalities_by_model_id(model_id)
+    }
+
     /// Runs one refresh. Concurrent callers are skipped rather than queued.
     pub async fn refresh(&self) -> Result<RefreshOutcome> {
         if !self.inner.config.enabled {
