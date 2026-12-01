@@ -339,54 +339,6 @@ fn state_literal(status: TaskStatus) -> String {
     }
 }
 
-/// Appends the given extra content to the leading SYSTEM message of `messages`.
-/// If no SYSTEM message is present, a new one is inserted at index 0.
-///
-/// **Legacy helper — do not use from a per-step middleware.** It rewrites `messages[0]`,
-/// which invalidates the provider prompt cache from the first token; per-step state must go
-/// through [`agentscope_core::middleware::append_state_reminder`] instead. Kept public for
-/// host code that composes a one-shot system prompt before the conversation starts.
-pub fn prepend_to_system_message(messages: Vec<Msg>, extra: &str) -> Vec<Msg> {
-    if extra.is_empty() {
-        return messages;
-    }
-    let mut out = Vec::with_capacity(messages.len() + 1);
-    let is_first_system = messages
-        .first()
-        .map(|m| m.role == MsgRole::System)
-        .unwrap_or(false);
-    if !is_first_system {
-        out.push(
-            Msg::builder()
-                .role(MsgRole::System)
-                .name("system")
-                .content(vec![ContentBlock::Text(TextBlock::new(extra.to_string()))])
-                .build(),
-        );
-        out.extend(messages);
-        return out;
-    }
-    let sys = messages[0].clone();
-    let existing = sys.text_content();
-    let merged = if existing.is_empty() {
-        extra.to_string()
-    } else {
-        format!("{existing}\n{extra}")
-    };
-    out.push(
-        Msg::builder()
-            .id(sys.id.clone())
-            .name(sys.name.clone().unwrap_or_default())
-            .role(MsgRole::System)
-            .content(vec![ContentBlock::Text(TextBlock::new(merged))])
-            .metadata(sys.metadata.clone())
-            .timestamp(sys.timestamp)
-            .build(),
-    );
-    out.extend_from_slice(&messages[1..]);
-    out
-}
-
 /// Renders the `## Subagents` system-prompt section for the supplied entries.
 /// Filters out hidden and PRIMARY-only declarations.
 pub fn render_subagent_section(entries: &[SubagentEntry], is_session_mode: bool) -> String {

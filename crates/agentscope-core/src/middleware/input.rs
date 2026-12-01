@@ -77,8 +77,11 @@ pub struct ReasoningInput {
     ///
     /// When the call has a frozen system prompt, a fresh copy of it is already at
     /// index 0. This is the Rust equivalent of Java's `PreReasoningEvent` carrying
-    /// the frozen `systemMsg` plus `inputMessages`; middleware may append to the
-    /// system prompt with `prepend_to_system_message`.
+    /// the frozen `systemMsg` plus `inputMessages`.
+    ///
+    /// Evolving runtime state must be appended at the **tail** with
+    /// [`crate::middleware::append_state_reminder`]; rewriting `messages[0]` or any message
+    /// that was already sent invalidates the provider prompt cache (project constraint).
     pub messages: Vec<Msg>,
     /// The tool schemas available to the model.
     pub tools: Vec<ToolSchema>,

@@ -245,8 +245,9 @@ impl ContextPipeline {
 
     /// Compiles one model request, projecting the committed task state.
     ///
-    /// The projection is transient: it rewrites historical `todo_write` receipts and appends
-    /// one synthetic `<TASK_STATE>` message for this request only, never to durable history.
+    /// The projection is transient: historical receipts stay byte-identical and one synthetic
+    /// `<TASK_STATE>` message is appended for this request only, never to durable history
+    /// (rewriting history would invalidate the provider prompt cache).
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_with_task(
         &self,

@@ -16,8 +16,10 @@
 use std::sync::Arc;
 
 use agentscope_core::agent::RuntimeContext;
-use agentscope_core::message::{ContentBlock, Msg, MsgRole, TextBlock};
-use agentscope_core::middleware::{EventStream, ExtensionPoint, Middleware, ModelCallInput, Next};
+use agentscope_core::message::{ContentBlock, Msg};
+use agentscope_core::middleware::{
+    append_state_reminder, EventStream, ExtensionPoint, Middleware, ModelCallInput, Next,
+};
 use agentscope_core::state::AgentState;
 
 use crate::agent::workspace::PlanModeManager;
@@ -179,9 +181,10 @@ impl Middleware for PlanModeMiddleware {
     /// Refreshes the mode rules at every model boundary so a mid-call
     /// `plan_enter` / `plan_exit` takes effect on the next request.
     ///
-    /// Java re-runs `onSystemPrompt` here; Rust has no shared system-prompt slot
-    /// on `ModelCallInput`, so the equivalent is prepending a system message —
-    /// the mode rules must reach the model on the very next request either way.
+    /// Java re-runs `onSystemPrompt` here. This used to prepend a SYSTEM message, which
+    /// rewrites `messages[0]` and invalidates the whole provider prompt cache; the mode
+    /// rules are evolving runtime state, so they are appended at the **tail** through
+    /// [`append_state_reminder`] instead (project prompt-cache constraint).
     fn on_model_call(
         &self,
         ctx: &RuntimeContext,
@@ -192,16 +195,8 @@ impl Middleware for PlanModeMiddleware {
         if refreshed.trim().is_empty() {
             return next(input);
         }
-        if !input
-            .messages
-            .iter()
-            .any(|m| m.role == MsgRole::System && carries(&refreshed, m))
-        {
-            let msg = Msg::builder()
-                .role(MsgRole::System)
-                .content(vec![ContentBlock::Text(TextBlock { text: refreshed })])
-                .build();
-            input.messages.insert(0, msg);
+        if !input.messages.iter().any(|m| carries(&refreshed, m)) {
+            input.messages = append_state_reminder(input.messages, "plan_mode", refreshed);
         }
         next(input)
     }
@@ -223,6 +218,28 @@ fn carries(instructions: &str, msg: &Msg) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model that is never called: these tests only inspect the request the chain hands over.
+    struct NoopModel;
+
+    #[async_trait::async_trait]
+    impl agentscope_core::model::Model for NoopModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<agentscope_core::model::ToolSchema>,
+            _options: agentscope_core::model::GenerateOptions,
+        ) -> futures::stream::BoxStream<
+            '_,
+            agentscope_core::error::Result<agentscope_core::model::ChatResponse>,
+        > {
+            Box::pin(futures::stream::empty())
+        }
+
+        fn model_name(&self) -> &str {
+            "noop"
+        }
+    }
 
     fn manager() -> Arc<PlanModeManager> {
         Arc::new(PlanModeManager::new(
@@ -292,6 +309,49 @@ mod tests {
             .await;
         assert!(out.starts_with("base"));
         assert!(out.contains("PLAN MODE is active (read-only)"));
+    }
+
+    /// HARD CONSTRAINT: the mode rules are evolving runtime state, so they must never rewrite
+    /// `messages[0]`; they are appended as a trailing reminder instead.
+    #[tokio::test]
+    async fn on_model_call_appends_the_banner_at_the_tail() {
+        let mgr = manager();
+        let mut state = AgentState::default();
+        mgr.enter(&mut state);
+        let mw = PlanModeMiddleware::new(PlanModeConfig::with_manager(Arc::clone(&mgr)));
+        let ctx = ctx_with(Arc::new(std::sync::Mutex::new(state)));
+        let input = ModelCallInput::new(
+            vec![Msg::system("base"), Msg::user("hi")],
+            Vec::new(),
+            agentscope_core::model::GenerateOptions::default(),
+            Arc::new(NoopModel),
+        );
+        let captured: Arc<std::sync::Mutex<Option<Vec<Msg>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::clone(&captured);
+        let next: Next<ModelCallInput> = Box::new(move |input: ModelCallInput| {
+            *slot.lock().unwrap() = Some(input.messages);
+            Box::pin(futures::stream::empty())
+        });
+        let _ = futures::StreamExt::collect::<Vec<_>>(mw.on_model_call(&ctx, input, next)).await;
+        let messages = captured.lock().unwrap().clone().expect("next was called");
+
+        // The already-sent prefix must stay byte-identical.
+        assert_eq!(messages[0].role, agentscope_core::message::MsgRole::System);
+        assert_eq!(messages[0].text_content(), "base");
+        assert_eq!(messages.len(), 3);
+        let reminder = messages.last().unwrap();
+        assert_eq!(reminder.role, agentscope_core::message::MsgRole::User);
+        assert_eq!(
+            reminder
+                .metadata
+                .get(Msg::METADATA_REMINDER_KIND)
+                .and_then(|value| value.as_str()),
+            Some("plan_mode")
+        );
+        let text = reminder.text_content();
+        assert!(text.contains("<system-reminder>"), "{text}");
+        assert!(text.contains("PLAN MODE is active"), "{text}");
     }
 
     #[test]

@@ -10,10 +10,9 @@ use agentscope_core::model::GenerateOptions;
 use agentscope_core::tool::ToolExecutionContext;
 use agentscope_core::{Middleware, Tool};
 use agentscope_harness::{
-    build_delivery_reminder, prepend_to_system_message, render_subagent_section, Filesystem,
-    LocalFilesystem, SubagentDeclaration, SubagentEntry, SubagentFactory, SubagentMode,
-    SubagentsMiddleware, TaskRepository, TaskRunSpec, TaskStatus, TaskTool,
-    WorkspaceTaskRepository,
+    build_delivery_reminder, render_subagent_section, Filesystem, LocalFilesystem,
+    SubagentDeclaration, SubagentEntry, SubagentFactory, SubagentMode, SubagentsMiddleware,
+    TaskRepository, TaskRunSpec, TaskStatus, TaskTool, WorkspaceTaskRepository,
 };
 use futures::StreamExt;
 
@@ -99,26 +98,6 @@ fn declaration_visibility() {
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
-
-#[test]
-fn prepend_merges_into_first_system_message() {
-    let msgs = vec![Msg::system("base"), Msg::user("hi")];
-    let out = prepend_to_system_message(msgs, "## Extra");
-    assert_eq!(out.len(), 2);
-    assert_eq!(out[0].role, agentscope_core::message::MsgRole::System);
-    let text = out[0].text_content();
-    assert!(text.contains("base"));
-    assert!(text.contains("## Extra"));
-}
-
-#[test]
-fn prepend_inserts_system_message_when_absent() {
-    let msgs = vec![Msg::user("hi")];
-    let out = prepend_to_system_message(msgs, "## Extra");
-    assert_eq!(out.len(), 2);
-    assert_eq!(out[0].role, agentscope_core::message::MsgRole::System);
-    assert!(out[0].text_content().contains("## Extra"));
-}
 
 #[test]
 fn render_section_filters_hidden_and_primary() {

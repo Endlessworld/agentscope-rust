@@ -43,8 +43,7 @@ pub use skill_middleware::{
 pub use state_checkpoint::{StateCheckpointMiddleware, AGENT_STATE_KEY};
 pub(crate) use subagents::prepend_events;
 pub use subagents::{
-    build_delivery_reminder, build_task_summary, prepend_to_system_message,
-    render_subagent_section, SubagentsMiddleware,
+    build_delivery_reminder, build_task_summary, render_subagent_section, SubagentsMiddleware,
 };
 pub use teams::TeamsMiddleware;
 pub use tool_call_sanitizer::ToolCallPairSanitizerMiddleware;

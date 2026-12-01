@@ -73,10 +73,10 @@ pub use memory::{
     ToolResultEvictionConfig,
 };
 pub use middleware::{
-    build_delivery_reminder, build_task_summary, prepend_to_system_message,
-    render_subagent_section, AgentTraceMiddleware, AsyncToolMiddleware, AtPathExpansionMiddleware,
-    CompactionMiddleware, CompactionMiddlewareConfig, ConversationCompactionMiddleware,
-    DynamicSubagentsMiddleware, GracefulShutdownMiddleware, InboxMiddleware, MemoryFlushMiddleware,
+    build_delivery_reminder, build_task_summary, render_subagent_section, AgentTraceMiddleware,
+    AsyncToolMiddleware, AtPathExpansionMiddleware, CompactionMiddleware,
+    CompactionMiddlewareConfig, ConversationCompactionMiddleware, DynamicSubagentsMiddleware,
+    GracefulShutdownMiddleware, InboxMiddleware, MemoryFlushMiddleware,
     MemoryMaintenanceMiddleware, PlanModeConfig, PlanModeMiddleware, SubagentsMiddleware,
     ToolResultEvictionMiddleware,
 };
