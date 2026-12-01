@@ -34,7 +34,7 @@ use crate::journal::{
 };
 use crate::message::{
     ChatUsage, ContentBlock, GenerateReason, JsonMap, Msg, MsgRole, TextBlock, ThinkingBlock,
-    ToolResultBlock, ToolResultState, ToolUseBlock,
+    ToolErrorKind, ToolResultBlock, ToolResultState, ToolUseBlock,
 };
 use crate::middleware::{
     ActingInput, ActingResultsHandle, AgentInput, EventStream, ExtensionPoint, MiddlewareChain,
@@ -2686,7 +2686,7 @@ async fn reasoning_phase(
     // committed task snapshot travels with this call (Java resolves the live state from its
     // runtime context instead). The clone is per-call and read-only for the compiler.
     let mut call_ctx = ctx.clone();
-    call_ctx.set_extension(
+    call_ctx.set_extension_arc(
         crate::middleware::TASK_CONTEXT_STATE_CONTEXT_KEY,
         state.tasks_context.clone(),
     );
@@ -4525,7 +4525,13 @@ async fn run_acting_calls(
                 if let Some(invalid) = invalid_call_input(run.core, run.ctx, call) {
                     emit_tool_result_start(&run.ctx.delta_tx, &call.id, &call.name);
                     emit_tool_result_text_delta(&run.ctx.delta_tx, &call.id, &call.name, &invalid);
-                    results.record(error_result(call, &invalid), false);
+                    results.record(
+                        // The domain already names the tool in the signature; a scope would
+                        // only repeat it (`read_file|invalid_argument|read_file`).
+                        error_result(call, &invalid)
+                            .with_error_kind(ToolErrorKind::InvalidArgument, None),
+                        false,
+                    );
                     emit_tool_result_end(
                         &run.ctx.delta_tx,
                         &call.id,
@@ -9633,6 +9639,61 @@ mod tests {
             "an unanswered business call and its internal result must go: {context:#?}"
         );
         assert_eq!(context[0].text_content(), "go");
+    }
+
+    /// The parsed structured answer must survive the cleanup: it is the run's product, not
+    /// scaffolding, so no recovery path may re-derive it with another model call (#4237).
+    #[test]
+    fn structured_output_cleanup_keeps_the_parsed_answer() {
+        let answer = Msg::builder()
+            .id("answer")
+            .role(MsgRole::Assistant)
+            .content(vec![ContentBlock::Text(TextBlock::new(
+                r#"{"name":"Ada"}"#,
+            ))])
+            .build()
+            .with_structured_data(serde_json::json!({ "name": "Ada" }));
+        let mut state = AgentState::builder()
+            .context(vec![
+                Msg::user("go"),
+                structured_output_reminder(&crate::formatter::JsonSchema::new(
+                    "person",
+                    serde_json::Map::new(),
+                )),
+                Msg::builder()
+                    .role(MsgRole::Assistant)
+                    .content(vec![ContentBlock::ToolUse(ToolUseBlock::new(
+                        "so-1",
+                        STRUCTURED_OUTPUT_TOOL_NAME,
+                        JsonMap::new(),
+                    ))])
+                    .build(),
+                Msg::builder()
+                    .role(MsgRole::Tool)
+                    .content(vec![ContentBlock::ToolResult(ToolResultBlock::new(
+                        "so-1",
+                        STRUCTURED_OUTPUT_TOOL_NAME,
+                        vec![ContentBlock::Text(TextBlock::new("{}"))],
+                    ))])
+                    .build(),
+                answer,
+            ])
+            .build();
+
+        compress_structured_output_context(&mut state);
+
+        let context = state.context();
+        assert_eq!(
+            context.len(),
+            2,
+            "only the prompt and the answer survive: {context:#?}"
+        );
+        assert_eq!(context[1].id(), "answer");
+        assert_eq!(
+            context[1].structured_data(),
+            Some(&serde_json::json!({ "name": "Ada" })),
+            "the parsed answer is the result, not scaffolding"
+        );
     }
 
     /// The fallback structured-output path must not leave the synthetic exchange in the

@@ -660,3 +660,21 @@
 - 反向验证三处（interrupted 让出、durable journal 转录、durable cancel）均已实测 FAILED 后还原。
 - 遗留：`_acp_extends/respond` 依赖 interaction id == wait key；`history()` 无消息转录；`AgentSession`/`SessionAnswer` 已在 M4-e-4 删除（`_acp_extends/respond` 现接收已折叠的文本，见 `docs/DURABLE_MIGRATION_PLAN.md` §2.11）。
 
+## 10. 2026-12-01 有意不做项（决策记录）
+
+评估过、但按维护成本/收益裁定暂不实现的两项。记录在此便于日后重新评估，**不作为缺陷跟踪**。
+
+### 10.1 `#4218` 完整的 queued model call 语义（不做）
+
+- 结论：不实现。`D2` 已提供确定性 `modelCallId` + opt-in 重放（`RecordingPolicy::replay_recorded_calls`，默认关闭），崩溃恢复的主要收益已覆盖。
+- 理由：完整语义需要新增事件族（queued/start/end）+ 投影契约 + 「至少一次 / 恰好一次」的正式定义；而 `JournalEvent::SCHEMA_VERSION` 是严格相等校验（`journal/event.rs:91`），bump 一次即作废全部存量 journal，代价远超收益。
+- 重新评估条件：durable 需要为「崩溃后不重复计费 / 不重复副作用」给出书面保证，或需要跨进程续接进行中的 provider 调用时。
+- 落点：`crates/agentscope-core/src/journal/{recorder.rs,models.rs}`。
+
+### 10.2 `#4468` / `#4399` 剩余的「相同参数 + 相同流式输出指纹」路径（不做）
+
+- 结论：不实现。`RepeatedFailureGuard` 已覆盖基于结构化事实的重复失败（`Error` + `agentscope_error_kind`、`Denied`），足以拦截子代理空转。
+- 理由：Java 该路径依赖 `onAgentEvent` 钩子累积流式输出指纹；Rust middleware 没有事件钩子，复刻需要在 Acting 层拦截每个 delta 累加哈希，侵入核心循环且长期维护面大，换来的只是对一种退化模式的额外检测。
+- 重新评估条件：出现「工具反复成功但输出雷同」导致的实际空转报告，且结构化失败检测无法覆盖时。
+- 落点：`crates/agentscope-core/src/middleware/repeated_failure_guard.rs`。
+

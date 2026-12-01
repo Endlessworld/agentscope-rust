@@ -541,6 +541,16 @@ impl ToolResultBlock {
     /// [`ToolExecutionDetails`]: super::ToolExecutionDetails
     pub const METADATA_EXECUTION_DETAILS: &'static str = "executionDetails";
 
+    /// Metadata key carrying a machine-readable failure classification (see
+    /// [`ToolErrorKind`](super::ToolErrorKind)). Written through [`Self::with_error_kind`].
+    pub const METADATA_ERROR_KIND: &'static str = super::ToolErrorMetadata::ERROR_KIND;
+
+    /// Metadata key carrying the short, stable identifier of the failed object.
+    pub const METADATA_ERROR_SCOPE: &'static str = super::ToolErrorMetadata::ERROR_SCOPE;
+
+    /// Metadata key stating whether repeating the identical call may succeed.
+    pub const METADATA_RETRIABLE: &'static str = super::ToolErrorMetadata::RETRIABLE;
+
     pub fn new(id: &str, name: &str, output: Vec<ContentBlock>) -> Self {
         Self {
             id: Some(id.to_string()),
@@ -639,6 +649,21 @@ impl ToolResultBlock {
     /// Creates a result for use in messages by setting id and name.
     pub fn of_message(id: &str, name: &str, output: ContentBlock) -> Self {
         Self::new(id, name, vec![output])
+    }
+
+    /// Returns a copy of this block with `additional` merged into its metadata.
+    ///
+    /// Existing entries are kept unless `additional` carries the same key.
+    pub fn with_metadata(mut self, additional: super::JsonMap) -> Self {
+        for (key, value) in additional {
+            self.metadata.insert(key, value);
+        }
+        self
+    }
+
+    /// Returns a copy of this block classified as a failure of `kind`.
+    pub fn with_error_kind(self, kind: super::ToolErrorKind, scope: Option<&str>) -> Self {
+        self.with_metadata(super::ToolErrorMetadata::of(kind, scope, None))
     }
 
     /// Returns a copy of this block with the given state.
@@ -1053,6 +1078,40 @@ mod tests {
         let rb = ToolResultBlock::error("boom");
         assert_eq!(rb.state, ToolResultState::Error);
         assert_eq!(rb.text_content(), "Error: boom");
+    }
+    #[test]
+    fn a_tool_failure_carries_its_machine_readable_kind() {
+        let rb = ToolResultBlock::error("startLine must be >= 1; got 0").with_error_kind(
+            super::super::ToolErrorKind::InvalidArgument,
+            Some(" notes.md "),
+        );
+        assert_eq!(rb.state, ToolResultState::Error);
+        assert_eq!(
+            rb.metadata[ToolResultBlock::METADATA_ERROR_KIND],
+            "invalid_argument"
+        );
+        assert_eq!(
+            rb.metadata[ToolResultBlock::METADATA_ERROR_SCOPE],
+            "notes.md"
+        );
+        assert_eq!(rb.metadata[ToolResultBlock::METADATA_RETRIABLE], false);
+        assert_eq!(
+            super::super::ToolErrorMetadata::ERROR_KIND,
+            ToolResultBlock::METADATA_ERROR_KIND
+        );
+    }
+
+    #[test]
+    fn with_metadata_merges_and_keeps_unrelated_entries() {
+        let mut extra = super::super::JsonMap::new();
+        extra.insert("a".to_string(), serde_json::json!(1));
+        let mut more = super::super::JsonMap::new();
+        more.insert("b".to_string(), serde_json::json!(2));
+        let rb = ToolResultBlock::error("boom")
+            .with_metadata(extra)
+            .with_metadata(more);
+        assert_eq!(rb.metadata["a"], 1);
+        assert_eq!(rb.metadata["b"], 2);
     }
 
     #[test]

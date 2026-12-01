@@ -355,6 +355,12 @@ pub struct RecordingPolicy {
     ///
     /// Off by default: the bodies are already journalled once, per message.
     pub record_model_request_bodies: bool,
+    /// Replay a call the journal already finished instead of asking the provider again.
+    ///
+    /// Off by default: a resumed turn is expected to re-ask the model, so the decision
+    /// reflects the environment it resumes in (the Java parity contract). A host that owns
+    /// the model call queue turns it on.
+    pub replay_recorded_calls: bool,
 }
 
 impl Default for RecordingPolicy {
@@ -362,6 +368,7 @@ impl Default for RecordingPolicy {
         Self {
             record_model_requests: true,
             record_model_request_bodies: false,
+            replay_recorded_calls: false,
         }
     }
 }
@@ -385,6 +392,7 @@ impl RecordingPolicy {
         Self {
             record_model_requests: true,
             record_model_request_bodies: true,
+            replay_recorded_calls: false,
         }
     }
 }
@@ -462,6 +470,13 @@ pub struct InvocationRecorder {
     flush_lock: tokio::sync::Mutex<()>,
     /// How long the replay took when this recorder opened.
     replay_ms: u64,
+    /// Per-purpose ordinal for stable model call ids across a resume.
+    model_call_seq: Mutex<HashMap<String, u64>>,
+    /// Finished model calls indexed once per recorder.
+    ///
+    /// A resumed turn asks for every call it is about to make; folding the journal once and
+    /// reusing the result keeps the replay from being quadratic in the size of the journal.
+    recorded_index: tokio::sync::OnceCell<HashMap<String, crate::model::ChatResponse>>,
 }
 
 impl Drop for InvocationRecorder {
@@ -1101,6 +1116,8 @@ impl InvocationRecorder {
                 ..RecorderState::default()
             }),
             exporter,
+            model_call_seq: Mutex::new(HashMap::new()),
+            recorded_index: tokio::sync::OnceCell::new(),
             flush_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -1118,6 +1135,55 @@ impl InvocationRecorder {
     /// The logical turn id.
     pub fn turn_id(&self) -> &str {
         &self.turn_id
+    }
+
+    /// A call id that survives a resume.
+    ///
+    /// The same logical call in the same turn and step asks for the same id, so an already
+    /// recorded response can be replayed instead of requesting it from the provider again. The
+    /// ordinal is per `(purpose, step)`: a retry in one step must not shift the ids of the calls
+    /// in a later one.
+    pub fn next_model_call_id(&self, purpose: &str, step: i32) -> String {
+        let mut sequence = self
+            .model_call_seq
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ordinal = sequence.entry(format!("{purpose}@{step}")).or_insert(0);
+        *ordinal += 1;
+        format!("{}-{}-{}-{}", self.turn_id, purpose, step, ordinal)
+    }
+
+    /// The journal this recorder writes to, for replaying a fact it already recorded.
+    pub fn journal(&self) -> &dyn ThreadJournal {
+        self.log.as_ref()
+    }
+
+    /// Whether this run resumed an existing turn rather than starting a new one.
+    pub fn resumed_turn(&self) -> bool {
+        self.resumed_turn
+    }
+
+    /// Whether a finished call may be replayed instead of re-asked.
+    pub fn replay_recorded_calls(&self) -> bool {
+        self.policy.replay_recorded_calls
+    }
+
+    /// The finished response of a recorded call, read from an index built once.
+    ///
+    /// The first ask folds the committed journal; every later ask is a map lookup. The index
+    /// describes the journal as it was when the recorder opened, which is exactly the set of
+    /// calls a resumed turn may replay.
+    pub async fn recorded_response(
+        &self,
+        call_id: &str,
+    ) -> crate::error::Result<Option<crate::model::ChatResponse>> {
+        let index = self
+            .recorded_index
+            .get_or_try_init(|| async {
+                crate::journal::models::index_recorded_responses(self.log.as_ref()).await
+            })
+            .await?;
+        Ok(index.get(call_id).cloned())
     }
 
     /// The committed prefix the recorder started from.
@@ -1359,8 +1425,14 @@ impl InvocationRecorder {
                     }
                     if let Some(exporter) = &self.exporter {
                         // Export is best effort: a failed drain is retried by the next flush and
-                        // never fails the execution that produced the facts.
-                        let _ = exporter.drain().await;
+                        // never fails the execution that produced the facts. It is not silent,
+                        // though: a sink that keeps failing must be visible (#4139).
+                        if let Err(error) = exporter.drain().await {
+                            tracing::warn!(
+                                %error,
+                                "journal export failed; the next flush retries from the same cursor"
+                            );
+                        }
                     }
                     // Keep the read path short: a cold start folds the tail after the snapshot
                     // instead of the whole chain.

@@ -10,6 +10,7 @@
 //! model when the primary fails). The Rust core has no fallback-model configuration, so there
 //! is nothing to switch to and no `model/retry` fact is produced here.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::stream::{BoxStream, StreamExt};
@@ -79,6 +80,10 @@ pub struct InterruptedOutput {
     pub text: String,
     /// Streamed thinking, in order (empty for providers that do not expose it).
     pub thinking: String,
+    /// The model the call was sent to (empty when `request/prepared` was not recorded).
+    pub model: String,
+    /// Why the call was made, e.g. `reasoning` (empty when not recorded).
+    pub purpose: String,
 }
 
 /// The partial output of the last model call that was dispatched but never ended.
@@ -97,6 +102,9 @@ pub async fn interrupted_model_output(
     // Only the newest dispatched call can be unfinished; older ones were either ended or
     // superseded by a retry.
     let mut open: Option<InterruptedOutput> = None;
+    // `model/dispatch` carries only ids; the model and purpose come from the prepared request,
+    // which is recorded just before it when the policy keeps it.
+    let mut prepared: HashMap<String, (String, String)> = HashMap::new();
     let mut visit = |event: &JournalEvent| -> crate::error::Result<()> {
         let payload: serde_json::Value = match serde_json::from_str(event.payload_json.as_str()) {
             Ok(value) => value,
@@ -108,11 +116,33 @@ pub async fn interrupted_model_output(
             .and_then(|value| value.as_str())
             .unwrap_or_default();
         match event.event_type.as_str() {
+            "request/prepared" => {
+                let model = payload
+                    .get("model")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
+                let purpose = payload
+                    .get("purpose")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
+                if !call_id.is_empty() && (!model.is_empty() || !purpose.is_empty()) {
+                    prepared.insert(
+                        call_id.to_string(),
+                        (model.to_string(), purpose.to_string()),
+                    );
+                }
+            }
             "model/dispatch" => {
+                let (model, purpose) = prepared
+                    .get(call_id)
+                    .cloned()
+                    .unwrap_or_else(|| (String::new(), String::new()));
                 open = Some(InterruptedOutput {
                     call_id: call_id.to_string(),
                     text: String::new(),
                     thinking: String::new(),
+                    model,
+                    purpose,
                 });
             }
             "model/chunk" => {
@@ -151,6 +181,74 @@ pub async fn interrupted_model_output(
     Ok(open.filter(|open| !open.text.is_empty() || !open.thinking.is_empty()))
 }
 
+/// Indexes every finished call in the journal by its id.
+///
+/// Folding once is what keeps a resumed turn from walking the whole journal per call: a turn
+/// with ten calls would otherwise scan the same events ten times.
+pub async fn index_recorded_responses(
+    log: &dyn ThreadJournal,
+) -> crate::error::Result<HashMap<String, ChatResponse>> {
+    #[derive(Default)]
+    struct Recorded {
+        merged: MergedChunk,
+        seen: bool,
+        completed: bool,
+    }
+
+    let head = log.head().await?;
+    if head.seq == 0 {
+        return Ok(HashMap::new());
+    }
+    let mut calls: HashMap<String, Recorded> = HashMap::new();
+    let mut visit = |event: &JournalEvent| -> crate::error::Result<()> {
+        let payload: serde_json::Value = match serde_json::from_str(event.payload_json.as_str()) {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        };
+        let Some(call_id) = payload.get("modelCallId").and_then(|value| value.as_str()) else {
+            return Ok(());
+        };
+        match event.event_type.as_str() {
+            "model/chunk" => {
+                let Some(chunk) = payload.get("chunk") else {
+                    return Ok(());
+                };
+                let Ok(chunk) = serde_json::from_value::<ChatResponse>(chunk.clone()) else {
+                    return Ok(());
+                };
+                let call = calls.entry(call_id.to_string()).or_default();
+                call.merged.push(&chunk);
+                call.seen = true;
+            }
+            "model/end" => {
+                let completed =
+                    payload.get("status").and_then(|value| value.as_str()) == Some("completed");
+                // The last ending of a call decides: a retried call ends more than once.
+                calls.entry(call_id.to_string()).or_default().completed = completed;
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    log.visit(0, head.seq, &mut visit).await?;
+    Ok(calls
+        .into_iter()
+        .filter(|(_, call)| call.seen && call.completed)
+        .map(|(call_id, mut call)| (call_id, call.merged.into_response()))
+        .collect())
+}
+
+/// The finished response of a recorded call, when the journal has one.
+///
+/// A resumed turn recomputes the same call ids, so a call that already reached `model/end` with
+/// status `completed` does not have to be sent to the provider again: the streamed chunks are
+/// merged back into the response the previous attempt produced.
+pub async fn recorded_model_response(
+    log: &dyn ThreadJournal,
+    call_id: &str,
+) -> crate::error::Result<Option<ChatResponse>> {
+    Ok(index_recorded_responses(log).await?.remove(call_id))
+}
 /// Namespace for the journaled model boundary (Java `RecordedModels`).
 pub struct RecordedModels;
 
@@ -372,8 +470,27 @@ impl Model for Recorded {
         let model_name = delegate.model_name().to_string();
 
         Box::pin(async_stream::stream! {
-            // A call id per dispatch: retries and parallel calls never share one.
-            let call_id = uuid::Uuid::new_v4().to_string().replace('-', "");
+            // A call id that survives a resume: the same logical call in the same turn and
+            // step asks for the same id, so an already-recorded response can be replayed.
+            let step = ctx
+                .state
+                .as_ref()
+                .and_then(|state| state.lock().ok().map(|state| state.cur_iter))
+                .unwrap_or(0);
+            let call_id = recorder.next_model_call_id(&purpose, step);
+            if recorder.replay_recorded_calls() && recorder.resumed_turn() {
+                match recorder.recorded_response(&call_id).await {
+                    Ok(Some(response)) => {
+                        yield Ok(response);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                }
+            }
 
             // Admission runs *before* the request is prepared (Java order).
             if let Some(policy) = policy_from_context(&ctx) {
@@ -587,7 +704,7 @@ mod tests {
     use super::*;
     use crate::journal::{
         AtomicJournalStorage, AtomicThreadJournal, InvocationRecorder, MemoryJournalStorage,
-        ThreadJournal, RECORDER_CONTEXT_KEY,
+        RecordingPolicy, ThreadJournal, RECORDER_CONTEXT_KEY,
     };
     use crate::message::{ContentBlock, TextBlock};
 
@@ -797,6 +914,51 @@ mod tests {
             .unwrap();
         recorder.flush().await.unwrap();
         assert!(interrupted_model_output(&*log).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_call_keeps_its_model_and_purpose() {
+        let log = journal().await;
+        let recorder = Arc::new(
+            InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+                .await
+                .unwrap(),
+        );
+        // `prepare_model` records the request before the dispatch, so an ending written by the
+        // recovery path can repeat the model and purpose a normal ending carries.
+        recorder
+            .record(
+                "request/prepared",
+                &serde_json::json!({
+                    "modelCallId": "c1",
+                    "model": "stub-model",
+                    "purpose": "reasoning",
+                }),
+            )
+            .await
+            .unwrap();
+        recorder
+            .record(
+                "model/dispatch",
+                &serde_json::json!({ "modelCallId": "c1" }),
+            )
+            .await
+            .unwrap();
+        recorder
+            .record(
+                "model/chunk",
+                &serde_json::json!({
+                    "modelCallId": "c1",
+                    "chunk": chunk("c1", "par", usage(1, 1)),
+                }),
+            )
+            .await
+            .unwrap();
+        recorder.flush().await.unwrap();
+
+        let partial = interrupted_model_output(&*log).await.unwrap().unwrap();
+        assert_eq!(partial.model, "stub-model");
+        assert_eq!(partial.purpose, "reasoning");
     }
 
     #[tokio::test]
@@ -1024,5 +1186,229 @@ mod tests {
         assert_eq!(seen[1], format!("after:{call_id}:stub:completed:5"));
 
         recorder.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_completed_call_is_replayed_from_its_chunks() {
+        let log = journal().await;
+        let recorder = Arc::new(
+            InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+                .await
+                .unwrap(),
+        );
+        let ctx = context(&recorder);
+        let model = Arc::new(StubModel::new(
+            "stub",
+            vec![
+                chunk("c1", "hello ", usage(1, 1)),
+                chunk("c1", "world", usage(1, 1)),
+            ],
+        ));
+        let wrapped = RecordedModels::wrap(model, &ctx, "REASONING");
+        let items: Vec<_> = wrapped
+            .stream(
+                vec![Msg::user("hi")],
+                Vec::new(),
+                GenerateOptions::default(),
+            )
+            .collect()
+            .await;
+        assert!(items.iter().all(|item| item.is_ok()));
+
+        let call_id = events(&*log)
+            .await
+            .into_iter()
+            .find(|event| event.event_type == "model/dispatch")
+            .and_then(|event| {
+                let payload: serde_json::Value = serde_json::from_str(&event.payload_json).ok()?;
+                payload
+                    .get("modelCallId")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+            .expect("dispatch carries the call id");
+
+        let replay = recorded_model_response(&*log, &call_id)
+            .await
+            .unwrap()
+            .expect("the finished call is replayable");
+        let text: String = replay
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hello world");
+        assert!(recorded_model_response(&*log, "other")
+            .await
+            .unwrap()
+            .is_none());
+
+        recorder.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_is_not_replayed() {
+        let log = journal().await;
+        let recorder = Arc::new(
+            InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+                .await
+                .unwrap(),
+        );
+        let ctx = context(&recorder);
+        let wrapped = RecordedModels::wrap(
+            Arc::new(StubModel::failing(
+                "stub",
+                vec![chunk("c1", "half", usage(1, 1))],
+            )),
+            &ctx,
+            "REASONING",
+        );
+        let _ = wrapped
+            .stream(
+                vec![Msg::user("hi")],
+                Vec::new(),
+                GenerateOptions::default(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+
+        let call_id = events(&*log)
+            .await
+            .into_iter()
+            .find(|event| event.event_type == "model/dispatch")
+            .and_then(|event| {
+                let payload: serde_json::Value = serde_json::from_str(&event.payload_json).ok()?;
+                payload
+                    .get("modelCallId")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+            .expect("dispatch carries the call id");
+        assert!(
+            recorded_model_response(&*log, &call_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "a failed call must be retried, not replayed"
+        );
+
+        recorder.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_call_id_is_stable_for_the_same_turn_and_step() {
+        let first = Arc::new(
+            InvocationRecorder::open(journal().await, Some("t1"))
+                .await
+                .unwrap(),
+        );
+        let a = first.next_model_call_id("REASONING", 3);
+        let b = first.next_model_call_id("REASONING", 3);
+        assert_ne!(a, b, "two dispatches never share an id");
+        assert!(a.ends_with("-3-1"), "{a}");
+        assert!(b.ends_with("-3-2"), "{b}");
+
+        let second = Arc::new(
+            InvocationRecorder::open(journal().await, Some("t1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            second.next_model_call_id("REASONING", 3),
+            a,
+            "a resumed recorder recomputes the same first id"
+        );
+        first.close().await;
+        second.close().await;
+    }
+
+    /// Fails the test if the provider is asked again.
+    struct PanickingModel;
+
+    impl Model for PanickingModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<ToolSchema>,
+            _options: GenerateOptions,
+        ) -> BoxStream<'_, crate::error::Result<ChatResponse>> {
+            panic!("a finished call must be replayed, not requested again");
+        }
+
+        fn model_name(&self) -> &str {
+            "panicking"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_replays_a_finished_call_instead_of_asking_the_model() {
+        let log = journal().await;
+        let first = Arc::new(
+            InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+                .await
+                .unwrap(),
+        );
+        let ctx = context(&first);
+        let wrapped = RecordedModels::wrap(
+            Arc::new(StubModel::new(
+                "stub",
+                vec![chunk("c1", "answered", usage(1, 1))],
+            )),
+            &ctx,
+            "REASONING",
+        );
+        let _ = wrapped
+            .stream(
+                vec![Msg::user("hi")],
+                Vec::new(),
+                GenerateOptions::default(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        first.close().await;
+
+        let policy = RecordingPolicy {
+            replay_recorded_calls: true,
+            ..RecordingPolicy::default()
+        };
+        let second = Arc::new(
+            InvocationRecorder::open_with_lease_policy(
+                Arc::clone(&log),
+                Some("t1"),
+                "run-2",
+                None,
+                std::time::Duration::from_secs(30),
+                policy,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(second.resumed_turn(), "the second open resumes the turn");
+        assert!(second.replay_recorded_calls());
+        let ctx = context(&second);
+        let wrapped = RecordedModels::wrap(Arc::new(PanickingModel), &ctx, "REASONING");
+        let items: Vec<_> = wrapped
+            .stream(
+                vec![Msg::user("hi")],
+                Vec::new(),
+                GenerateOptions::default(),
+            )
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1, "the replay is one response");
+        let response = items[0].as_ref().expect("replayed response");
+        let text: String = response
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "answered");
+        second.close().await;
     }
 }

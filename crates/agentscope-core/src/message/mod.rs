@@ -1,4 +1,5 @@
 pub mod block;
+pub mod error_kind;
 pub mod execution_details;
 pub mod keys;
 pub mod msg;
@@ -10,6 +11,7 @@ pub use block::{
     ImageBlock, ImageDetail, TextBlock, ThinkingBlock, ToolCallState, ToolResultBlock,
     ToolResultState, ToolUseBlock, VideoBlock,
 };
+pub use error_kind::{ToolErrorKind, ToolErrorMetadata};
 pub use execution_details::{ToolExecutionDetails, ToolExecutionOutcome};
 pub use keys::metadata_keys;
 pub use msg::{current_timestamp, GenerateReason, Msg, MsgBuilder, MsgRole};
