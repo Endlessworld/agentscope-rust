@@ -1872,6 +1872,9 @@ struct StreamIncrementer {
     last_tool_index: Option<u32>,
     usage: Option<ChatUsage>,
     finish_reason: Option<String>,
+    /// Whether any chunk delivered text/thinking content. It is what tells an empty stream
+    /// apart from one that was cut off after producing output (#4469).
+    saw_increment: bool,
 }
 
 impl StreamIncrementer {
@@ -2016,6 +2019,7 @@ impl StreamIncrementer {
         if blocks.is_empty() {
             None
         } else {
+            self.saw_increment = true;
             Some(agentscope_core::model::ChatResponse::new(
                 self.id.clone(),
                 blocks,
@@ -2034,6 +2038,15 @@ impl StreamIncrementer {
     /// much later, and the streaming `null` name is a provider bug worth naming
     /// (#1237).
     fn into_final(self) -> Option<Result<agentscope_core::model::ChatResponse>> {
+        // A stream that already delivered text to the caller and then ended without naming how
+        // it finished was cut off upstream: a proxy closing the SSE body mid-answer is otherwise
+        // indistinguishable from a completed call, so the truncated answer would be persisted and
+        // never retried (#4469). A stream that only accumulated tool-call fragments is left to
+        // the existing flush (a call without a name is its own error), a usage-only tail is a
+        // legitimate ending for some providers, and a stream that produced nothing is a no-op.
+        if self.saw_increment && self.finish_reason.is_none() && self.usage.is_none() {
+            return Some(Err(truncated_stream()));
+        }
         let mut blocks: Vec<ContentBlock> = Vec::new();
         for fragment in self.tool_calls.values() {
             if fragment.name.trim().is_empty() {
@@ -2135,6 +2148,15 @@ fn bare_error_finish_reason() -> Error {
         0,
         "the model stream ended with finish_reason 'error'",
     );
+    err.kind = ErrorKind::Network;
+    err.log();
+    err.to_core()
+}
+
+/// A stream that delivered output and then closed without a `finish_reason`: the upstream
+/// connection was cut mid-answer. Treated like a dropped connection so the call is retried.
+fn truncated_stream() -> Error {
+    let mut err = ModelError::new("openai", 0, "the model stream ended before a finish_reason");
     err.kind = ErrorKind::Network;
     err.log();
     err.to_core()
@@ -2621,6 +2643,52 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_cut_off_after_output_is_a_retryable_error() {
+        let chunk =
+            |json: serde_json::Value| serde_json::from_value::<OpenAiStreamChunk>(json).unwrap();
+        let mut inc = StreamIncrementer::default();
+        assert!(inc
+            .accumulate(&chunk(serde_json::json!({
+                "id": "x",
+                "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]
+            })))
+            .is_some());
+        let error = inc
+            .into_final()
+            .expect("a final answer")
+            .expect_err("a stream without a finish_reason is cut off");
+        assert!(
+            error.is_retryable(),
+            "a truncated stream must be retried: {error}"
+        );
+    }
+
+    #[test]
+    fn a_stream_with_a_usage_only_tail_is_accepted() {
+        let chunk =
+            |json: serde_json::Value| serde_json::from_value::<OpenAiStreamChunk>(json).unwrap();
+        let mut inc = StreamIncrementer::default();
+        inc.accumulate(&chunk(serde_json::json!({
+            "id": "x",
+            "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]
+        })));
+        inc.accumulate(&chunk(serde_json::json!({
+            "id": "x", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+        })));
+        let final_resp = inc
+            .into_final()
+            .expect("final response")
+            .expect("a usage tail is a legitimate ending");
+        assert_eq!(final_resp.usage.total_tokens(), 3);
+    }
+
+    #[test]
+    fn an_empty_stream_stays_a_no_op() {
+        assert!(StreamIncrementer::default().into_final().is_none());
+    }
+
+    #[test]
     fn assistant_tool_calls_round_trip() {
         let input: JsonMap = serde_json::from_str(r#"{"city":"Beijing"}"#).unwrap();
         let msg = Msg::builder()
@@ -2923,8 +2991,9 @@ mod tests {
             ContentBlock::Text(t) if t.text == "hello"
         ));
 
-        // No tool calls accumulated -> into_final yields nothing.
-        assert!(inc.into_final().is_none());
+        // Content was emitted and the stream then ended without a finish_reason: it was cut
+        // off, so the verdict is an error instead of a silent empty flush (#4469).
+        assert!(inc.into_final().expect("a verdict").is_err());
     }
 
     #[test]
@@ -3289,6 +3358,14 @@ mod tests {
         assert_eq!(
             thinking.metadata.as_ref().unwrap()[ThinkingBlock::METADATA_REASONING_DETAILS],
             serde_json::json!([{"type": "reasoning.text", "text": "step"}])
+        );
+        // A completion names how it ended; without a finish_reason the stream counts as cut off.
+        let _ = inc.accumulate(
+            &serde_json::from_value::<OpenAiStreamChunk>(serde_json::json!({
+                "id": "x",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+            }))
+            .expect("finish chunk"),
         );
         let final_resp = inc
             .into_final()

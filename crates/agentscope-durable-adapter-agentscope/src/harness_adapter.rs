@@ -25,11 +25,12 @@ use agentscope_core::agent::{
 };
 use agentscope_core::error::{Error, Result as CoreResult};
 use agentscope_core::journal::{
-    InvocationRecorder, JournalProjection, RecorderBaseline, ThreadJournal, RECORDER_CONTEXT_KEY,
+    interrupted_model_output, InterruptedOutput, InvocationRecorder, JournalProjection,
+    RecorderBaseline, ThreadJournal, RECORDER_CONTEXT_KEY,
 };
 use agentscope_core::message::{
-    ContentBlock, GenerateReason, Msg, MsgRole, TextBlock, ToolResultBlock, ToolResultState,
-    ToolUseBlock,
+    ContentBlock, GenerateReason, Msg, MsgRole, TextBlock, ThinkingBlock, ToolResultBlock,
+    ToolResultState, ToolUseBlock,
 };
 use agentscope_core::state::AgentState;
 use agentscope_durable::harness_adapter::{AdapterCapabilities, HarnessAdapter, HarnessContext};
@@ -47,6 +48,12 @@ use crate::{AgentScopeExecutionHost, BackendThreadJournal};
 
 /// Model calls one tick may start.
 const MODEL_CALLS_PER_TICK: usize = 1;
+
+/// Metadata key naming the model call whose partial output an injected message carries.
+///
+/// It makes the injection idempotent: a turn that crashes again after resuming finds its own
+/// message and does not append a second copy.
+const INTERRUPTED_CALL_KEY: &str = "agentscope.interruptedModelCall";
 
 /// What a tick reports when its invocation ended without a reply.
 const NO_REPLY: &str = "The invocation produced no reply";
@@ -112,6 +119,11 @@ pub struct AgentScopeHarnessAdapter {
     /// entire history; this view only folds the facts committed since the previous tick, and
     /// doubles as the baseline the recorder opens on (so it does not replay the journal either).
     projection: tokio::sync::Mutex<Option<(agentscope_durable::ThreadKey, JournalProjection)>>,
+    /// The turn whose stranded model call was already looked for.
+    ///
+    /// The scan walks the journal, and a tick of the same turn would otherwise repeat it: the
+    /// answer cannot change either, because the call is ended right after it is found.
+    interrupted_scan: tokio::sync::Mutex<Option<String>>,
 }
 
 impl AgentScopeHarnessAdapter {
@@ -121,6 +133,7 @@ impl AgentScopeHarnessAdapter {
             tool_catalog: None,
             delegation_prefix: "durable_".to_string(),
             projection: tokio::sync::Mutex::new(None),
+            interrupted_scan: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -266,6 +279,24 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         }
         let host = Arc::new(host);
 
+        // A previous attempt of this turn may have died mid-answer. Its partial output was
+        // already on the client's screen, and the checkpoint was written before the call, so
+        // replaying from it would generate a different answer; the partial text goes back into
+        // the context and the run asks the model again (#4218).
+        let interrupted = if host.turn_started() {
+            let mut scanned = self.interrupted_scan.lock().await;
+            if scanned.as_deref() == Some(lease.turn_id.as_str()) {
+                None
+            } else {
+                let log: &dyn ThreadJournal = journal.as_ref();
+                let found = interrupted_model_output(log).await.map_err(convert)?;
+                *scanned = Some(lease.turn_id.clone());
+                found
+            }
+        } else {
+            None
+        };
+
         // A delegate/fork call is answered by the durable backend itself: the child thread and
         // the parent link are recorded before the agent runs, so core sees a settled result and
         // never executes the tool locally.
@@ -295,6 +326,9 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
             // showing the call as still unanswered (see the helper); answering it here is what
             // keeps the resumed run from executing the same effect a second time.
             answer_known_tool_results(&mut state, &frame.tools);
+            if let Some(interrupted) = &interrupted {
+                resume_interrupted_output(&mut state, interrupted);
+            }
             *react
                 .state_handle()
                 .lock()
@@ -325,6 +359,30 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
             }
         };
         let recorder = Arc::new(opened.map_err(convert)?);
+        // The call that never ended is still `Running` in the durable turn. Record its ending as
+        // a failure (never a completion) so a later reader does not wait for an outcome that can
+        // no longer arrive, and so the next recovery no longer treats it as unfinished.
+        if let Some(interrupted) = &interrupted {
+            let mut payload = serde_json::json!({
+                "modelCallId": interrupted.call_id,
+                "status": "failed",
+                "errorType": "interrupted",
+            });
+            // The same facts a normal ending carries, when the journal kept them: a reader that
+            // groups endings by model or purpose should not see a nameless one.
+            if let Some(object) = payload.as_object_mut() {
+                if !interrupted.model.is_empty() {
+                    object.insert("model".to_string(), interrupted.model.clone().into());
+                }
+                if !interrupted.purpose.is_empty() {
+                    object.insert("purpose".to_string(), interrupted.purpose.clone().into());
+                }
+            }
+            recorder
+                .record("model/end", &payload)
+                .await
+                .map_err(convert)?;
+        }
 
         let budget = Arc::new(TickBudget::new(Arc::clone(&host)));
         let mut extensions = Extensions::new();
@@ -846,6 +904,42 @@ async fn delegate_once(
     }
 }
 
+/// Puts the partial output of a model call that never ended back into the context.
+///
+/// The checkpoint the run resumes from was written before the call, so replaying it would
+/// regenerate the answer from scratch and discard the text the client already rendered. The
+/// partial output therefore becomes the assistant message that call was producing, and the run
+/// asks the model again with its own partial answer in context (#4218).
+fn resume_interrupted_output(state: &mut AgentState, output: &InterruptedOutput) {
+    let already_injected = state.context().iter().any(|msg| {
+        msg.metadata()
+            .get(INTERRUPTED_CALL_KEY)
+            .and_then(Value::as_str)
+            == Some(output.call_id.as_str())
+    });
+    if already_injected {
+        return;
+    }
+    let mut blocks: Vec<ContentBlock> = Vec::new();
+    if !output.thinking.is_empty() {
+        blocks.push(ContentBlock::Thinking(ThinkingBlock::new(
+            output.thinking.clone(),
+        )));
+    }
+    if !output.text.is_empty() {
+        blocks.push(ContentBlock::Text(TextBlock::new(output.text.clone())));
+    }
+    if blocks.is_empty() {
+        return;
+    }
+    let message = Msg::builder()
+        .role(MsgRole::Assistant)
+        .content(blocks)
+        .metadata_entry(INTERRUPTED_CALL_KEY, Value::String(output.call_id.clone()))
+        .build();
+    state.context_mut().push(message);
+}
+
 /// Answers the tool calls the turn already holds a result for.
 ///
 /// The journal and the checkpoint are written by different commits: a batch that records
@@ -1003,6 +1097,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use agentscope_core::journal::InterruptedOutput;
     use agentscope_core::message::{
         ContentBlock, Msg, MsgRole, TextBlock, ToolResultState, ToolUseBlock,
     };
@@ -1016,8 +1111,9 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{
-        answer_known_tool_results, resolve_offloaded_effects, run_delegations,
-        settle_cancelled_effects, HarnessContext, STATE_VERSION,
+        answer_known_tool_results, resolve_offloaded_effects, resume_interrupted_output,
+        run_delegations, settle_cancelled_effects, HarnessContext, INTERRUPTED_CALL_KEY,
+        STATE_VERSION,
     };
 
     fn state_with_tool_call(call_id: &str) -> AgentState {
@@ -1091,6 +1187,37 @@ mod tests {
     fn the_default_delegation_prefix_is_namespaced() {
         let adapter = super::AgentScopeHarnessAdapter::new(|| panic!("never builds"));
         assert_eq!(adapter.delegation_prefix, "durable_");
+    }
+
+    #[test]
+    fn an_interrupted_model_call_is_put_back_once() {
+        let mut state = AgentState::default();
+        let output = InterruptedOutput {
+            call_id: "call-1".to_string(),
+            text: "partial answer".to_string(),
+            thinking: "step".to_string(),
+            model: String::new(),
+            purpose: String::new(),
+        };
+
+        resume_interrupted_output(&mut state, &output);
+        assert_eq!(state.context().len(), 1);
+        let message = &state.context()[0];
+        assert_eq!(message.role(), MsgRole::Assistant);
+        assert!(matches!(message.content()[0], ContentBlock::Thinking(_)));
+        assert!(matches!(message.content()[1], ContentBlock::Text(_)));
+        assert_eq!(
+            message
+                .metadata()
+                .get(INTERRUPTED_CALL_KEY)
+                .and_then(Value::as_str),
+            Some("call-1")
+        );
+
+        // A second resume of the same call must not append a second copy: the marker is what
+        // keeps a crash after a resume from flooding the context.
+        resume_interrupted_output(&mut state, &output);
+        assert_eq!(state.context().len(), 1);
     }
 
     /// A turn with no tool facts yet: the delegation path records its own intent.
