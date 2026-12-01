@@ -281,6 +281,9 @@ pub fn is_multimodal_model(model_name: &str) -> bool {
         || lower.starts_with("qwen3.6")
         || lower.starts_with("qwen3.7")
         || lower.starts_with("qwen3.8")
+        // Prefix match, so `qwen-4-max` (with an extra hyphen) stays text-only, exactly
+        // like the qwen3.7/qwen3.8 rules (Java #4348).
+        || lower.starts_with("qwen4")
         || lower.contains("kimi-k")
 }
 
@@ -924,8 +927,24 @@ fn merge_history_text_and_parts(messages: &[Msg]) -> (String, Vec<DashScopeConte
                         crate::common::document::render(document)
                     )),
                 },
-                // Audio has no textual rendering in the Java text-mode merger.
-                ContentBlock::Audio(_) => {}
+                // Audio keeps a reference in the text history. Java renders it as a link
+                // and skips the extension check here: DashScope does not validate audio
+                // the way it validates images, so signed links without an extension still
+                // render (Java #4305).
+                ContentBlock::Audio(a) => {
+                    let rendered = match source_url(&a.source, |_| Ok(())) {
+                        Ok(url) => format!("{name}: [Audio: {url}]\n"),
+                        Err(e) => {
+                            crate::common::diagnostics::warn(
+                                "unsupported_media_type",
+                                "conversation.audio",
+                                &format!("failed to process AudioBlock: {e}"),
+                            );
+                            format!("{name}: [Audio - processing failed]\n")
+                        }
+                    };
+                    text.push_str(&rendered);
+                }
                 // Thinking blocks are never sent back to the model.
                 ContentBlock::Thinking(_) => {}
                 ContentBlock::ToolResult(tr) => {
@@ -1208,6 +1227,10 @@ mod tests {
             "qwen3.6-flash",
             "qwen3.7-plus",
             "qwen3.8-max",
+            "qwen4-max",
+            "Qwen4-Max",
+            "qwen4-max-2026-11-01",
+            "qwen4-max-preview",
             "kimi-k2.6",
         ] {
             assert!(is_multimodal_model(m), "{m} should be multimodal");
@@ -1217,6 +1240,7 @@ mod tests {
             "qwen3.7-max",
             "qwen3.7-max-2026-05-20",
             "qwen3.8-2.4t-a95b",
+            "qwen-4-max",
             "qwen3-max",
             "qwen-turbo",
         ] {
@@ -1876,6 +1900,59 @@ mod tests {
         assert!(
             error.to_string().contains("text-generation endpoint"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn text_merge_renders_audio_as_a_link() {
+        let group = vec![Msg::builder()
+            .role(MsgRole::User)
+            .name("Alice")
+            .content(vec![
+                ContentBlock::Text(TextBlock::new("listen")),
+                ContentBlock::Audio(
+                    agentscope_core::AudioBlock::builder()
+                        .source(Source::Url(agentscope_core::URLSource::new(
+                            "https://example.com/audio1.mp3",
+                        )))
+                        .build(),
+                ),
+            ])
+            .build()];
+        let merged = merge_conversation(&group, "PROMPT\n");
+        let text = match merged.content.as_ref().unwrap() {
+            DashScopeContent::Text(text) => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert!(text.contains("Alice: listen"), "{text}");
+        assert!(!text.contains("[Audio - processing failed]"), "{text}");
+        assert!(
+            text.contains("[Audio: https://example.com/audio1.mp3"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn text_merge_does_not_validate_audio_url_extensions() {
+        let group = vec![Msg::builder()
+            .role(MsgRole::User)
+            .name("Bob")
+            .content(vec![ContentBlock::Audio(
+                agentscope_core::AudioBlock::builder()
+                    .source(Source::Url(agentscope_core::URLSource::new(
+                        "https://cdn.example.com/signed/xyz?token=1",
+                    )))
+                    .build(),
+            )])
+            .build()];
+        let merged = merge_conversation(&group, "PROMPT\n");
+        let text = match merged.content.as_ref().unwrap() {
+            DashScopeContent::Text(text) => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert!(
+            text.contains("[Audio: https://cdn.example.com/signed/xyz"),
+            "{text}"
         );
     }
 
