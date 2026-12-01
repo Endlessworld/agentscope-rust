@@ -177,6 +177,26 @@ pub trait TaskRepository: Send + Sync {
         false
     }
 
+    /// Lists the session tasks together with their delivery state in one pass.
+    ///
+    /// The summary builder needs both, and asking [`Self::is_delivered`] once per task makes a
+    /// store that re-reads its record file answer with N+1 full reads before every model step
+    /// (Java #4463). A persistent repository overrides this to answer from a single read; the
+    /// default keeps the per-task behaviour so in-memory repositories stay compatible.
+    async fn list_tasks_with_delivery(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        filter: Option<TaskStatus>,
+    ) -> Vec<(Arc<BackgroundTask>, bool)> {
+        let mut out = Vec::new();
+        for task in self.list_tasks(ctx, session_id, filter).await {
+            let delivered = self.is_delivered(ctx, session_id, task.task_id()).await;
+            out.push((task, delivered));
+        }
+        out
+    }
+
     // ---------------------------------------------------------------------
     // Lifecycle. Persistent repositories override both; the defaults preserve the
     // behaviour of in-memory repositories that have nothing to release.

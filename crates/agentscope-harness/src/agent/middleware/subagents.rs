@@ -405,13 +405,14 @@ pub fn render_subagent_section(entries: &[SubagentEntry], is_session_mode: bool)
 /// or `None` if none.
 pub async fn build_task_summary(repo: &dyn TaskRepository, ctx: &RuntimeContext) -> Option<String> {
     let session = ctx.session_id().unwrap_or("").to_string();
-    let tasks = repo.list_tasks(ctx, &session, None).await;
+    // One pass over the session task table: asking `is_delivered` per task made the workspace
+    // store re-read and re-parse the whole file for every entry (N+1 reads before each model
+    // step, Java #4463).
     let mut visible = Vec::new();
-    for t in &tasks {
-        if repo.is_delivered(ctx, &session, t.task_id()).await {
-            continue;
+    for (task, delivered) in repo.list_tasks_with_delivery(ctx, &session, None).await {
+        if !delivered {
+            visible.push(task);
         }
-        visible.push(t);
     }
     if visible.is_empty() {
         return None;

@@ -16,6 +16,7 @@ use agentscope_core::error::Result;
 use agentscope_core::event::{AgentEvent, AgentEventType};
 use agentscope_core::formatter::render_message_text;
 use agentscope_core::message::{JsonMap, Msg, MsgRole, ToolResultBlock};
+use agentscope_core::model::Model;
 use agentscope_core::tool::{Tool, ToolExecutionContext};
 use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
@@ -25,7 +26,9 @@ use crate::agent::subagent::task::background::BackgroundTask;
 use crate::agent::subagent::task::repository::TaskRepository;
 use crate::agent::subagent::task::spec::TaskRunSpec;
 use crate::agent::subagent::task::{task_session_key_from_runtime, RemoteSubmitContext};
-use crate::agent::subagent::{SubagentDeclaration, SubagentSessionRepair, ToolkitProviderSlot};
+use crate::agent::subagent::{
+    SharedModelSlot, SubagentDeclaration, SubagentSessionRepair, ToolkitProviderSlot,
+};
 
 /// A subagent instance spawned by [`AgentSpawnTool`], addressable via its
 /// `agent_key` (and optionally its `label`) for follow-up `agent_send` turns.
@@ -276,6 +279,27 @@ pub struct AgentSpawnTool {
     /// The slot is shared with the subagent blueprint: this tool writes it, every leaf factory
     /// built from the blueprint reads it at spawn time.
     toolkit_provider: ToolkitProviderSlot,
+    /// Reads the parent model at spawn/send time, so every child turn pins the model the
+    /// parent is running right now. A child compaction summary then uses the same model
+    /// object as the parent instead of the one captured when the child was built.
+    model_slot: Option<SharedModelSlot>,
+}
+
+/// Releases a live entry when the child background future ends for any reason.
+///
+/// `tokio::spawn` drops the future on abort (`task_cancel`, `end_spawn`, parent shutdown), so a
+/// statement placed after `run_child_turn` only ever ran on the normal return: the entry stayed
+/// `finished = false` forever, could never be evicted, and its label was never released. A
+/// `Drop` guard runs on every exit path, including the aborted one.
+struct FinishedOnDrop {
+    live: Arc<Mutex<LiveRegistry>>,
+    key: String,
+}
+
+impl Drop for FinishedOnDrop {
+    fn drop(&mut self) {
+        AgentSpawnTool::mark_finished(self.live.as_ref(), &self.key);
+    }
 }
 
 impl AgentSpawnTool {
@@ -293,6 +317,7 @@ impl AgentSpawnTool {
             active_local: Arc::new(Mutex::new(HashMap::new())),
             live: Arc::new(Mutex::new(LiveRegistry::default())),
             toolkit_provider: ToolkitProviderSlot::default(),
+            model_slot: None,
         }
     }
 
@@ -323,6 +348,16 @@ impl AgentSpawnTool {
     /// leaf factories materialised from the blueprint.
     pub fn with_toolkit_provider_slot(mut self, slot: ToolkitProviderSlot) -> Self {
         self.toolkit_provider = slot;
+        self
+    }
+
+    /// Pins the parent model on every child turn this tool starts.
+    ///
+    /// The slot is read at spawn/send time, so a runtime model switch on the parent reaches
+    /// turns that start afterwards. A child compaction summary then uses the same model
+    /// object as the parent instead of the one the child was built with.
+    pub fn with_model_slot(mut self, slot: SharedModelSlot) -> Self {
+        self.model_slot = Some(slot);
         self
     }
 
@@ -761,9 +796,16 @@ impl Tool for AgentSpawnTool {
             let finished_key = key.clone();
             let event_sink = self.event_sink.clone();
             let task_child_session = child_session.clone();
+            let pinned_model = self.model_slot.as_ref().and_then(|slot| slot.get());
             TaskRunSpec::Adopted {
                 future: tokio::spawn(async move {
-                    let outcome = run_child_turn(
+                    // Released on every exit path, including an abort: a cancelled turn drops
+                    // this future, and an entry left `finished = false` could never be evicted.
+                    let _release = FinishedOnDrop {
+                        live: Arc::clone(&live),
+                        key: finished_key,
+                    };
+                    run_child_turn(
                         exec_agent,
                         repair,
                         effective_prompt,
@@ -771,12 +813,9 @@ impl Tool for AgentSpawnTool {
                         task_child_session,
                         parent,
                         event_sink,
+                        pinned_model,
                     )
-                    .await;
-                    // The child's run is over: release the registry slot so a long-lived parent
-                    // does not keep every child it ever spawned alive.
-                    AgentSpawnTool::mark_finished(&live, &finished_key);
-                    outcome
+                    .await
                 }),
                 // Persist the live card id: `session/load` replays this exact child instead of
                 // inventing a different one from the task id.
@@ -829,6 +868,7 @@ async fn run_child_turn(
     child_session: String,
     parent: Option<String>,
     sink: Option<SubagentEventSink>,
+    pinned_model: Option<Arc<dyn Model>>,
 ) -> Result<String> {
     let outcome = match child_turn(
         &agent,
@@ -837,6 +877,7 @@ async fn run_child_turn(
         &child_session,
         parent.as_deref(),
         sink.as_ref(),
+        pinned_model.clone(),
     )
     .await
     {
@@ -857,6 +898,7 @@ async fn run_child_turn(
                         &child_session,
                         parent.as_deref(),
                         sink.as_ref(),
+                        pinned_model,
                     )
                     .await
                 }
@@ -883,6 +925,7 @@ async fn child_turn(
     child_session: &str,
     parent: Option<&str>,
     sink: Option<&SubagentEventSink>,
+    pinned_model: Option<Arc<dyn Model>>,
 ) -> Result<String> {
     let message = if metadata.is_empty() {
         Msg::user(prompt)
@@ -896,7 +939,10 @@ async fn child_turn(
             .build()
     };
     let messages = vec![message];
-    match sink {
+    // A child turn pins the model the parent is running right now, so the middlewares that
+    // resolve their own model (conversation compaction) summarise with the same object as the
+    // parent instead of the one captured when the child was built.
+    let result = match sink {
         Some(events) => {
             let events = events.clone();
             let child = child_session.to_string();
@@ -909,15 +955,12 @@ async fn child_turn(
                 });
             });
             agent
-                .call_streaming(messages, forward)
+                .call_streaming_with_pinned_model(messages, forward, pinned_model)
                 .await
-                .map(|m| render_message_text(&m, true))
         }
-        None => agent
-            .call(messages)
-            .await
-            .map(|m| render_message_text(&m, true)),
-    }
+        None => agent.call_with_pinned_model(messages, pinned_model).await,
+    };
+    result.map(|m| render_message_text(&m, true))
 }
 
 /// The marker closing a subagent's activity in the out-of-band channel.
@@ -1056,21 +1099,36 @@ impl Tool for AgentSendTool {
         let task_id = self.spawn.next_task_id("send");
         let child_for_record = child_session.clone();
         let metadata = parent_message_metadata(&ctx);
+        let pinned_model = self.spawn.model_slot.as_ref().and_then(|slot| slot.get());
+        let host_session = self.spawn.host_session();
+        let events = self.spawn.event_sink.clone();
+        let live = Arc::clone(&self.spawn.live);
+        let finished_key = key.clone();
         repo.put_task(
             &rt,
             &task_id,
             &agent_id,
             &session_id,
             TaskRunSpec::Adopted {
-                future: tokio::spawn(run_child_turn(
-                    agent,
-                    repair,
-                    message,
-                    metadata,
-                    child_session,
-                    self.spawn.host_session(),
-                    self.spawn.event_sink.clone(),
-                )),
+                future: tokio::spawn(async move {
+                    // A follow-up turn reuses the entry (so `touch` cleared `finished`); release
+                    // it again when this turn ends, including when it is aborted.
+                    let _release = FinishedOnDrop {
+                        live,
+                        key: finished_key,
+                    };
+                    run_child_turn(
+                        agent,
+                        repair,
+                        message,
+                        metadata,
+                        child_session,
+                        host_session,
+                        events,
+                        pinned_model,
+                    )
+                    .await
+                }),
                 child_session: Some(child_for_record),
             },
         )
@@ -1190,6 +1248,7 @@ mod tests {
 
     use agentscope_core::agent::{Agent, RuntimeContext};
     use agentscope_core::formatter::JsonSchema;
+    use agentscope_core::model::{ChatResponse, GenerateOptions, ToolSchema};
     use agentscope_core::state::AgentState;
     use agentscope_core::tool::Toolkit;
 
@@ -1297,6 +1356,7 @@ mod tests {
             "sub-test".to_string(),
             None,
             None,
+            None,
         )
         .await
         .expect("the replayed turn must succeed");
@@ -1351,6 +1411,7 @@ mod tests {
             "go".to_string(),
             JsonMap::new(),
             "sub-test".to_string(),
+            None,
             None,
             None,
         )
@@ -1481,6 +1542,7 @@ mod tests {
             "sub-test".to_string(),
             None,
             None,
+            None,
         )
         .await
         .expect("the spawn path settles the leftover outcome instead of reporting it");
@@ -1568,6 +1630,7 @@ mod tests {
             "sub-1".to_string(),
             Some("sub-parent".to_string()),
             Some(tx),
+            None,
         )
         .await
         .expect("the child turn succeeds");
@@ -1601,6 +1664,144 @@ mod tests {
         assert!(rx.recv().await.is_none(), "nothing follows the marker");
     }
 
+    /// A model that only names itself: the pinned-model test never streams from it.
+    struct NamedTestModel(&'static str);
+
+    impl Model for NamedTestModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<ToolSchema>,
+            _options: GenerateOptions,
+        ) -> futures::stream::BoxStream<'_, Result<ChatResponse>> {
+            Box::pin(futures::stream::empty())
+        }
+
+        fn model_name(&self) -> &str {
+            self.0
+        }
+
+        fn context_window_size(&self) -> usize {
+            128_000
+        }
+    }
+
+    /// A child that only answers a pinned turn, so a fallback to the plain call is visible.
+    struct PinnedChild {
+        pinned: Arc<Mutex<Vec<String>>>,
+        toolkit: Toolkit,
+    }
+
+    #[async_trait]
+    impl Agent for PinnedChild {
+        fn agent_id(&self) -> &str {
+            "pinned-child"
+        }
+        fn name(&self) -> &str {
+            "pinned-child"
+        }
+        fn description(&self) -> &str {
+            "pinned child"
+        }
+        fn interrupt(&self) {}
+        fn agent_state(&self) -> AgentState {
+            AgentState::default()
+        }
+        fn toolkit(&self) -> &Toolkit {
+            &self.toolkit
+        }
+    }
+
+    #[async_trait]
+    impl CallableAgent for PinnedChild {
+        async fn call(&self, _messages: Vec<Msg>) -> Result<Msg> {
+            panic!("a pinned child turn must not fall back to the unpinned call");
+        }
+
+        async fn call_with_pinned_model(
+            &self,
+            _messages: Vec<Msg>,
+            model: Option<Arc<dyn Model>>,
+        ) -> Result<Msg> {
+            if let Some(model) = model {
+                self.pinned
+                    .lock()
+                    .unwrap()
+                    .push(model.model_name().to_string());
+            }
+            Ok(Msg::assistant("pinned"))
+        }
+
+        async fn call_with_schema(&self, _messages: Vec<Msg>, _schema: JsonSchema) -> Result<Msg> {
+            Ok(Msg::assistant("schema"))
+        }
+    }
+
+    /// A child turn pins the model the parent is running right now, so a child compaction
+    /// summary uses the same model object as the parent instead of the build-time one.
+    #[tokio::test]
+    async fn a_child_turn_pins_the_model_it_was_given() {
+        let pinned = Arc::new(Mutex::new(Vec::<String>::new()));
+        let child = Arc::new(PinnedChild {
+            pinned: Arc::clone(&pinned),
+            toolkit: Toolkit::new(),
+        }) as Arc<dyn CallableAgent>;
+        let model: Arc<dyn Model> = Arc::new(NamedTestModel("parent-model"));
+        let out = child_turn(
+            &child,
+            "go".to_string(),
+            JsonMap::new(),
+            "sub-pinned",
+            None,
+            None,
+            Some(model),
+        )
+        .await
+        .expect("a pinned turn succeeds");
+        assert_eq!(out, "pinned");
+        assert_eq!(pinned.lock().unwrap().as_slice(), ["parent-model"]);
+    }
+
+    /// A cancelled child turn drops its future instead of returning through `run_child_turn`,
+    /// so the registry release has to live in a `Drop` guard: an entry left `finished = false`
+    /// could never be evicted and its label would never be released.
+    #[tokio::test]
+    async fn dropping_a_child_future_releases_its_registry_slot() {
+        let live = Arc::new(Mutex::new(LiveRegistry::default()));
+        let agent: Arc<dyn CallableAgent> = Arc::new(StreamingChild {
+            streaming_calls: Arc::new(AtomicUsize::new(0)),
+            plain_calls: Arc::new(AtomicUsize::new(0)),
+            toolkit: Toolkit::new(),
+        });
+        live.lock().unwrap().insert(
+            "agent:coder:1".to_string(),
+            SpawnedAgent {
+                agent_id: "coder".to_string(),
+                session_id: "sub-1".to_string(),
+                label: Some("worker".to_string()),
+                agent,
+                repair: None,
+                finished: false,
+                last_used: 0,
+            },
+        );
+
+        // What `tokio::spawn` does on abort: the future is dropped, never polled to completion.
+        drop(FinishedOnDrop {
+            live: Arc::clone(&live),
+            key: "agent:coder:1".to_string(),
+        });
+
+        let registry = live.lock().unwrap();
+        assert!(registry.entries["agent:coder:1"].finished);
+        // The label keeps addressing a finished entry (a follow-up `agent_send` revives it);
+        // it is released when the entry is evicted.
+        assert_eq!(
+            registry.labels.get("worker").map(String::as_str),
+            Some("agent:coder:1")
+        );
+    }
+
     #[tokio::test]
     async fn a_child_turn_without_a_sink_keeps_the_blocking_call() {
         let streaming_calls = Arc::new(AtomicUsize::new(0));
@@ -1611,6 +1812,7 @@ mod tests {
             "go".to_string(),
             JsonMap::new(),
             "sub-1".to_string(),
+            None,
             None,
             None,
         )
@@ -1777,9 +1979,17 @@ mod tests {
         });
         let mut metadata = JsonMap::new();
         metadata.insert("tenant".to_string(), serde_json::json!("acme"));
-        child_turn(&agent, "go".to_string(), metadata, "sub-meta", None, None)
-            .await
-            .expect("the child turn succeeds");
+        child_turn(
+            &agent,
+            "go".to_string(),
+            metadata,
+            "sub-meta",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the child turn succeeds");
         let seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(
             seen[0].get("tenant").and_then(|v| v.as_str()),

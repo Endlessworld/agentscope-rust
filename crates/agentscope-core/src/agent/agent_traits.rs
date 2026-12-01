@@ -8,6 +8,7 @@ use crate::error::Result;
 use crate::event::AgentEvent;
 use crate::formatter::JsonSchema;
 use crate::message::Msg;
+use crate::model::Model;
 use crate::state::AgentState;
 use crate::tool::Toolkit;
 
@@ -58,6 +59,33 @@ pub trait CallableAgent: Agent {
     ) -> Result<Msg> {
         let _ = sink;
         self.call(messages).await
+    }
+
+    /// Runs the agent with `model` pinned for this run, outranking the build-time model.
+    ///
+    /// A host that spawns a subagent pins the model the parent is using right now, so the
+    /// child summary (conversation compaction) uses the same model object as the parent
+    /// instead of a stale build-time one. `None` keeps the default behaviour; the default
+    /// implementation ignores the pin, so an agent that cannot host a per-run model stays
+    /// usable.
+    async fn call_with_pinned_model(
+        &self,
+        messages: Vec<Msg>,
+        model: Option<Arc<dyn Model>>,
+    ) -> Result<Msg> {
+        let _ = model;
+        self.call(messages).await
+    }
+
+    /// Streaming variant of [`Self::call_with_pinned_model`].
+    async fn call_streaming_with_pinned_model(
+        &self,
+        messages: Vec<Msg>,
+        sink: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+        model: Option<Arc<dyn Model>>,
+    ) -> Result<Msg> {
+        let _ = model;
+        self.call_streaming(messages, sink).await
     }
 
     /// Structured output: runs the agent with the given JSON schema and stores the

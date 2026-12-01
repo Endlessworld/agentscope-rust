@@ -745,6 +745,46 @@ impl TaskRepository for WorkspaceTaskRepository {
         map.get(task_id).map(|r| r.is_delivered()).unwrap_or(false)
     }
 
+    /// Lists tasks and their delivery state from a single read of the session task file.
+    ///
+    /// [`Self::is_delivered`] re-reads and re-parses the whole record map, so the summary
+    /// builder used to pay N+1 full reads for a session with N tasks before every model step
+    /// (Java #4463). The record map read here is the same one [`Self::list_tasks`] uses.
+    async fn list_tasks_with_delivery(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        filter: Option<TaskStatus>,
+    ) -> Vec<(Arc<BackgroundTask>, bool)> {
+        // Java registers the scope from `listTaskRecords` as well (WorkspaceManager:624).
+        register_task_scope(&self.state, ctx).await;
+        let path = self.tasks_path(session_id);
+        let map = read_records(self.state.fs.as_ref(), ctx, &path).await;
+        let mut result = Vec::new();
+        for (task_id, ws_record) in map {
+            let delivered = ws_record.is_delivered();
+            let key = local_key(&self.state, ctx, session_id, &task_id);
+            let local = self.state.local_tasks.lock().unwrap().get(&key).cloned();
+            let effective = if let Some(l) = local {
+                if !ws_record.status.is_terminal() {
+                    l
+                } else {
+                    self.synthetic_from_record(&ws_record)
+                }
+            } else {
+                self.synthetic_from_record(&ws_record)
+            };
+            let keep = match filter {
+                Some(f) => effective.get_task_status() == f,
+                None => true,
+            };
+            if keep {
+                result.push((effective, delivered));
+            }
+        }
+        result
+    }
+
     fn set_completion_callback(&self, callback: TaskCompletionCallback) {
         WorkspaceTaskRepository::set_completion_callback(self, callback);
     }
@@ -1784,6 +1824,42 @@ mod tests {
         // Unknown task ids are a no-op and must not create a record.
         repo.mark_delivered(&ctx, "sess", "nope").await;
         assert_eq!(read_records(fs.as_ref(), &ctx, &path).await.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The summary builder asks for tasks and their delivery state together, so the workspace
+    /// store answers from one read of the session task file instead of re-reading it per task
+    /// (Java #4463). The pairs must agree with what `list_tasks` and `is_delivered` report.
+    #[tokio::test]
+    async fn list_tasks_with_delivery_matches_the_separate_calls() {
+        let (dir, fs) = temp_fs("list_with_delivery");
+        let ctx = RuntimeContext::default();
+        let path = tasks_path("parent", "sess");
+        let mut map = BTreeMap::new();
+        let mut done = TaskRecord::new("done", "sub1", "parent", "sess");
+        done.status = TaskStatus::Completed;
+        let live = TaskRecord::new("live", "sub1", "parent", "sess");
+        map.insert("done".to_string(), done);
+        map.insert("live".to_string(), live);
+        write_records(fs.as_ref(), &ctx, &path, &map).await;
+
+        let repo = WorkspaceTaskRepository::new(fs.clone(), "parent");
+        repo.mark_delivered(&ctx, "sess", "done").await;
+
+        let mut together = repo.list_tasks_with_delivery(&ctx, "sess", None).await;
+        together.sort_by(|a, b| a.0.task_id().cmp(b.0.task_id()));
+        let mut separate = repo.list_tasks(&ctx, "sess", None).await;
+        separate.sort_by(|a, b| a.task_id().cmp(b.task_id()));
+        assert_eq!(together.len(), separate.len());
+        for ((task, delivered), listed) in together.iter().zip(separate.iter()) {
+            assert_eq!(task.task_id(), listed.task_id());
+            assert_eq!(
+                *delivered,
+                repo.is_delivered(&ctx, "sess", listed.task_id()).await
+            );
+        }
+        let flags: Vec<bool> = together.iter().map(|(_, d)| *d).collect();
+        assert_eq!(flags, vec![true, false], "done delivered, live not");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

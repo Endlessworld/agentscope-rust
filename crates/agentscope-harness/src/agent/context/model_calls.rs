@@ -14,13 +14,28 @@ use std::sync::Arc;
 
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::message::{ContentBlock, Msg};
-use agentscope_core::model::{ChatResponse, GenerateOptions, Model};
+use agentscope_core::model::{ChatResponse, GenerateOptions, Model, ModelUtils};
 use futures::StreamExt;
 
 use super::builder::ContextPipeline;
 use super::item::ContextPurpose;
 use super::policy::ContextPolicy;
 use super::source::ContextRequest;
+
+/// Hard ceiling for one auxiliary (summary) model call.
+///
+/// An auxiliary call runs off the reasoning path: nothing else observes its progress, and the
+/// caller (conversation compaction, memory flush) blocks on it before the next step. A provider
+/// stream that never ends therefore wedges the whole turn without an error and without any
+/// visible model dispatch. The bounded wait turns that into an ordinary error, which the
+/// callers already treat as recoverable: compaction records a failure and retries on a later
+/// step instead of stopping the agent.
+///
+/// Tests use a much shorter ceiling so a stalled stream can be exercised without waiting.
+#[cfg(not(test))]
+const AUXILIARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg(test)]
+const AUXILIARY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Runs one auxiliary (summary) model call and returns every streamed response chunk.
 ///
@@ -32,7 +47,24 @@ use super::source::ContextRequest;
 ///
 /// Errors from preparation (budget, invalid tool pairs) and from the model stream are returned
 /// unchanged: it is the caller's decision whether an auxiliary failure is fatal.
+///
+/// The call is bounded by [`AUXILIARY_TIMEOUT`]; an expired deadline is reported as an
+/// [`crate::Error::Model`] error so a caller can recover instead of waiting forever.
 pub async fn auxiliary(
+    model: Arc<dyn Model>,
+    messages: Vec<Msg>,
+    ctx: Option<&RuntimeContext>,
+) -> crate::Result<Vec<ChatResponse>> {
+    match tokio::time::timeout(AUXILIARY_TIMEOUT, auxiliary_inner(model, messages, ctx)).await {
+        Ok(result) => result,
+        Err(_) => Err(crate::Error::Model(format!(
+            "auxiliary model call did not finish within {AUXILIARY_TIMEOUT:?}"
+        ))),
+    }
+}
+
+/// The unbounded body of [`auxiliary`]; the public entry point only adds the ceiling.
+async fn auxiliary_inner(
     model: Arc<dyn Model>,
     messages: Vec<Msg>,
     ctx: Option<&RuntimeContext>,
@@ -45,15 +77,15 @@ pub async fn auxiliary(
         purpose: ContextPurpose::Summary,
     };
 
+    // Same retry/timeout policy as a reasoning call. Without it the provider applies whatever
+    // its own client defaults are, and some honour no total deadline at all: the summary
+    // request of a compaction could then sit on a half-open connection forever.
+    let mut options = GenerateOptions::default();
+    ModelUtils::ensure_default_execution_config(&mut options);
+
     let pipeline = ContextPipeline::with_policy(ContextPolicy::default());
     let prepared = pipeline
-        .prepare(
-            Arc::clone(&model),
-            request,
-            messages,
-            Vec::new(),
-            GenerateOptions::default(),
-        )
+        .prepare(Arc::clone(&model), request, messages, Vec::new(), options)
         .await?;
 
     // Journal the auxiliary boundary exactly like a reasoning dispatch: the wrapper only
@@ -114,6 +146,8 @@ mod tests {
         fail: bool,
         seen_messages: Arc<Mutex<Vec<String>>>,
         seen_tools: Arc<Mutex<Vec<String>>>,
+        /// Whether each call carried the framework default execution policy.
+        seen_execution: Arc<Mutex<Vec<bool>>>,
     }
 
     impl RecordingModel {
@@ -124,6 +158,7 @@ mod tests {
                 fail: false,
                 seen_messages: Arc::new(Mutex::new(Vec::new())),
                 seen_tools: Arc::new(Mutex::new(Vec::new())),
+                seen_execution: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -140,8 +175,12 @@ mod tests {
             &self,
             messages: Vec<Msg>,
             tools: Vec<ToolSchema>,
-            _options: GenerateOptions,
+            options: GenerateOptions,
         ) -> BoxStream<'_, crate::Result<ChatResponse>> {
+            self.seen_execution
+                .lock()
+                .unwrap()
+                .push(options.execution_config.is_some());
             self.seen_messages
                 .lock()
                 .unwrap()
@@ -202,6 +241,55 @@ mod tests {
         assert!(rendered.contains("I like Rust"), "{rendered}");
         // An auxiliary call never carries tool schemas.
         assert!(seen_tools.lock().unwrap().is_empty());
+    }
+
+    /// The auxiliary path must run under the same retry/timeout policy as a reasoning call:
+    /// without it the provider default governs a summary the whole turn blocks on, and some
+    /// clients leave that default as "no deadline at all".
+    #[tokio::test]
+    async fn an_auxiliary_call_carries_the_default_execution_config() {
+        let model = Arc::new(RecordingModel::new(vec!["ok"], 128_000));
+        let seen = Arc::clone(&model.seen_execution);
+        auxiliary_text(model, vec![Msg::user("hi")], None)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), &[true]);
+    }
+
+    /// A provider stream that never ends must not wedge the caller: conversation compaction
+    /// blocks on the summary before its next reasoning step. The bounded wait turns it into
+    /// an ordinary error the caller already treats as recoverable.
+    struct StalledModel;
+
+    impl Model for StalledModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<ToolSchema>,
+            _options: GenerateOptions,
+        ) -> BoxStream<'_, crate::Result<ChatResponse>> {
+            Box::pin(stream::pending::<crate::Result<ChatResponse>>())
+        }
+
+        fn model_name(&self) -> &str {
+            "stalled"
+        }
+
+        fn context_window_size(&self) -> usize {
+            128_000
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_auxiliary_call_times_out_instead_of_blocking_the_turn() {
+        let err = auxiliary(
+            Arc::new(StalledModel),
+            vec![Msg::user("summarise the conversation")],
+            None,
+        )
+        .await
+        .expect_err("a stalled summary must fail instead of blocking");
+        assert!(matches!(err, crate::Error::Model(_)), "{err}");
     }
 
     struct FixedSource(Vec<ContextBlock>);

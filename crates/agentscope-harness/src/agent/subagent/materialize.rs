@@ -518,6 +518,13 @@ impl LeafFactory {
         if let Some(model) = model {
             builder = builder.model(model);
         }
+        // The compactor summarises with the parent model object, not with a per-child copy:
+        // a declaration that names its own `model` still compacts with the model the parent
+        // runs, so a summary can never hang on a different provider client than the one the
+        // parent keeps healthy.
+        if let Some(parent_model) = parent_model.clone() {
+            builder = builder.compaction_model(parent_model);
+        }
         if let Some(filter) = &self.skill_filter {
             builder = builder.skill_filter(filter.clone());
         }
