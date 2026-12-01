@@ -2810,12 +2810,30 @@ impl HarnessAgentBuilder {
         if let (Some(client), Some(context)) =
             (self.teams_client.clone(), self.teams_context.clone())
         {
-            toolkit.register_tool(Arc::new(TeamTool::new(Arc::clone(&client))));
-            middleware.add(Box::new(TeamsMiddleware::from_context(
-                client,
-                &context,
-                agent_id.clone(),
-            )));
+            // A context without a team id would register a tool that can never
+            // succeed and a middleware that renders nothing: refuse loudly instead
+            // of failing silently on every turn.
+            if context.resolved_team_id().is_none() {
+                tracing::warn!(
+                    "teams_mode ignored: TeamContext.team_id is empty, so the team tool and \
+                     TeamsMiddleware were not registered"
+                );
+            } else {
+                let teams = Arc::new(TeamsMiddleware::from_context(
+                    Arc::clone(&client),
+                    &context,
+                    agent_id.clone(),
+                ));
+                if let Some(bus) = message_bus.clone() {
+                    teams.wire_message_bus(bus, agent_id.clone());
+                }
+                // Registered before the chain clones the Arc: the registry keeps a
+                // weak reference, so the middleware unregisters itself when dropped.
+                TeamsMiddleware::register_wakeup(&teams);
+                toolkit.register_tool(Arc::new(TeamTool::new(client, context.clone())));
+                let as_middleware: Arc<dyn agentscope_core::middleware::Middleware> = teams;
+                middleware.add_arc(as_middleware);
+            }
         }
 
         // ---- Subagent orchestration ----
