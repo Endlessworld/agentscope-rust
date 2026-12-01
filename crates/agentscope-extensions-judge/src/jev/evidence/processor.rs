@@ -779,6 +779,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// Wall-clock budget for the scripted tests. Deliberately generous: a scheduling stall on a
+    /// loaded machine must never surface as an execution TIMEOUT (the CI flake fixed on the
+    /// Java side).
+    const TEST_BUDGET: Duration = Duration::from_secs(60);
+
     fn passage(id: &str, text: &str) -> JevPassage {
         JevPassage::plain(id, text, "v1").unwrap()
     }
@@ -804,7 +809,7 @@ mod tests {
             Policy::demonstration(),
             Limits::defaults(),
             0.5,
-            Options::new(mode, Duration::from_secs(2), "v1").unwrap(),
+            Options::new(mode, TEST_BUDGET, "v1").unwrap(),
         )
         .unwrap()
     }
@@ -1092,7 +1097,7 @@ mod tests {
             Policy::demonstration(),
             Limits::new(1, 4, 10, 32_000, 1).unwrap(),
             0.5,
-            Options::new(Mode::Shadow, Duration::from_secs(2), "v1").unwrap(),
+            Options::new(Mode::Shadow, TEST_BUDGET, "v1").unwrap(),
         )
         .unwrap();
         let decision = processor
@@ -1117,7 +1122,7 @@ mod tests {
             Policy::demonstration(),
             Limits::new(4, 100, 10, 32_000, 1).unwrap(),
             0.5,
-            Options::new(Mode::Shadow, Duration::from_secs(2), "v1").unwrap(),
+            Options::new(Mode::Shadow, TEST_BUDGET, "v1").unwrap(),
         )
         .unwrap();
         let decision = processor

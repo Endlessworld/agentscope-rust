@@ -136,9 +136,28 @@ impl Default for RetryPolicy {
 /// Trailing slashes are trimmed, an already-versioned base gets `/systemone`, and a base that
 /// already ends in the endpoint is used as-is.
 pub fn system_one_url(base_url: &str) -> String {
+    system_one_url_with_path(base_url, None)
+}
+
+/// Builds the System One URL, honouring a configured endpoint path
+/// (`JevClient.systemOneUrl`).
+///
+/// A custom path replaces the default `/v1/systemone`: a base URL the path already ends with is
+/// used as-is, a `/v1/...` path is spliced onto a base URL already ending in `/v1` without
+/// repeating the segment, and anything else is appended.
+pub fn system_one_url_with_path(base_url: &str, endpoint_path: Option<&str>) -> String {
     let mut normalized = base_url.trim();
     while normalized.len() > 1 && normalized.ends_with('/') {
         normalized = &normalized[..normalized.len() - 1];
+    }
+    if let Some(path) = endpoint_path {
+        if normalized.ends_with(path) {
+            return normalized.to_string();
+        }
+        if normalized.ends_with("/v1") && path.starts_with("/v1/") {
+            return format!("{normalized}{}", &path["/v1".len()..]);
+        }
+        return format!("{normalized}{path}");
     }
     if normalized.ends_with(SYSTEM_ONE_ENDPOINT) {
         return normalized.to_string();
@@ -147,6 +166,23 @@ pub fn system_one_url(base_url: &str) -> String {
         return format!("{normalized}/systemone");
     }
     format!("{normalized}{SYSTEM_ONE_ENDPOINT}")
+}
+
+/// Normalises a configured endpoint path (`JevClient.normalizeEndpointPath`).
+///
+/// The value is trimmed, rejected when blank and forced to start with `/`.
+pub fn normalize_endpoint_path(value: &str) -> Result<String, crate::error::JevError> {
+    let normalized = value.trim();
+    if normalized.is_empty() {
+        return Err(crate::error::JevError::invalid(
+            "endpointPath must not be blank",
+        ));
+    }
+    Ok(if normalized.starts_with('/') {
+        normalized.to_string()
+    } else {
+        format!("/{normalized}")
+    })
 }
 
 /// Picks the API key from the two environment values Java reads, preferring the non-blank one.

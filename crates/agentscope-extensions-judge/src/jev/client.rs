@@ -24,8 +24,8 @@ use crate::http::{
 use super::dto::{SystemOneRequest, SystemOneResult};
 use super::validation::{validate_request, validate_result};
 use super::{
-    api_key_from_env, error_message, system_one_url, RetryPolicy, DEFAULT_BASE_URL, DEFAULT_MODEL,
-    DEFAULT_TIMEOUT_MILLIS,
+    api_key_from_env, error_message, normalize_endpoint_path, system_one_url_with_path,
+    RetryPolicy, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_TIMEOUT_MILLIS,
 };
 
 /// Statuses [`JevClient`] retries.
@@ -46,6 +46,7 @@ pub struct JevClient {
     api_key: String,
     base_url: String,
     model: String,
+    endpoint_path: Option<String>,
     transport: Arc<dyn JudgeHttpTransport>,
     retry_policy: RetryPolicy,
     timeout: Duration,
@@ -56,6 +57,7 @@ impl std::fmt::Debug for JevClient {
         formatter
             .debug_struct("JevClient")
             .field("base_url", &self.base_url)
+            .field("endpoint_path", &self.endpoint_path)
             .field("model", &self.model)
             .field("retry_policy", &self.retry_policy)
             .field("timeout", &self.timeout)
@@ -89,9 +91,14 @@ impl JevClient {
         self.retry_policy
     }
 
+    /// The configured endpoint path, when set (`JevClient.endpointPath`).
+    pub fn endpoint_path(&self) -> Option<&str> {
+        self.endpoint_path.as_deref()
+    }
+
     /// The System One endpoint derived from the base URL (`JevClient.systemOneUrl`).
     pub fn system_one_url(&self) -> String {
-        system_one_url(&self.base_url)
+        system_one_url_with_path(&self.base_url, self.endpoint_path.as_deref())
     }
 
     /// Sends one System One request and returns the validated result.
@@ -225,6 +232,7 @@ pub struct JevClientBuilder {
     api_key: Option<String>,
     base_url: String,
     model: String,
+    endpoint_path: Option<String>,
     transport: Option<Arc<dyn JudgeHttpTransport>>,
     retry_policy: RetryPolicy,
     timeout: Duration,
@@ -236,6 +244,7 @@ impl Default for JevClientBuilder {
             api_key: api_key_from_env(),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
+            endpoint_path: None,
             transport: None,
             retry_policy: RetryPolicy::defaults(),
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MILLIS),
@@ -253,6 +262,16 @@ impl JevClientBuilder {
     /// Sets the base URL (defaults to [`DEFAULT_BASE_URL`]).
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
+        self
+    }
+
+    /// Sets a custom System One endpoint path, replacing the default `/v1/systemone`
+    /// (`JevClient.Builder#endpointPath`).
+    ///
+    /// The value is trimmed and forced to start with `/`; a blank value is rejected by
+    /// [`Self::build`].
+    pub fn endpoint_path(mut self, endpoint_path: impl Into<String>) -> Self {
+        self.endpoint_path = Some(endpoint_path.into());
         self
     }
 
@@ -293,6 +312,10 @@ impl JevClientBuilder {
         if self.timeout.is_zero() {
             return Err(JevError::invalid("timeout must be positive"));
         }
+        let endpoint_path = match self.endpoint_path.as_deref() {
+            Some(value) => Some(normalize_endpoint_path(value)?),
+            None => None,
+        };
         let transport = match self.transport {
             Some(transport) => transport,
             None => Arc::new(ReqwestJudgeTransport::new().map_err(|error| {
@@ -302,6 +325,7 @@ impl JevClientBuilder {
         Ok(JevClient {
             api_key,
             base_url,
+            endpoint_path,
             model: self.model,
             transport,
             retry_policy: self.retry_policy,
@@ -694,6 +718,51 @@ mod tests {
         assert_eq!(
             build("http://typesafe.test").timeout(),
             Duration::from_millis(5_000)
+        );
+    }
+
+    #[test]
+    fn endpoint_path_matches_java_normalization() {
+        let build = |base_url: &str, path: &str| {
+            JevClient::builder()
+                .api_key("k")
+                .base_url(base_url)
+                .endpoint_path(path)
+                .transport(Arc::new(ScriptedTransport::new(vec![])))
+                .build()
+        };
+        let url = |base_url: &str, path: &str| build(base_url, path).unwrap().system_one_url();
+
+        assert_eq!(
+            build("http://typesafe.test/v1", "/v1/systemone")
+                .unwrap()
+                .endpoint_path(),
+            Some("/v1/systemone")
+        );
+        // Appended verbatim when the base URL is unrelated to the path.
+        assert_eq!(
+            url("http://typesafe.test", "/v2/score"),
+            "http://typesafe.test/v2/score"
+        );
+        // A `/v1/...` path is spliced onto a base already ending in `/v1`.
+        assert_eq!(
+            url("http://typesafe.test/v1", "/v1/score"),
+            "http://typesafe.test/v1/score"
+        );
+        // A base URL that already ends with the path is used as-is.
+        assert_eq!(
+            url("http://typesafe.test/v1/score", "/v1/score"),
+            "http://typesafe.test/v1/score"
+        );
+        // Missing leading slash is added and surrounding whitespace trimmed.
+        assert_eq!(
+            url("http://typesafe.test", "  v2/score  "),
+            "http://typesafe.test/v2/score"
+        );
+        // Blank is rejected at build time, never at call time.
+        assert_eq!(
+            build("http://typesafe.test", "   ").unwrap_err().message(),
+            "endpointPath must not be blank"
         );
     }
 
