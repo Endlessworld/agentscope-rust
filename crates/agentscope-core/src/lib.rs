@@ -63,7 +63,7 @@ pub use message::{
 pub use middleware::{
     ActingInput, ActingResultsHandle, ActingResultsSnapshot, ActivePointsResolver, AgentInput,
     ExtensionPoint, FinalAnswerFilterMiddleware, Middleware, MiddlewareChain, ModelCallInput, Next,
-    PointParticipants, ReasoningInput, TaskReminderMiddleware,
+    PointParticipants, ReasoningInput,
 };
 pub use model::{
     indicates_output_limit, resolve_context_window, CachePolicy, ChatResponse, ChatResponseBuilder,

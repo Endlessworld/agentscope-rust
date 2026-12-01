@@ -38,7 +38,7 @@ use crate::message::{
 };
 use crate::middleware::{
     ActingInput, ActingResultsHandle, AgentInput, EventStream, ExtensionPoint, MiddlewareChain,
-    ModelCallInput, Next, ReasoningInput, TaskReminderMiddleware,
+    ModelCallInput, Next, ReasoningInput,
 };
 use crate::model::{ExecutionConfig, GenerateOptions, Model, ModelUtils};
 use crate::permission::{
@@ -1812,7 +1812,7 @@ impl ReActAgentBuilder {
         self.permission_context = Some(ctx);
         self
     }
-    /// Enables or disables the built-in `todo_write` tool + `TaskReminderMiddleware` (default on).
+    /// Enables or disables the built-in `todo_write` tool (default on).
     pub fn todo_tool(mut self, v: bool) -> Self {
         self.enable_todo_tool = v;
         self
@@ -1912,10 +1912,9 @@ impl ReActAgentBuilder {
             Arc::new(Mutex::new((*initial_state.tasks_context).clone()));
 
         let toolkit = self.toolkit.unwrap_or_default();
-        let mut chain = self.middleware_chain.unwrap_or_default();
+        let chain = self.middleware_chain.unwrap_or_default();
         if self.enable_todo_tool {
             toolkit.register_tool(Arc::new(TodoWriteTool::new(Arc::clone(&tasks))));
-            chain.add(Box::new(TaskReminderMiddleware::new(Arc::clone(&tasks))));
         }
         // Java `configureTodoTools`: requirement proposals are an independent opt-in. The tool
         // gets the shared task bag (Java `stateInjected` mutates `AgentState.tasksContext`) so a

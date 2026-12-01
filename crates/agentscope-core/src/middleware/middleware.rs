@@ -12,6 +12,21 @@ use crate::message::Msg;
 pub type Next<T> = Box<dyn FnOnce(T) -> EventStream + Send>;
 
 /// Middleware provides interception at key execution points (onion pattern).
+///
+/// # HARD CONSTRAINT — every implementation must be prompt-cache safe
+///
+/// A provider caches a request as its longest common token prefix. An implementation that
+/// rewrites, reorders, inserts into, or drops a message that is already part of the
+/// conversation prefix invalidates every cached token after the mutation point; touching
+/// `messages[0]` (the system prompt) invalidates the whole request.
+///
+/// Therefore, at `on_reasoning` / `on_model_call`:
+/// - append evolving state at the **tail** with [`super::append_state_reminder`];
+/// - never rebuild the system prompt or edit an already-sent message;
+/// - only budget-driven rewrites (compaction, eviction) may touch history, and each one is a
+///   deliberate, one-off cache reset.
+///
+/// This is a project-level invariant, not a style preference. When in doubt: append, never edit.
 #[async_trait]
 pub trait Middleware: Send + Sync {
     /// Execution priority, mirroring Java `MiddlewareBase.order()`. Higher values run

@@ -2127,7 +2127,7 @@ impl HarnessAgentBuilder {
         self
     }
 
-    /// Enables the built-in task list tool (`todo_write` + reminder middleware),
+    /// Enables the built-in task list tool (`todo_write`),
     /// mirroring Java `enableTaskList`.
     pub fn enable_task_list(mut self, enabled: bool) -> Self {
         self.enable_task_list = Some(enabled);
