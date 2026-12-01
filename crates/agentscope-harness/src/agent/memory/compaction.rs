@@ -277,6 +277,28 @@ impl CompactionConfig {
 
     /// Returns a copy with effective trigger/keep token values resolved from a model's
     /// context window (dynamic mode).
+    /// Returns a copy whose prune exclusions also contain `declared_non_prunable`: tool
+    /// names whose registration declares them non-prunable (Java
+    /// `CompactionConfig.withPruneExclusions`). Returns `self` when pruning is disabled or
+    /// nothing is declared.
+    pub fn with_prune_exclusions(&self, declared_non_prunable: &HashSet<String>) -> Self {
+        let Some(prune) = self.prune.clone() else {
+            return self.clone();
+        };
+        if declared_non_prunable.is_empty() {
+            return self.clone();
+        }
+        let mut excluded = prune.excluded_tools.clone();
+        excluded.extend(declared_non_prunable.iter().cloned());
+        Self {
+            prune: Some(PruneConfig {
+                excluded_tools: excluded,
+                ..prune
+            }),
+            ..self.clone()
+        }
+    }
+
     pub fn with_effective(&self, trigger_tokens: usize, keep_tokens: usize) -> Self {
         let mut c = self.clone();
         c.trigger_tokens = trigger_tokens;
@@ -1298,6 +1320,13 @@ fn truncate_tool_use_block(tu: &ToolUseBlock, cfg: &TruncateArgsConfig) -> ToolU
         .build()
 }
 
+/// Metadata key marking a tool result that pruning already rewrote.
+///
+/// A preview sits close to `max_output_chars`, so without the marker the next pass
+/// treats it as a fresh candidate and rewrites the canonical history again (Java
+/// `ConversationCompactor.pruneToolResults`, #4361).
+pub const METADATA_PRUNED: &str = "agentscope_pruned";
+
 /// Prunes old oversized tool results, protecting the most recent budget.
 pub fn prune_tool_results(messages: &[Msg], prune: Option<&PruneConfig>) -> Vec<Msg> {
     let Some(prune) = prune else {
@@ -1331,7 +1360,9 @@ pub fn prune_tool_results(messages: &[Msg], prune: Option<&PruneConfig>) -> Vec<
             }
             // Charge this result only, not every sibling in a batched tool message.
             let tokens = estimate_single_tool_result_cost(msg, tr);
-            if protected_tokens < protect_budget {
+            // An already-pruned result is never a candidate again, but it still consumes the
+            // protection budget so the window it occupies keeps the same size.
+            if protected_tokens < protect_budget || tr.metadata.contains_key(METADATA_PRUNED) {
                 protected_tokens += tokens;
                 continue;
             }
@@ -1352,11 +1383,13 @@ pub fn prune_tool_results(messages: &[Msg], prune: Option<&PruneConfig>) -> Vec<
         };
         let text = extract_tool_result_text(tr);
         let preview = build_prune_preview(&text, max_chars);
+        let mut metadata = tr.metadata.clone();
+        metadata.insert(METADATA_PRUNED.to_string(), serde_json::json!(true));
         let pruned = ToolResultBlock::builder()
             .id(tr.id.clone().unwrap_or_default())
             .name(tr.name.clone().unwrap_or_default())
             .output(ContentBlock::Text(TextBlock::new(preview)))
-            .metadata(tr.metadata.clone())
+            .metadata(metadata)
             .state(tr.state)
             .build();
         let mut new_blocks = (*msg.content).clone();
@@ -1405,6 +1438,18 @@ fn build_prune_preview(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declared_non_prunable_tools_join_prune_exclusions() {
+        let mut config = CompactionConfig::default();
+        config.prune = Some(PruneConfig::defaults());
+        let declared: std::collections::HashSet<String> =
+            ["custom_tool".to_string()].into_iter().collect();
+        let effective = config.with_prune_exclusions(&declared);
+        let prune = effective.prune.expect("prune config");
+        assert!(prune.excluded_tools.contains("custom_tool"));
+        assert!(prune.excluded_tools.contains("read_file"));
+    }
+
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
@@ -1595,6 +1640,42 @@ mod tests {
             .await
             .unwrap();
         assert!(replacement.is_some(), "pruning must not hide the real size");
+    }
+
+    #[test]
+    fn pruning_the_same_history_twice_changes_nothing() {
+        // A preview sits just above the cap, so a second pass used to treat it as a fresh
+        // candidate and rewrite the canonical history again (Java #4361).
+        let mut messages = Vec::new();
+        for i in 0..4 {
+            let id = format!("call-{i}");
+            messages.push(Msg::assistant_blocks(vec![ContentBlock::ToolUse(
+                ToolUseBlock::new(id.clone(), "shell", Default::default()),
+            )]));
+            messages.push(Msg::tool_blocks(vec![ToolResultBlock::new(
+                &id,
+                "shell",
+                vec![ContentBlock::Text(TextBlock::new("x".repeat(5_000)))],
+            )]));
+        }
+        let prune = PruneConfig {
+            protect_tokens: 0,
+            minimum_tokens: 0,
+            max_output_chars: 100,
+            excluded_tools: HashSet::new(),
+        };
+        let first = prune_tool_results(&messages, Some(&prune));
+        assert_ne!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(&messages).unwrap(),
+            "the first pass must prune"
+        );
+        let second = prune_tool_results(&first, Some(&prune));
+        assert_eq!(
+            serde_json::to_value(&second).unwrap(),
+            serde_json::to_value(&first).unwrap(),
+            "a second pass must leave already-pruned results alone"
+        );
     }
 
     #[test]

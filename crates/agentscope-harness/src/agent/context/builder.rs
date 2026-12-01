@@ -74,6 +74,9 @@ pub struct ContextEviction {
     pub fs: Arc<dyn crate::filesystem::Filesystem>,
     /// Thresholds and exclusions, shared with the eviction middleware.
     pub config: crate::agent::memory::ToolResultEvictionConfig,
+    /// Tool names that declare themselves non-evictable, merged with the configured
+    /// exclusions on every eviction pass.
+    pub never_evict: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for ContextPipelineConfig {
@@ -333,6 +336,7 @@ impl ContextPipeline {
                     &eviction.config,
                     &agent_name,
                     &fs_ctx,
+                    &eviction.never_evict,
                     current,
                     &mut replacements,
                 )

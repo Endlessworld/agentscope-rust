@@ -7,7 +7,7 @@
 //! compact head+tail preview placeholder marked as evicted in metadata so it is not
 //! recursively evicted on later turns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use agentscope_core::agent::RuntimeContext;
@@ -34,12 +34,24 @@ pub(crate) struct ToolResultFingerprint {
 pub struct ToolResultEvictionMiddleware {
     fs: Arc<dyn Filesystem>,
     config: ToolResultEvictionConfig,
+    never_evict: HashSet<String>,
 }
 
 impl ToolResultEvictionMiddleware {
     /// Creates a middleware with the given config.
     pub fn new(fs: Arc<dyn Filesystem>, config: ToolResultEvictionConfig) -> Self {
-        Self { fs, config }
+        Self {
+            fs,
+            config,
+            never_evict: HashSet::new(),
+        }
+    }
+
+    /// Sets tool names that declare themselves non-evictable, merged with
+    /// `config.excluded_tool_names`.
+    pub fn with_never_evict(mut self, names: HashSet<String>) -> Self {
+        self.never_evict = names;
+        self
     }
 }
 
@@ -53,6 +65,7 @@ impl Middleware for ToolResultEvictionMiddleware {
         let ctx = ctx.clone();
         let fs = self.fs.clone();
         let config = self.config.clone();
+        let never_evict = self.never_evict.clone();
         let agent_name = ctx.agent_name.clone().unwrap_or_default();
         // `input` is owned here: move the conversation into the future instead of deep-copying
         // it. For a long session that copy is megabytes on every reasoning step.
@@ -64,8 +77,16 @@ impl Middleware for ToolResultEvictionMiddleware {
 
         let fut = async move {
             let mut replacements: HashMap<ToolResultFingerprint, String> = HashMap::new();
-            let (rebuilt, changed) =
-                evict_messages(&fs, &config, &agent_name, &ctx, messages, &mut replacements).await;
+            let (rebuilt, changed) = evict_messages(
+                &fs,
+                &config,
+                &agent_name,
+                &ctx,
+                &never_evict,
+                messages,
+                &mut replacements,
+            )
+            .await;
             if changed {
                 apply_to_state(&ctx, &replacements);
             }
@@ -128,6 +149,7 @@ pub(crate) async fn evict_messages(
     config: &ToolResultEvictionConfig,
     agent_name: &str,
     ctx: &RuntimeContext,
+    never_evict: &HashSet<String>,
     messages: Vec<Msg>,
     replacements: &mut HashMap<ToolResultFingerprint, String>,
 ) -> (Vec<Msg>, bool) {
@@ -135,7 +157,7 @@ pub(crate) async fn evict_messages(
     let mut changed = false;
     for msg in messages {
         let (msg, msg_changed) =
-            evict_message(fs, config, agent_name, ctx, msg, replacements).await;
+            evict_message(fs, config, agent_name, ctx, never_evict, msg, replacements).await;
         changed |= msg_changed;
         rebuilt.push(msg);
     }
@@ -151,6 +173,7 @@ async fn evict_message(
     config: &ToolResultEvictionConfig,
     agent_name: &str,
     ctx: &RuntimeContext,
+    never_evict: &HashSet<String>,
     mut msg: Msg,
     replacements: &mut HashMap<ToolResultFingerprint, String>,
 ) -> (Msg, bool) {
@@ -168,7 +191,7 @@ async fn evict_message(
                 if let Some(p) = replacements.get(&fp) {
                     Some(p.clone())
                 } else {
-                    let p = maybe_evict(fs, config, agent_name, ctx, tr).await;
+                    let p = maybe_evict(fs, config, agent_name, ctx, tr, never_evict).await;
                     if let Some(ref p) = p {
                         replacements.insert(fp, p.clone());
                     }
@@ -205,9 +228,10 @@ async fn maybe_evict(
     agent_name: &str,
     ctx: &RuntimeContext,
     tr: &ToolResultBlock,
+    never_evict: &HashSet<String>,
 ) -> Option<String> {
     let tool_name = tr.name.as_deref().unwrap_or_default();
-    if config.excluded_tool_names.contains(tool_name) {
+    if config.excluded_tool_names.contains(tool_name) || never_evict.contains(tool_name) {
         return None;
     }
     let full_text = tr.text_content();
@@ -341,7 +365,7 @@ mod tests {
             .build();
         let ctx = RuntimeContext::new();
         let tr = big_tool_result("0123456789ABCDEF");
-        let placeholder = maybe_evict(&fs, &config, "agent", &ctx, &tr).await;
+        let placeholder = maybe_evict(&fs, &config, "agent", &ctx, &tr, &HashSet::new()).await;
         assert!(placeholder.is_some());
         let p = placeholder.unwrap();
         assert!(p.contains("blobs"));
@@ -365,9 +389,11 @@ mod tests {
             .build();
         let ctx = RuntimeContext::new();
         let tr = big_tool_result("small");
-        assert!(maybe_evict(&fs, &config, "agent", &ctx, &tr)
-            .await
-            .is_none());
+        assert!(
+            maybe_evict(&fs, &config, "agent", &ctx, &tr, &HashSet::new())
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -390,8 +416,16 @@ mod tests {
             .build();
         let small = Msg::tool("call_2", "execute", "tiny");
         let messages = vec![big, small];
-        let (rebuilt, changed) =
-            evict_messages(&fs, &config, "agent", &ctx, messages, &mut HashMap::new()).await;
+        let (rebuilt, changed) = evict_messages(
+            &fs,
+            &config,
+            "agent",
+            &ctx,
+            &HashSet::new(),
+            messages,
+            &mut HashMap::new(),
+        )
+        .await;
         assert!(changed);
         assert_eq!(rebuilt.len(), 2);
         // oversized block replaced with placeholder + evicted metadata
@@ -444,6 +478,7 @@ mod tests {
             &config,
             "agent",
             &ctx,
+            &HashSet::new(),
             state.lock().unwrap().context().to_vec(),
             &mut replacements,
         )

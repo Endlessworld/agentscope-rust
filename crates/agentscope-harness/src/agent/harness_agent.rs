@@ -727,6 +727,23 @@ impl HarnessAgent {
         }
     }
 
+    /// Streams agent events with a structured-output format applied.
+    ///
+    /// Mirrors the Java `HarnessAgent#streamEvents(..., outputSchema, ctx)` overload
+    /// (#2919): the run is given `response_format`, so the final result event carries the
+    /// parsed structured reply.
+    pub fn stream_events_with_format(
+        &self,
+        messages: Vec<Msg>,
+        options: StreamOptions,
+        response_format: Option<agentscope_core::formatter::ResponseFormat>,
+    ) -> futures::stream::BoxStream<'static, agentscope_core::error::Result<AgentEvent>> {
+        match &self.agent {
+            Some(agent) => agent.stream_events_with_format(messages, options, response_format),
+            None => Box::pin(futures::stream::once(async move { Err(no_model_error()) })),
+        }
+    }
+
     /// Streams agent events with per-run context extensions.
     ///
     /// Extensions reach the embedded [`ReActAgent`]'s `RuntimeContext`, which is how a caller
@@ -972,6 +989,43 @@ impl CallableAgent for HarnessAgent {
         agent.unsubscribe();
         result
     }
+
+    /// Runs the embedded agent with `model` pinned for this run.
+    ///
+    /// The harness middlewares (conversation compaction) resolve their own model through
+    /// `RuntimeContext::pinned_model`, so pinning here is what makes a child summary use the
+    /// same model object as the parent instead of the build-time one.
+    async fn call_with_pinned_model(
+        &self,
+        messages: Vec<Msg>,
+        model: Option<Arc<dyn Model>>,
+    ) -> agentscope_core::error::Result<Msg> {
+        let Some(agent) = self.agent.as_ref() else {
+            return Err(no_model_error());
+        };
+        match model {
+            Some(model) => agent.call_with_pinned_model(messages, model).await,
+            None => agent.call(messages).await,
+        }
+    }
+
+    async fn call_streaming_with_pinned_model(
+        &self,
+        messages: Vec<Msg>,
+        sink: Arc<dyn Fn(agentscope_core::event::AgentEvent) + Send + Sync>,
+        model: Option<Arc<dyn Model>>,
+    ) -> agentscope_core::error::Result<Msg> {
+        let Some(agent) = self.agent.as_ref() else {
+            return Err(no_model_error());
+        };
+        agent.subscribe(Box::new(move |event| sink(event)));
+        let result = match model {
+            Some(model) => agent.call_with_pinned_model(messages, model).await,
+            None => agent.call(messages).await,
+        };
+        agent.unsubscribe();
+        result
+    }
 }
 
 /// Error returned when a `HarnessAgent` was built without a model.
@@ -1063,6 +1117,12 @@ pub struct HarnessAgentBuilder {
     /// Conversation-compaction configuration (`ConversationCompactionMiddleware`).
     /// This is the Java `CompactionMiddleware` equivalent.
     conversation_compaction_config: Option<super::memory::compaction::CompactionConfig>,
+    /// Model used for compaction summaries.
+    ///
+    /// Unset means "use the agent model". The same compactor also serves the
+    /// budget-overflow recovery path, so the choice applies there too (Java
+    /// `HarnessAgent.Builder.compactionModel`, #4351).
+    compaction_model: Option<Arc<dyn Model>>,
     plan_mode_enabled: bool,
     plan_mode_allow_shell: bool,
     plan_file_dir: String,
@@ -1221,6 +1281,7 @@ impl Default for HarnessAgentBuilder {
             memory_config: None,
             tool_result_eviction_config: None,
             conversation_compaction_config: None,
+            compaction_model: None,
             plan_mode_enabled: false,
             plan_mode_allow_shell: false,
             plan_file_dir: DEFAULT_PLAN_DIR.to_string(),
@@ -1608,6 +1669,16 @@ impl HarnessAgentBuilder {
     /// and replaced with `[summary] + preserved tail` once it exceeds the trigger.
     pub fn compaction(mut self, config: super::memory::compaction::CompactionConfig) -> Self {
         self.conversation_compaction_config = Some(config);
+        self
+    }
+
+    /// Selects the model used for compaction summaries.
+    ///
+    /// Falls back to the agent model when unset. Because the same compactor is handed to
+    /// the context compiler as the budget-overflow fallback, this choice also governs
+    /// snapshot-overflow recovery (Java `Builder.compactionModel`, #4351).
+    pub fn compaction_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.compaction_model = Some(model);
         self
     }
 
@@ -2386,6 +2457,30 @@ impl HarnessAgentBuilder {
             toolkit_config.execution_config = Some(config.clone());
             toolkit.set_config(toolkit_config);
         }
+        // Tools declaring themselves non-evictable are excluded from eviction in addition
+        // to the configured exclusion list (Java `ToolResultEvictionMiddleware.neverEvict`).
+        let non_evictable_tools: std::collections::HashSet<String> = toolkit
+            .tool_names()
+            .into_iter()
+            .filter(|name| {
+                toolkit
+                    .get_tool(name)
+                    .map(|tool| !tool.is_evictable())
+                    .unwrap_or(false)
+            })
+            .collect();
+        // Tools declaring `is_prunable() == false` fold into the prune exclusions (Java
+        // `CompactionConfig.withPruneExclusions`).
+        let non_prunable_tools: std::collections::HashSet<String> = toolkit
+            .tool_names()
+            .into_iter()
+            .filter(|name| {
+                toolkit
+                    .get_tool(name)
+                    .map(|tool| !tool.is_prunable())
+                    .unwrap_or(false)
+            })
+            .collect();
         // Model policy + caller defaults in one value: `build()` applies it to the embedded
         // agent and hands the same snapshot to subagents.
         let generate_options_defaults = self.effective_generate_options();
@@ -2520,6 +2615,7 @@ impl HarnessAgentBuilder {
                     pipeline = pipeline.with_eviction(crate::agent::context::ContextEviction {
                         fs: Arc::clone(&filesystem),
                         config: cfg,
+                        never_evict: non_evictable_tools.clone(),
                     });
                 }
             }
@@ -2573,7 +2669,11 @@ impl HarnessAgentBuilder {
         } else {
             self.conversation_compaction_config
                 .clone()
-                .zip(self.model.clone())
+                .map(|config| config.with_prune_exclusions(&non_prunable_tools))
+                .zip(effective_compaction_model(
+                    self.compaction_model.clone(),
+                    self.model.clone(),
+                ))
                 .map(|(config, model)| (Arc::new(ConversationCompactor::with_model(model)), config))
         };
 
@@ -2658,10 +2758,10 @@ impl HarnessAgentBuilder {
         // ---- Tool-result eviction ----
         if !self.disable_tool_result_eviction {
             if let Some(cfg) = tool_result_eviction_config.clone() {
-                middleware.add(Box::new(ToolResultEvictionMiddleware::new(
-                    Arc::clone(&filesystem),
-                    cfg,
-                )));
+                middleware.add(Box::new(
+                    ToolResultEvictionMiddleware::new(Arc::clone(&filesystem), cfg)
+                        .with_never_evict(non_evictable_tools.clone()),
+                ));
             }
         }
 
@@ -3136,6 +3236,10 @@ impl HarnessAgentBuilder {
             let mut spawn_builder = AgentSpawnTool::new(Arc::clone(&manager))
                 .with_task_repository(Arc::clone(&task_repo))
                 .with_toolkit_provider_slot(blueprint.toolkit_provider.clone())
+                // Each child turn pins the model the parent is running right now, so a
+                // child compaction summary uses the same model object as the parent
+                // instead of the one captured when the child was built.
+                .with_model_slot(blueprint.model.clone())
                 .with_exposure_sink(exposure_sink.clone());
             if let Some(events) = self.subagent_events.clone() {
                 spawn_builder = spawn_builder.with_event_sink(events);
@@ -3550,11 +3654,65 @@ impl MemoryFlushManager {
     }
 }
 
+/// The model compaction summaries run on: the dedicated one when configured, else the
+/// agent model (Java `Builder.compactionModel`, #4351).
+fn effective_compaction_model(
+    compaction_model: Option<Arc<dyn Model>>,
+    agent_model: Option<Arc<dyn Model>>,
+) -> Option<Arc<dyn Model>> {
+    compaction_model.or(agent_model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use agentscope_core::message::{ContentBlock as CoreBlock, Msg, TextBlock};
     use agentscope_core::model::{ChatResponse, GenerateOptions, Model, ToolSchema};
+
+    struct NamedModel(&'static str);
+
+    #[async_trait::async_trait]
+    impl Model for NamedModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<ToolSchema>,
+            _options: GenerateOptions,
+        ) -> futures::stream::BoxStream<'_, agentscope_core::error::Result<ChatResponse>> {
+            Box::pin(futures::stream::once(async {
+                Ok(ChatResponse::builder()
+                    .content(vec![CoreBlock::Text(TextBlock::new("ok"))])
+                    .build())
+            }))
+        }
+
+        fn model_name(&self) -> &str {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_dedicated_compaction_model_wins_over_the_agent_model() {
+        // Java #4351: the overflow-recovery path ignored the compaction model chosen on the
+        // builder and always summarized with the agent model.
+        let agent_model: Arc<dyn Model> = Arc::new(NamedModel("agent"));
+        let compaction_model: Arc<dyn Model> = Arc::new(NamedModel("compactor"));
+        let picked = effective_compaction_model(
+            Some(Arc::clone(&compaction_model)),
+            Some(Arc::clone(&agent_model)),
+        )
+        .expect("a model");
+        assert_eq!(picked.model_name(), "compactor");
+    }
+
+    #[test]
+    fn without_a_dedicated_model_compaction_uses_the_agent_model() {
+        let agent_model: Arc<dyn Model> = Arc::new(NamedModel("agent"));
+        let picked =
+            effective_compaction_model(None, Some(Arc::clone(&agent_model))).expect("a model");
+        assert_eq!(picked.model_name(), "agent");
+        assert!(effective_compaction_model(None, None).is_none());
+    }
 
     #[test]
     fn source_tool_groups_are_registered_and_active() {
