@@ -21,13 +21,13 @@ use agent_client_protocol::v1::schema::{
     NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, ResumeSessionRequest,
     ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionArchiveCapabilities,
     SessionArchiveFilter, SessionCapabilities, SessionCloseCapabilities, SessionDeleteCapabilities,
-    SessionId, SessionInfo, SessionListCapabilities, SessionResumeCapabilities, SessionStatus,
-    SessionStatusCapabilities, SessionStatusRequest, SessionStatusResponse,
-    SessionSystemPromptCapabilities, SessionTitleCapabilities, SetProviderRequest,
-    SetProviderResponse, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
-    SetSessionModeRequest, SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse,
-    StopReason, SystemPrompt, SystemPromptMode, TextContent, UnarchiveSessionRequest,
-    UnarchiveSessionResponse,
+    SessionForkCapabilities, SessionId, SessionInfo, SessionListCapabilities,
+    SessionResumeCapabilities, SessionStatus, SessionStatusCapabilities, SessionStatusRequest,
+    SessionStatusResponse, SessionSystemPromptCapabilities, SessionTitleCapabilities,
+    SetProviderRequest, SetProviderResponse, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    SetSessionTitleRequest, SetSessionTitleResponse, StopReason, SystemPrompt, SystemPromptMode,
+    TextContent, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, DynConnectTo, Stdio};
 
@@ -552,7 +552,10 @@ impl AcpCodingAgent {
             .title(SessionTitleCapabilities::new())
             .status(SessionStatusCapabilities::new())
             // `session/archive` / `session/unarchive` + the `session/list` filter (ACP-36).
-            .archive(SessionArchiveCapabilities::new());
+            .archive(SessionArchiveCapabilities::new())
+            // `session/fork` copies a session's history into a new id; the handler does it for
+            // both drivers (a durable thread copy or a native transcript copy).
+            .fork(SessionForkCapabilities::new());
         // Only `append` mode is implemented; advertising `{}` is exactly the spec's way of
         // saying "append supported" (ACP-38). It is advertised only when a `session_factory`
         // can carry the text into the agent -- `model_factory` has no channel for it, so
@@ -625,6 +628,8 @@ impl AcpCodingAgent {
             Arc::new(Mutex::new(super::config::default_mode().to_string()));
         // The client may hold directories on its own device: those cannot be opened here, so
         // the model is told which tool reaches them instead of being handed a dead path.
+        // Keep the text as the client sent it: a fork recomputes the note against its own roots.
+        let client_prompt = system_prompt.clone();
         let system_prompt = super::roots::with_boundary_note(system_prompt, &cwd, &client_roots);
         // One registry per session: shell commands register their child process here, and the
         // v2 handlers turn those events into terminal updates.
@@ -654,6 +659,7 @@ impl AcpCodingAgent {
             self.models_snapshot(),
             self.modes.clone(),
         );
+        session.set_system_prompt(client_prompt);
         session.set_elicitation_slot(elicitation_slot);
         session.set_client_slot(client_slot);
         session.set_subagent_mode(subagent_mode);

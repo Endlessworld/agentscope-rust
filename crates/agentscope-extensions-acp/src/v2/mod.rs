@@ -13,8 +13,8 @@
 //!   turns internally (`prompt_lock`), so accepting the prompt and answering is enough.
 //! * Modes are gone: `mode` is a session config option here.
 //! * `session/load` is gone; `session/resume` only acknowledges and, on request, replays.
-//! * `session/fork` is not implemented (no fork primitive in the session store) and is answered
-//!   with an error instead of being advertised.
+//! * `session/fork` copies a session's history into a new id and is advertised: a durable
+//!   session copies its checkpointed thread, a native one copies the transcript it wrote.
 
 mod bus;
 mod convert;
@@ -723,13 +723,86 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
             .on_receive_request(
                 async move |req: v2::ForkSessionRequest,
                             responder: Responder<v2::ForkSessionResponse>,
-                            _cx: ConnectionTo<Client>| {
-                    // No fork primitive in the session store (ACP-D13). The capability is not
-                    // advertised either, so a conforming client never calls this.
-                    let _ = (&a_fork, &req);
-                    responder.respond_with_error(convert::invalid_params(
-                        "session/fork is not supported by this agent",
-                    ))
+                            cx: ConnectionTo<Client>| {
+                    let source_id = v1_session_id(&req.session_id);
+                    let Some(source) = a_fork.get_session(&source_id) else {
+                        // A fork snapshots a loaded session: without a live source there is no
+                        // history to copy, and the client has to resume it first.
+                        return responder
+                            .respond_with_error(convert::session_not_found(&req.session_id));
+                    };
+                    if source.is_running() {
+                        return responder.respond_with_error(convert::invalid_params(
+                            "session still has foreground work",
+                        ));
+                    }
+                    let requested: Vec<std::path::PathBuf> = req
+                        .additional_directories
+                        .iter()
+                        .map(|path| path.0.clone())
+                        .collect();
+                    let (additional_directories, client_roots) =
+                        super::roots::RootsDeclaration::split_by_existence(&requested);
+                    // A fork inherits the prompt of the session it copies unless the request
+                    // carries its own: passing `None` here dropped the source's prompt and made
+                    // the copy answer without it.
+                    let requested_prompt = match a_fork
+                        .client_system_prompt(convert::system_prompt_to_v1(req.system_prompt))
+                    {
+                        Ok(prompt) => prompt,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    let system_prompt = requested_prompt
+                        .or_else(|| source.system_prompt().map(str::to_string));
+                    let mcp_servers = match convert::mcp_servers_to_v1(req.mcp_servers) {
+                        Some(servers) => servers,
+                        None => {
+                            return responder.respond_with_error(convert::invalid_params(
+                                "unsupported MCP server transport",
+                            ))
+                        }
+                    };
+                    let new_v1 = v1::SessionId::new(format!("session-{}", uuid::Uuid::new_v4()));
+                    let new_id = new_v1.0.to_string();
+                    if let Err(error) = source.fork_into(&new_id, &new_id).await {
+                        return responder.respond_with_error(convert::invalid_params(error));
+                    }
+                    let mut session = a_fork.create_session(
+                        new_v1.clone(),
+                        source.cwd().clone(),
+                        system_prompt,
+                        additional_directories.clone(),
+                        client_roots,
+                    );
+                    session.set_additional_directories(additional_directories);
+                    // The copy belongs to this connection, exactly like a freshly created
+                    // session: without the client handle its updates (and an MCP-over-ACP
+                    // bridge) would have nowhere to go.
+                    session.set_client(AcpClientHandle::new_v2(cx.clone()));
+                    session.set_subagent_sink(subagent_sink(new_v1.clone()));
+                    attach_terminal_events(&session, &new_v1);
+                    if !mcp_servers.is_empty() {
+                        let bridging = session.clone();
+                        cx.spawn(async move {
+                            bridging.apply_mcp_servers(&mcp_servers).await;
+                            Ok(())
+                        })?;
+                    }
+                    a_fork.register_session(session);
+                    let v2_session_id = v2::SessionId::new(new_id);
+                    bus::attach(v2_session_id.clone(), cx.clone());
+                    responder.respond(
+                        v2::ForkSessionResponse::new(v2_session_id.clone())
+                            .available_commands(commands()),
+                    )?;
+                    send_update(
+                        &cx,
+                        &v2_session_id,
+                        v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
+                            v2::IdleStateUpdate::new(),
+                        )),
+                    )?;
+                    Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),
             )

@@ -1262,6 +1262,43 @@ impl DurableDriver {
         ThreadKey::new(session, "main").map_err(|error| error.to_string())
     }
 
+    /// Copies this session's durable thread into `target`.
+    ///
+    /// The copy goes through the session backend, not the live runtime: a fork is a new
+    /// session, so no lease, projection or in-flight run of this one is inherited.
+    async fn fork_into(&self, target: &str, request_id: &str) -> std::result::Result<(), String> {
+        let backend = self.durable_backend()?;
+        let runtime = DurableRuntime::new(Arc::clone(&backend), control_id("acp-fork"));
+        let source = SessionKey::new(DURABLE_NAMESPACE, self.session_id.to_string())
+            .map_err(|error| error.to_string())?;
+        let target_key = SessionKey::new(DURABLE_NAMESPACE, target.to_string())
+            .map_err(|error| error.to_string())?;
+        let source_thread =
+            ThreadKey::new(source.clone(), "main").map_err(|error| error.to_string())?;
+        // The forked session has to answer the harness, definition and state versions the
+        // source's checkpoints were written under, so its binding is the source's own rather
+        // than a freshly guessed one.
+        let binding = backend
+            .thread(&source_thread)
+            .await
+            .map_err(|error| error.to_string())?
+            .definition
+            .binding;
+        runtime
+            .fork_session(
+                &source,
+                request_id,
+                SessionSpec {
+                    key: target_key,
+                    primary_binding: binding,
+                    metadata: serde_json::Value::Null,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     fn durable_backend(&self) -> std::result::Result<Arc<dyn SessionBackend>, String> {
         let root = self.durable_root()?;
         // A build that compiles the SQLite store in uses it by default, so an embedded
@@ -2439,6 +2476,34 @@ impl TurnDriverKind {
 
 /// The native driver for a session: its history lives beside the session config, under the cwd
 /// the client sent, so `session/load` rebuilds it from that same cwd.
+/// Copies one native session's transcript directory into another.
+///
+/// The native driver writes `<workspace>/.agentscope/acp-sessions/<id>/`; a fork of a native
+/// session is that directory, file for file. A session that never ran a turn has no files at
+/// all, which is a valid empty history.
+fn copy_native_history(
+    root: &std::path::Path,
+    source: &str,
+    target: &str,
+) -> std::result::Result<(), String> {
+    let base = root.join("acp-sessions");
+    let from = base.join(source);
+    if !from.is_dir() {
+        return Ok(());
+    }
+    let to = base.join(target);
+    std::fs::create_dir_all(&to)
+        .map_err(|error| format!("could not create {}: {error}", to.display()))?;
+    for file in ["messages.jsonl", "turns.json"] {
+        let path = from.join(file);
+        if path.is_file() {
+            std::fs::copy(&path, to.join(file))
+                .map_err(|error| format!("could not copy {}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn native_driver(
     agent: &Arc<HarnessAgent>,
     cwd: &PathBuf,
@@ -2482,6 +2547,13 @@ mod driver_kind_tests {
 pub struct AcpAgentSession {
     session_id: SessionId,
     cwd: PathBuf,
+    /// The client's `systemPrompt` as it arrived, before the workspace boundary note.
+    ///
+    /// `session/fork` copies it into the new session: a client that set a prompt on the source
+    /// expects the copy to keep it, and dropping it silently changed the copy's behavior. The
+    /// boundary note is recomputed by [`create_session`](super::session::AcpAgentSession::new)'s
+    /// caller, so only the client text is kept here.
+    system_prompt: Option<String>,
     agent: Arc<HarnessAgent>,
     /// Shared across clones: handlers mutate the live session while the
     /// registry holds stale clones, so config changes (model / thought level /
@@ -2869,6 +2941,7 @@ impl AcpAgentSession {
         let mut session = Self {
             session_id,
             cwd,
+            system_prompt: None,
             agent,
             config: Arc::new(Mutex::new(SessionConfig::default())),
             models,
@@ -2944,6 +3017,38 @@ impl AcpAgentSession {
     /// The working directory.
     pub fn cwd(&self) -> &PathBuf {
         &self.cwd
+    }
+
+    /// The client's `systemPrompt` text, as it arrived on `session/new` (or `session/load`).
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.system_prompt.as_deref()
+    }
+
+    /// Records the prompt `session/fork` copies into a new session.
+    pub fn set_system_prompt(&mut self, system_prompt: Option<String>) {
+        self.system_prompt = system_prompt;
+    }
+
+    /// Copies this session's history into a freshly created session id.
+    ///
+    /// `session/fork` snapshots the conversation when it is asked for: the durable driver
+    /// copies this session's checkpointed thread, and a native session copies the transcript
+    /// directory it wrote itself. Nothing of the source session's live state (lease, in-flight
+    /// turn, projection) is inherited.
+    pub(crate) async fn fork_into(
+        &self,
+        target: &str,
+        request_id: &str,
+    ) -> std::result::Result<(), String> {
+        #[cfg(feature = "durable")]
+        if let Some(durable) = &self.durable {
+            return durable.fork_into(target, request_id).await;
+        }
+        copy_native_history(
+            &self.cwd.join(".agentscope"),
+            &self.session_id.to_string(),
+            target,
+        )
     }
 
     /// The underlying agent.

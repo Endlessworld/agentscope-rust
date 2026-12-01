@@ -448,3 +448,114 @@ async fn v1_client_still_negotiates_through_the_router() {
     let _ = agent_task.await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `session/fork` copies the source conversation into a new session id: the forked session
+/// replays the source's history, and a fork of an unknown session is refused.
+#[tokio::test]
+async fn v2_session_fork_copies_the_conversation_into_a_new_id() {
+    let root = temp_root("fork");
+    let (agent_channel, client_channel) = Channel::duplex();
+    let agent = AcpCodingAgent::builder()
+        .model_factory(session_factory(root.clone()))
+        .models(vec![ModelChoice {
+            id: "stub".to_string(),
+            name: "Stub".to_string(),
+            provider: None,
+            catalog_key: None,
+            base_url: None,
+        }])
+        .build()
+        .expect("build AcpCodingAgent");
+    let agent_task = tokio::spawn(async move { agent.run_with_transport(agent_channel).await });
+
+    let updates: Arc<Mutex<Vec<v2::SessionUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&updates);
+    let waited = Arc::clone(&updates);
+    let client_root = root.clone();
+
+    Client
+        .v2()
+        .on_receive_notification(
+            async move |notification: v2::UpdateSessionNotification, _cx| {
+                collected.lock().unwrap().push(notification.update);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            client_channel,
+            move |connection: ConnectionTo<Agent>| async move {
+                let init = connection
+                    .send_request(v2::InitializeRequest::new(
+                        ProtocolVersion::V2,
+                        v2::Implementation::new("v2-fork-client", "0.0.0"),
+                    ))
+                    .block_task()
+                    .await?;
+                let session_caps = init.capabilities.session.expect("session capabilities");
+                assert!(session_caps.fork.is_some(), "fork must be advertised");
+
+                let new = connection
+                    .send_request(v2::NewSessionRequest::new(client_root.clone()))
+                    .block_task()
+                    .await?;
+                let source_id = new.session_id.clone();
+                connection
+                    .send_request(v2::PromptRequest::new(
+                        source_id.clone(),
+                        vec![v2::ContentBlock::Text(v2::TextContent::new("hello"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    wait_for_idle(&waited, Duration::from_secs(30)).await,
+                    v2::StopReason::EndTurn
+                );
+
+                let forked = connection
+                    .send_request(v2::ForkSessionRequest::new(
+                        source_id.clone(),
+                        client_root.clone(),
+                    ))
+                    .block_task()
+                    .await?;
+                assert_ne!(forked.session_id, source_id, "the fork gets a new id");
+
+                // Replay the fork from the start: its history must be the source's, including
+                // the answer the stub model produced.
+                waited.lock().unwrap().clear();
+                connection
+                    .send_request(
+                        v2::ResumeSessionRequest::new(
+                            forked.session_id.clone(),
+                            client_root.clone(),
+                        )
+                        .replay_from(v2::ReplayFrom::Start(v2::ReplayFromStart::new())),
+                    )
+                    .block_task()
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let replayed = serde_json::to_string(&*waited.lock().unwrap()).unwrap();
+                assert!(
+                    replayed.contains("done"),
+                    "the fork must replay the source history, got {replayed}"
+                );
+
+                // An unknown source is refused instead of producing an empty session.
+                let missing = connection
+                    .send_request(v2::ForkSessionRequest::new(
+                        v2::SessionId::new("session-missing"),
+                        client_root.clone(),
+                    ))
+                    .block_task()
+                    .await;
+                assert!(missing.is_err(), "an unknown source is refused");
+                Ok(())
+            },
+        )
+        .await
+        .expect("v2 fork client");
+
+    agent_task.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
