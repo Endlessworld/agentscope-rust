@@ -166,6 +166,9 @@ impl Tool for WebFetchTool {
                 "Error: only http/https URLs are allowed",
             ));
         }
+        // A bare `%` is not a valid escape and makes the URL unparsable, so a query
+        // such as `?q=100%` would fail the whole tool call (Java #4345).
+        let url = sanitize_url_percent(url);
         let max_chars = args
             .get("max_chars")
             .and_then(|v| v.as_u64())
@@ -173,10 +176,10 @@ impl Tool for WebFetchTool {
             .map_or(20_000usize, |n| (n as usize).min(100_000));
 
         if let Some(api_key) = self.api_key.clone() {
-            return self.fetch_via_deepseek(url, &api_key, max_chars).await;
+            return self.fetch_via_deepseek(&url, &api_key, max_chars).await;
         }
 
-        match self.http().get(url).send().await {
+        match self.http().get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 let is_html = resp
@@ -199,6 +202,26 @@ impl Tool for WebFetchTool {
             ))),
         }
     }
+}
+
+/// Escapes bare `%` signs so the URL stays parseable.
+///
+/// Only a `%` followed by two hex digits is a real escape; everything else is narrowed
+/// to `%25`, which is the same character the caller asked for. Already-encoded URLs come
+/// back unchanged (Java #4345).
+fn sanitize_url_percent(url: &str) -> String {
+    let chars: Vec<char> = url.chars().collect();
+    let mut out = String::with_capacity(url.len());
+    for (i, ch) in chars.iter().enumerate() {
+        if *ch != '%' {
+            out.push(*ch);
+            continue;
+        }
+        let valid = chars.get(i + 1).is_some_and(|c| c.is_ascii_hexdigit())
+            && chars.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit());
+        out.push_str(if valid { "%" } else { "%25" });
+    }
+    out
 }
 
 /// Truncates to `max_chars` characters, appending a marker when cut.
@@ -534,6 +557,31 @@ mod tests {
         assert_eq!(html_to_text("one<br>two"), "one\ntwo");
         assert_eq!(html_to_text("<li>a</li><li>b</li>"), "a\nb");
         assert_eq!(html_to_text("<span>a</span><span>b</span>"), "ab");
+    }
+
+    #[test]
+    #[test]
+    fn bare_percent_signs_are_escaped() {
+        assert_eq!(
+            sanitize_url_percent("https://x.test/?q=100%"),
+            "https://x.test/?q=100%25"
+        );
+        assert_eq!(
+            sanitize_url_percent("https://x.test/%zz"),
+            "https://x.test/%25zz"
+        );
+    }
+
+    #[test]
+    fn valid_escapes_are_left_alone() {
+        assert_eq!(
+            sanitize_url_percent("https://x.test/a%20b?q=%E4%B8%AD"),
+            "https://x.test/a%20b?q=%E4%B8%AD"
+        );
+        assert_eq!(
+            sanitize_url_percent("https://x.test/%"),
+            "https://x.test/%25"
+        );
     }
 
     #[test]
