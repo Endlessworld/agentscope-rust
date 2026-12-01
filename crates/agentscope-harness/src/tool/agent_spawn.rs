@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agentscope_core::agent::{CallableAgent, RuntimeContext};
 use agentscope_core::error::Result;
@@ -225,6 +226,15 @@ pub struct SubagentFrame {
 /// block that task or drop its output.
 pub type SubagentEventSink = UnboundedSender<SubagentFrame>;
 
+/// Default wall-clock budget for one child turn.
+///
+/// A subagent that never returns keeps its task `Running` and the parent waits for a result that
+/// cannot arrive; the budget turns that into a reported timeout instead of a silent hang.
+pub const DEFAULT_CHILD_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a timed-out turn may take to settle its journal before the timeout is reported.
+const CHILD_TURN_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+
 /// Configures a freshly created subagent before it starts working.
 ///
 /// The spawn tool owns the child's user-visible identity (`sub-<uuid>`), which the factory that
@@ -283,6 +293,8 @@ pub struct AgentSpawnTool {
     /// parent is running right now. A child compaction summary then uses the same model
     /// object as the parent instead of the one captured when the child was built.
     model_slot: Option<SharedModelSlot>,
+    /// The wall-clock budget of one child turn; `None` disables it.
+    child_timeout: Option<Duration>,
 }
 
 /// Releases a live entry when the child background future ends for any reason.
@@ -318,7 +330,17 @@ impl AgentSpawnTool {
             live: Arc::new(Mutex::new(LiveRegistry::default())),
             toolkit_provider: ToolkitProviderSlot::default(),
             model_slot: None,
+            child_timeout: Some(DEFAULT_CHILD_TURN_TIMEOUT),
         }
+    }
+
+    /// Sets the wall-clock budget of one child turn; `None` disables it.
+    ///
+    /// The default is [`DEFAULT_CHILD_TURN_TIMEOUT`]; an `agent_spawn`/`agent_send` call may
+    /// override it per turn through `timeout_seconds` (`0` disables the budget).
+    pub fn with_child_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.child_timeout = timeout;
+        self
     }
 
     /// Attaches a task repository so spawns and sends are tracked/cancellable.
@@ -659,7 +681,8 @@ impl Tool for AgentSpawnTool {
                 "agent": {"type": "string", "description": "Subagent name to spawn"},
                 "prompt": {"type": "string", "description": "Task prompt for the subagent. For coding tasks, also include the `<编码指南>` section from your own system prompt (the coding guidelines, verbatim) so the subagent follows the same rules"},
                 "label": {"type": "string", "description": "Optional human-readable name for addressing this subagent via agent_send"},
-                "task_id": {"type": "string", "description": "Optional explicit task id for the background run"}
+                "task_id": {"type": "string", "description": "Optional explicit task id for the background run"},
+                "timeout_seconds": {"type": "integer", "description": "Optional wall-clock budget for this child turn; 0 disables the default 600s budget"}
             },
             "required": ["agent", "prompt"]
         })
@@ -733,6 +756,13 @@ impl Tool for AgentSpawnTool {
             ));
         };
         let rt = ctx_runtime(&ctx);
+        // The default budget keeps a stuck child from leaving the parent waiting forever; `0`
+        // is the explicit opt-out for a host that wants the previous unbounded behavior.
+        let child_timeout = match args.get("timeout_seconds").and_then(|value| value.as_u64()) {
+            Some(0) => None,
+            Some(seconds) => Some(Duration::from_secs(seconds)),
+            None => self.child_timeout,
+        };
         let task_id = opt_str(&args, "task_id")
             .map(str::to_string)
             .unwrap_or_else(|| self.next_task_id("spawn"));
@@ -814,6 +844,7 @@ impl Tool for AgentSpawnTool {
                         parent,
                         event_sink,
                         pinned_model,
+                        child_timeout,
                     )
                     .await
                 }),
@@ -860,6 +891,10 @@ impl Tool for AgentSpawnTool {
 /// With an event sink attached, the turn streams the child's events to the host while it runs
 /// and closes the child's activity with a `subagent_finished` marker; without one it is exactly
 /// the previous blocking `call`.
+///
+/// `timeout` is the wall-clock budget of the whole turn. A child that never returns otherwise
+/// keeps its task `Running` forever and the parent waits for a result that cannot arrive; the
+/// budget interrupts it and reports a `timeout` instead.
 async fn run_child_turn(
     agent: Arc<dyn CallableAgent>,
     repair: Option<Arc<dyn SubagentSessionRepair>>,
@@ -869,8 +904,85 @@ async fn run_child_turn(
     parent: Option<String>,
     sink: Option<SubagentEventSink>,
     pinned_model: Option<Arc<dyn Model>>,
+    timeout: Option<Duration>,
 ) -> Result<String> {
-    let outcome = match child_turn(
+    let mut timed_out = false;
+    let outcome = match timeout {
+        Some(limit) => {
+            let watchdog = Arc::clone(&agent);
+            let settle = repair.clone();
+            match tokio::time::timeout(
+                limit,
+                run_child_turn_work(
+                    agent,
+                    repair,
+                    prompt,
+                    metadata,
+                    child_session.clone(),
+                    parent.clone(),
+                    sink.clone(),
+                    pinned_model,
+                ),
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    timed_out = true;
+                    // Stop the child: a turn nobody waits for must not keep a provider call
+                    // running (and billed) in the background.
+                    watchdog.interrupt();
+                    // The turn may have died mid-tool, which leaves an unknown outcome that
+                    // makes every later open of that session fail. Settle it, but never let the
+                    // settlement itself hold the report past its grace window.
+                    if let Some(repair) = settle {
+                        let _ =
+                            tokio::time::timeout(CHILD_TURN_TIMEOUT_GRACE, repair.repair()).await;
+                    }
+                    Err(agentscope_core::Error::Tool(format!(
+                        "Subagent turn exceeded its {}s budget and was interrupted",
+                        limit.as_secs()
+                    )))
+                }
+            }
+        }
+        None => {
+            run_child_turn_work(
+                agent,
+                repair,
+                prompt,
+                metadata,
+                child_session.clone(),
+                parent.clone(),
+                sink.clone(),
+                pinned_model,
+            )
+            .await
+        }
+    };
+    if let Some(events) = &sink {
+        let _ = events.send(SubagentFrame {
+            parent_session: parent,
+            child_session,
+            event: finished_event(&outcome, timed_out),
+        });
+    }
+    outcome
+}
+
+/// The body of one child turn: run it, settle a journal left stranded by a cancel, and replay
+/// the prompt once. [`run_child_turn`] owns the budget and the closing marker.
+async fn run_child_turn_work(
+    agent: Arc<dyn CallableAgent>,
+    repair: Option<Arc<dyn SubagentSessionRepair>>,
+    prompt: String,
+    metadata: JsonMap,
+    child_session: String,
+    parent: Option<String>,
+    sink: Option<SubagentEventSink>,
+    pinned_model: Option<Arc<dyn Model>>,
+) -> Result<String> {
+    match child_turn(
         &agent,
         prompt.clone(),
         metadata.clone(),
@@ -906,15 +1018,7 @@ async fn run_child_turn(
             },
             _ => Err(err),
         },
-    };
-    if let Some(events) = &sink {
-        let _ = events.send(SubagentFrame {
-            parent_session: parent,
-            child_session,
-            event: finished_event(&outcome),
-        });
     }
-    outcome
 }
 
 /// Runs one child turn, streaming its events to `sink` when the host asked for them.
@@ -970,7 +1074,7 @@ async fn child_turn(
 /// `fields["kind"]` for other in-band markers (compaction), and a new enum variant would force
 /// every exhaustive event match in the workspace to grow a branch for a frame only this channel
 /// ever carries.
-fn finished_event(outcome: &Result<String>) -> AgentEvent {
+fn finished_event(outcome: &Result<String>, timed_out: bool) -> AgentEvent {
     let mut fields = JsonMap::new();
     fields.insert("kind".to_string(), serde_json::json!("subagent_finished"));
     let (state, error) = match outcome {
@@ -981,6 +1085,10 @@ fn finished_event(outcome: &Result<String>) -> AgentEvent {
         Err(error) => ("error", Some(error.to_string())),
     };
     fields.insert("outcome".to_string(), serde_json::json!(state));
+    if timed_out {
+        // A host can tell a budget expiry from a provider failure without parsing text.
+        fields.insert("errorKind".to_string(), serde_json::json!("timeout"));
+    }
     if let Some(error) = error {
         fields.insert("error".to_string(), serde_json::json!(error));
     }
@@ -1060,7 +1168,8 @@ impl Tool for AgentSendTool {
             "properties": {
                 "agent_key": {"type": "string", "description": "Full agent_key value from agent_spawn's output (starts with 'agent:')"},
                 "label": {"type": "string", "description": "Label set at spawn time (mutually exclusive with agent_key)"},
-                "message": {"type": "string", "description": "Follow-up message for the subagent"}
+                "message": {"type": "string", "description": "Follow-up message for the subagent"},
+                "timeout_seconds": {"type": "integer", "description": "Optional wall-clock budget for this child turn; 0 disables the default 600s budget"}
             },
             "required": ["message"]
         })
@@ -1096,6 +1205,11 @@ impl Tool for AgentSendTool {
 
         let rt = ctx_runtime(&ctx);
         let session_id = task_session_key_from_runtime(&ctx.runtime);
+        let child_timeout = match args.get("timeout_seconds").and_then(|value| value.as_u64()) {
+            Some(0) => None,
+            Some(seconds) => Some(Duration::from_secs(seconds)),
+            None => self.spawn.child_timeout,
+        };
         let task_id = self.spawn.next_task_id("send");
         let child_for_record = child_session.clone();
         let metadata = parent_message_metadata(&ctx);
@@ -1126,6 +1240,7 @@ impl Tool for AgentSendTool {
                         host_session,
                         events,
                         pinned_model,
+                        child_timeout,
                     )
                     .await
                 }),
@@ -1357,6 +1472,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("the replayed turn must succeed");
@@ -1411,6 +1527,7 @@ mod tests {
             "go".to_string(),
             JsonMap::new(),
             "sub-test".to_string(),
+            None,
             None,
             None,
             None,
@@ -1543,6 +1660,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("the spawn path settles the leftover outcome instead of reporting it");
@@ -1630,6 +1748,7 @@ mod tests {
             "sub-1".to_string(),
             Some("sub-parent".to_string()),
             Some(tx),
+            None,
             None,
         )
         .await
@@ -1815,12 +1934,90 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("the child turn succeeds");
         assert_eq!(out, "done");
         assert_eq!(plain_calls.load(Ordering::SeqCst), 1);
         assert_eq!(streaming_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A child whose turn never returns, recording how often it was interrupted.
+    struct HangingChild(Toolkit, Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Agent for HangingChild {
+        fn agent_id(&self) -> &str {
+            "hang"
+        }
+        fn name(&self) -> &str {
+            "hang"
+        }
+        fn description(&self) -> &str {
+            "hang"
+        }
+        fn interrupt(&self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+        fn agent_state(&self) -> AgentState {
+            AgentState::default()
+        }
+        fn toolkit(&self) -> &Toolkit {
+            &self.0
+        }
+    }
+
+    #[async_trait]
+    impl CallableAgent for HangingChild {
+        async fn call(&self, _messages: Vec<Msg>) -> Result<Msg> {
+            futures::future::pending::<()>().await;
+            unreachable!("a hanging child never returns")
+        }
+        async fn call_with_schema(&self, messages: Vec<Msg>, _schema: JsonSchema) -> Result<Msg> {
+            self.call(messages).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_turn_past_its_budget_is_interrupted_and_reported() {
+        // Regression: a child that never returns kept its task `Running` forever, and the
+        // parent waited for a result that could never arrive.
+        let interrupted = Arc::new(AtomicUsize::new(0));
+        let agent: Arc<dyn CallableAgent> =
+            Arc::new(HangingChild(Toolkit::new(), Arc::clone(&interrupted)));
+        let err = run_child_turn(
+            agent,
+            None,
+            "go".to_string(),
+            JsonMap::new(),
+            "sub-hang".to_string(),
+            None,
+            None,
+            None,
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .expect_err("a turn past its budget is a timeout");
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert_eq!(
+            interrupted.load(Ordering::SeqCst),
+            1,
+            "the timed-out child must be interrupted"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_child_is_marked_as_a_timeout() {
+        let event = finished_event(&Err(agentscope_core::Error::Tool("budget".into())), true);
+        assert_eq!(
+            event.data().fields["errorKind"],
+            serde_json::json!("timeout")
+        );
+        assert_eq!(event.data().fields["outcome"], serde_json::json!("error"));
+
+        let normal = finished_event(&Ok("done".to_string()), false);
+        assert!(normal.data().fields.get("errorKind").is_none());
     }
 
     /// A child that only records being interrupted.
@@ -1922,6 +2119,57 @@ mod tests {
         assert!(
             live.entries.contains_key("agent:explorer:running"),
             "a running subagent must survive eviction"
+        );
+    }
+
+    #[test]
+    fn a_finished_entry_that_gets_a_send_is_not_evicted() {
+        // `agent_send` resolves a finished `agent_key` and revives it: the entry must stop
+        // being the oldest eviction candidate, or the follow-up turn loses its handle while it
+        // is running.
+        let mut live = LiveRegistry::default();
+        for i in 0..MAX_LIVE_SUBAGENTS {
+            let key = format!("agent:explorer:{i}");
+            live.insert(
+                key.clone(),
+                SpawnedAgent {
+                    agent_id: "explorer".into(),
+                    session_id: format!("sub-{i}"),
+                    label: None,
+                    agent: Arc::new(EchoChild(Toolkit::new())),
+                    repair: None,
+                    finished: false,
+                    last_used: 0,
+                },
+            );
+            live.finish(&key);
+        }
+        let reused = "agent:explorer:0";
+        live.touch(reused);
+
+        let extra = "agent:explorer:extra";
+        live.insert(
+            extra.to_string(),
+            SpawnedAgent {
+                agent_id: "explorer".into(),
+                session_id: "sub-extra".into(),
+                label: None,
+                agent: Arc::new(EchoChild(Toolkit::new())),
+                repair: None,
+                finished: false,
+                last_used: 0,
+            },
+        );
+        live.finish(extra);
+
+        assert!(
+            live.entries.contains_key(reused),
+            "a revived entry survives eviction"
+        );
+        assert_eq!(live.entries.len(), MAX_LIVE_SUBAGENTS);
+        assert!(
+            !live.entries.contains_key("agent:explorer:1"),
+            "the entry that was untouched since its last run goes instead"
         );
     }
 

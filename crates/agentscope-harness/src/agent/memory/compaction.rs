@@ -775,6 +775,18 @@ impl ConversationCompactor {
         .await
     }
 
+    /// A digest of the conversation a compaction attempt started from.
+    ///
+    /// The journal keeps the attempt, not a second copy of the history: the checkpoint already
+    /// holds the messages, and repeating them made every attempt serialize the whole
+    /// conversation.
+    fn conversation_digest(conversation: &[Msg]) -> String {
+        match serde_json::to_vec(conversation) {
+            Ok(bytes) => format!("sha256:{}", crate::agent::skill::stager::sha256_hex(&bytes)),
+            Err(_) => "sha256:unavailable".to_string(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn compact_with_metrics(
         &self,
@@ -811,14 +823,18 @@ impl ConversationCompactor {
 
         // `compaction/start` is a durable fact about the *attempt*, so it is recorded
         // before any work: if the summarizer dies, the journal still shows what was
-        // being attempted and which messages it started from.
+        // being attempted. The input itself is not repeated -- the checkpoint already
+        // holds the conversation, and serializing it here made every attempt rewrite the
+        // whole history, megabytes for a step that never triggers.
         if let Some(recorder) = recorder {
             recorder
                 .record(
                     "compaction/start",
                     &serde_json::json!({
                         "compactionId": compaction_id,
-                        "inputMessages": conversation,
+                        "beforeMsgCount": before_msg_count,
+                        "beforeTokenCount": before_token_count,
+                        "inputDigest": Self::conversation_digest(&conversation),
                     }),
                 )
                 .await?;

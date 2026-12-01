@@ -21,7 +21,7 @@ use agentscope_core::journal::{
     JournalProjection, SessionHistoryMode, ThreadJournal, ThreadJournalStore, Transcript,
 };
 use agentscope_core::message::Msg;
-use agentscope_core::middleware::MiddlewareChain;
+use agentscope_core::middleware::{MiddlewareChain, RepeatedFailureGuard};
 use agentscope_core::model::Model;
 use agentscope_core::shutdown::{GracefulShutdownManager, ShutdownStateSaver};
 use agentscope_core::state::AgentState;
@@ -2630,6 +2630,15 @@ impl HarnessAgentBuilder {
         // HTTP 400 "Messages with role 'tool' must be a response to a preceding
         // message with 'tool_calls'".
         middleware.add(Box::new(ToolCallPairSanitizerMiddleware::new()));
+
+        // A model that keeps repeating the same failing tool call would otherwise loop until
+        // the iteration cap; one short, non-persisted reminder lets it change approach. This is
+        // a kernel default, as in the Java harness, not an opt-in.
+        middleware.add(Box::new(RepeatedFailureGuard::new()));
+
+        // An unknown model (window 0) falls back to a conservative budget; when it overflows,
+        // the provider error states the real window, so learn it for the next request.
+        middleware.add(Box::new(crate::agent::context::LearnedWindowMiddleware));
 
         if self.agent_tracing_log_enabled {
             middleware.add(Box::new(AgentTraceMiddleware::new()));

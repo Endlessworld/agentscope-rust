@@ -101,10 +101,22 @@ async fn completed_compaction_records_before_and_after_counts() {
         start["compactionId"],
         serde_json::json!(metrics.compaction_id)
     );
+    // The attempt records what it started from without repeating the conversation: the
+    // checkpoint already holds the messages.
+    assert_eq!(start["beforeMsgCount"], serde_json::json!(input.len()));
     assert_eq!(
-        start["inputMessages"].as_array().map(|a| a.len()),
-        Some(input.len()),
-        "the start event must record what was being attempted"
+        start["beforeTokenCount"],
+        serde_json::json!(calculate_token(&input))
+    );
+    assert!(
+        start["inputDigest"]
+            .as_str()
+            .is_some_and(|digest| digest.starts_with("sha256:")),
+        "the start event must identify the input it started from"
+    );
+    assert!(
+        start.get("inputMessages").is_none(),
+        "the conversation must not be serialized into the journal"
     );
 
     let end = events

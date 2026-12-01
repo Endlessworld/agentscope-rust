@@ -15,6 +15,7 @@ use agentscope_core::model::{GenerateOptions, Model, ToolSchema, DEFAULT_CONTEXT
 use agentscope_core::state::TaskContextState;
 
 use super::item::{ContextItem, ContextItemPlacement, ContextPurpose};
+use super::learned_windows::LearnedContextWindows;
 use super::policy::{
     ContextManifest, ContextManifestItem, ContextPolicy, ContextSelectionPolicy,
     DefaultSelectionPolicy, Estimate, EstimateInput,
@@ -700,7 +701,7 @@ impl ContextPipeline {
             purpose: request.purpose.as_str().to_string(),
             model: model.model_name().to_string(),
             policy_version: ContextManifest::POLICY_VERSION.to_string(),
-            context_window: model.context_window_size() as i64,
+            context_window: LearnedContextWindows::global().effective_window(model) as i64,
             catalog_generation: if model.descriptor().is_some() {
                 agentscope_core::model::catalog::ModelCatalog::global().generation()
             } else {
@@ -787,7 +788,7 @@ impl ContextPipeline {
         model: &dyn Model,
         options: &GenerateOptions,
     ) -> (i64, i64, i64, i64) {
-        let window = model.context_window_size() as i64;
+        let window = LearnedContextWindows::global().effective_window(model) as i64;
         let mut output = self.config.policy.reserved_output_tokens as i64;
         if output == 0 {
             output = if window > 0 {

@@ -394,8 +394,20 @@ impl WorkspaceThreadJournalStore {
     /// Whether a journal already exists at `prefix` (its head, or at least its header marker).
     async fn has_journal(&self, storage: &WorkspaceJournalStorage, prefix: &str) -> bool {
         for marker in ["head.json", "session.json"] {
-            if let Ok(Some(_)) = storage.read(&format!("{prefix}/{marker}")).await {
-                return true;
+            let path = format!("{prefix}/{marker}");
+            match storage.read(&path).await {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                // An unreadable marker is not an absent one. The fallback stays (a journal that
+                // cannot be read must not make the session unopenable), but silence would hide
+                // a damaged head behind a freshly created journal (#4310).
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path,
+                        error = %error,
+                        "cannot read a journal marker; falling back to the current prefix"
+                    );
+                }
             }
         }
         false

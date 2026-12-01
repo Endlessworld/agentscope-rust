@@ -12,6 +12,7 @@ pub mod builder;
 pub mod context_middleware;
 pub mod conventions;
 pub mod item;
+pub mod learned_windows;
 pub mod model_calls;
 pub mod policy;
 pub mod render;
@@ -25,6 +26,7 @@ pub use builder::{
 pub use context_middleware::ContextMiddleware;
 pub use conventions::{CONTEXT_CONVENTIONS, CONTEXT_CONVENTIONS_INSTRUCTION_ID};
 pub use item::{content_hash, ContextBlock, ContextItem, ContextItemPlacement, ContextPurpose};
+pub use learned_windows::{LearnedContextWindows, LearnedWindowMiddleware};
 pub use model_calls::{auxiliary, auxiliary_text};
 pub use policy::{
     ApproximateEstimator, ContextManifest, ContextManifestItem, ContextPolicy,
