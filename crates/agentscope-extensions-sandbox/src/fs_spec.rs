@@ -498,6 +498,9 @@ impl SandboxFilesystemAdapter {
             // `kubernetes::TIMEOUT_EXIT_CODE`); an `ExecResult` carries no separate flag. Backends
             // that report a timeout as `None`/`-1` are upgraded separately.
             timed_out: result.exit_code == 124,
+            // A client cancel surfaces as an error from `exec`, never as an `ExecResult`, so a
+            // returned result is never a cancellation.
+            cancelled: false,
         })
     }
 
@@ -1185,6 +1188,22 @@ impl KubernetesFilesystemSpec {
         self.options.claim_env = env;
         self
     }
+
+    /// Sets the claim TTL in seconds (Java `KubernetesFilesystemSpec#shutdownAfterSeconds`).
+    ///
+    /// `None` clears the TTL so `spec.lifecycle` is omitted from the claim body; `Some(seconds)`
+    /// requires a positive value and renders `shutdownTime = now + seconds` with
+    /// `shutdownPolicy = Delete`. A non-positive value is rejected here, at configuration time,
+    /// instead of surfacing later as a claim-build failure.
+    pub fn shutdown_after_seconds(mut self, seconds: Option<u64>) -> SandboxResult<Self> {
+        if seconds == Some(0) {
+            return Err(SandboxExtensionError::Configuration(
+                "shutdownAfterSeconds must be positive".to_string(),
+            ));
+        }
+        self.options.shutdown_after_seconds = seconds;
+        Ok(self)
+    }
 }
 
 impl E2bFilesystemSpec {
@@ -1509,6 +1528,25 @@ mod tests {
         assert_eq!(spec.options().claim_env.len(), 1);
         assert_eq!(spec.options().claim_env[0].name, "WORKSPACE_SUBPATH");
         assert!(spec.claim_env(Vec::new()).options().claim_env.is_empty());
+    }
+
+    #[test]
+    fn kubernetes_filesystem_spec_forwards_the_claim_lifetime() {
+        let spec = KubernetesFilesystemSpec::new(KubernetesSandboxClientOptions::default())
+            .shutdown_after_seconds(Some(600))
+            .expect("a positive TTL is accepted");
+        assert_eq!(spec.options().shutdown_after_seconds, Some(600));
+
+        assert!(
+            KubernetesFilesystemSpec::new(KubernetesSandboxClientOptions::default())
+                .shutdown_after_seconds(Some(0))
+                .is_err()
+        );
+
+        let cleared = spec
+            .shutdown_after_seconds(None)
+            .expect("None clears the TTL");
+        assert_eq!(cleared.options().shutdown_after_seconds, None);
     }
 
     #[test]
