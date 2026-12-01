@@ -82,9 +82,9 @@ impl ExecutionConfig {
         }
     }
 
-    /// Whether the given HTTP status code is retryable (429 or 5xx).
+    /// Whether the given HTTP status code is retryable (429, 499 or 5xx).
     pub fn is_retryable_status(status: u16) -> bool {
-        status == 429 || status >= 500
+        status == 429 || status == 499 || status >= 500
     }
 
     /// Computes the backoff delay for the given attempt index (0-based retry).

@@ -235,7 +235,7 @@ impl ModelError {
     /// Converts into the core error type, preserving both the status code and
     /// the retryability classification.
     ///
-    /// `agentscope_core::Error::is_retryable` only retries 429/5xx
+    /// `agentscope_core::Error::is_retryable` only retries 429/499/5xx
     /// [`Error::HttpStatus`], so a retryable failure that carries no such status
     /// (a transport failure, whose status is 0, or a 408 the gateway reported)
     /// is surfaced as [`Error::Http`] — always retryable. Without this the

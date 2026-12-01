@@ -122,7 +122,11 @@ impl Error {
         Error::ToolSuspended(reason.into())
     }
 
-    /// Whether this error is retryable (429 or 5xx, or IO/network errors).
+    /// Whether this error is retryable (429, 499 or 5xx, or IO/network errors).
+    ///
+    /// 499 is nginx's "client closed request"; gateways in front of a model API also
+    /// emit it when the upstream connection died before answering, so it is retried
+    /// like a rate limit: no answer was produced.
     ///
     /// Transport-level failures ([`Error::Http`], e.g. a dropped Wi-Fi
     /// connection or a read timeout) are always retryable so the model call is
@@ -137,7 +141,7 @@ impl Error {
     /// identically.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Error::HttpStatus { status, .. } => *status == 429 || *status >= 500,
+            Error::HttpStatus { status, .. } => *status == 429 || *status == 499 || *status >= 500,
             Error::Http(_) => true,
             Error::Io(_) => true,
             Error::Tool(message) | Error::Model(message) => is_transient_failure(message),
@@ -299,6 +303,7 @@ mod tests {
         assert!(Error::Model("stream deadline has elapsed".to_string()).is_retryable());
         // The existing classifications are untouched.
         assert!(Error::http_status(429, "slow down").is_retryable());
+        assert!(Error::http_status(499, "client closed request").is_retryable());
         assert!(Error::Http("dropped".to_string()).is_retryable());
     }
 
