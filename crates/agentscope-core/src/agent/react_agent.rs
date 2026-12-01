@@ -786,6 +786,24 @@ impl ReActAgent {
             .await
     }
 
+    /// Runs the agent with `model` pinned for this call, outranking both a per-call model
+    /// id and the agent default.
+    ///
+    /// A host that spawns a subagent pins the model the parent is currently using, so a
+    /// middleware that resolves its own model through [`RuntimeContext::pinned_model`]
+    /// (conversation compaction) summarises with the same model object as the parent
+    /// instead of the one captured when the child was built.
+    pub async fn call_with_pinned_model(
+        &self,
+        messages: Vec<Msg>,
+        model: Arc<dyn Model>,
+    ) -> Result<Msg> {
+        let mut extensions = crate::agent::Extensions::new();
+        extensions.insert(crate::agent::MODEL_CONTEXT_KEY, model);
+        self.call_with_format_and_extensions(messages, None, extensions)
+            .await
+    }
+
     /// Internal: runs the full lifecycle (graceful-shutdown guard + per-session
     /// serialization) and returns the reply message.
     async fn call_with_format(
@@ -1201,6 +1219,26 @@ impl ReActAgent {
         self.stream_events_with_extensions(messages, options, Default::default())
     }
 
+    /// Streams fine-grained agent events with a structured-output format applied.
+    ///
+    /// Same events as [`ReActAgent::stream_events`], but the run is additionally given
+    /// `response_format`, so the final result event carries the parsed structured reply
+    /// exactly like [`ReActAgent::call_with_format`] (Java
+    /// `streamEvents(..., outputSchema, ctx)`, #2919).
+    pub fn stream_events_with_format(
+        &self,
+        messages: Vec<Msg>,
+        options: StreamOptions,
+        response_format: Option<ResponseFormat>,
+    ) -> EventStream {
+        self.stream_events_with_format_and_extensions(
+            messages,
+            options,
+            response_format,
+            Default::default(),
+        )
+    }
+
     /// Streams one invocation with per-run context extensions.
     ///
     /// Used by session schedulers to attach a run-scoped recorder; ordinary callers should
@@ -1211,7 +1249,19 @@ impl ReActAgent {
         options: StreamOptions,
         extensions: crate::agent::Extensions,
     ) -> EventStream {
-        let (stream, _slot) = self.run_stream_with_extensions(messages, None, extensions);
+        self.stream_events_with_format_and_extensions(messages, options, None, extensions)
+    }
+
+    /// Streaming entry point combining a structured-output format with per-run extensions.
+    pub fn stream_events_with_format_and_extensions(
+        &self,
+        messages: Vec<Msg>,
+        options: StreamOptions,
+        response_format: Option<ResponseFormat>,
+        extensions: crate::agent::Extensions,
+    ) -> EventStream {
+        let (stream, _slot) =
+            self.run_stream_with_extensions(messages, response_format, extensions);
         // `incremental = false` asks for whole-text deltas: the adapter accumulates the streamed
         // chunks so each delta carries the text so far instead of only its own increment (#1211).
         let mut cumulative =
@@ -9025,6 +9075,38 @@ mod tests {
             *seen.lock().unwrap(),
             vec![Some(ResponseFormat::json_object())],
             "the rewrite must reach the provider request"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_events_with_format_reaches_the_provider() {
+        // Java #2919: `streamEvents` had no structured-output overload, so the format
+        // could not reach the provider on the streaming path at all.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let model = Arc::new(FormatRecordingModel {
+            seen: Arc::clone(&seen),
+        });
+        let agent = ReActAgent::builder()
+            .name("t-stream-format")
+            .model(model)
+            .build()
+            .unwrap();
+
+        let mut stream = agent.stream_events_with_format(
+            vec![Msg::user("hi")],
+            StreamOptions::defaults(),
+            Some(ResponseFormat::json_object()),
+        );
+        let mut events = 0;
+        while let Some(item) = stream.next().await {
+            assert!(item.is_ok(), "stream error: {item:?}");
+            events += 1;
+        }
+        assert!(events > 0, "the stream must emit at least one event");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some(ResponseFormat::json_object())],
+            "the format must reach the provider request"
         );
     }
 

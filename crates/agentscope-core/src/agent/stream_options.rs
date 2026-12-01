@@ -224,8 +224,15 @@ pub struct StreamOptionsBuilder {
 
 impl StreamOptionsBuilder {
     /// Selects the coarse categories to stream (defaults to all).
+    ///
+    /// An empty selection is ignored rather than accepted: it would make
+    /// [`StreamOptions::should_stream`] drop every event, which no caller means. Java
+    /// rejects it outright (#4312); the builder keeps the default instead of silently
+    /// streaming nothing.
     pub fn event_types(mut self, types: &[EventCategory]) -> Self {
-        self.event_types = Some(types.iter().copied().collect());
+        if !types.is_empty() {
+            self.event_types = Some(types.iter().copied().collect());
+        }
         self
     }
     pub fn incremental(mut self, v: bool) -> Self {
@@ -278,6 +285,25 @@ impl StreamOptionsBuilder {
 mod tests {
     use super::*;
     use crate::event::AgentEvent;
+
+    #[test]
+    fn an_empty_event_type_selection_keeps_the_default() {
+        let options = StreamOptions::builder().event_types(&[]).build();
+        assert!(
+            options.event_types().contains(&EventCategory::All),
+            "an empty selection must not silence the stream"
+        );
+        assert!(options.should_stream(&AgentEvent::new(AgentEventType::ToolResultEnd)));
+    }
+
+    #[test]
+    fn a_non_empty_selection_is_kept_verbatim() {
+        let options = StreamOptions::builder()
+            .event_types(&[EventCategory::Thinking])
+            .build();
+        assert_eq!(options.event_types().len(), 1);
+        assert!(!options.should_stream(&AgentEvent::new(AgentEventType::ToolResultEnd)));
+    }
 
     #[test]
     fn category_mapping() {
