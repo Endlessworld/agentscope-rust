@@ -23,6 +23,9 @@ pub struct AguiMessage {
     pub id: String,
     /// Role: `user`, `assistant`, `system`, `tool` or `reasoning`.
     pub role: String,
+    /// Sender name; absent when the message has no named speaker (Java #4343).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Plain text or structured content parts; may be absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<MessageContent>,
@@ -50,11 +53,18 @@ impl AguiMessage {
         Self {
             id: id.into(),
             role: role.into(),
+            name: None,
             content,
             tool_calls,
             tool_call_id,
             error: None,
         }
+    }
+
+    /// Attaches the sender name (the AG-UI `name` field).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Attaches the error a frontend tool reported (the AG-UI `error` field).

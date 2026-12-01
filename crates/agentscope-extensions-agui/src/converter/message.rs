@@ -117,11 +117,21 @@ impl AguiMessageConverter {
             blocks.push(to_tool_use_block(tc));
         }
 
-        Ok(Msg::builder()
+        let mut builder = Msg::builder()
             .id(agui_message.id.clone())
             .role(role)
-            .content(blocks)
-            .build())
+            .content(blocks);
+        // AG-UI carries the speaker name; an absent or blank value stays `None` so a round
+        // trip never invents an empty name (Java #4343).
+        if let Some(name) = agui_message
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            builder = builder.name(name.to_string());
+        }
+        Ok(builder.build())
     }
 
     /// Converts an AgentScope [`Msg`] into the standard AG-UI message.
@@ -165,6 +175,10 @@ impl AguiMessageConverter {
         let mut tool_calls: Vec<AguiToolCall> = Vec::new();
         let mut tool_call_id: Option<String> = None;
         let mut error: Option<String> = None;
+        // Only user and tool messages may carry structured content parts: the protocol
+        // models media as input, so anything else degrades to a text reference (Java
+        // #4297).
+        let structured_media = matches!(msg.role(), MsgRole::User | MsgRole::Tool);
 
         for block in msg.content() {
             match block {
@@ -181,7 +195,13 @@ impl AguiMessageConverter {
                     }
                     append_content(&mut content, &text);
                 }
-                block => input_contents.extend(media_input_content(block)),
+                block => {
+                    if structured_media {
+                        input_contents.extend(media_input_content(block));
+                    } else if let Some(reference) = media_block_reference(block) {
+                        append_content(&mut content, &reference);
+                    }
+                }
             }
         }
 
@@ -198,7 +218,9 @@ impl AguiMessageConverter {
             } else {
                 msg.id().to_string()
             };
-            messages.push(AguiMessage::reasoning_message(id, reasoning));
+            let mut split = AguiMessage::reasoning_message(id, reasoning);
+            split.name = wire_name(msg);
+            messages.push(split);
             if !has_content {
                 return messages;
             }
@@ -215,6 +237,7 @@ impl AguiMessageConverter {
         };
 
         let mut message = AguiMessage::new(msg.id(), role, wire_content, tool_calls, tool_call_id);
+        message.name = wire_name(msg);
         message.error = error;
         messages.push(message);
         messages
@@ -418,8 +441,17 @@ fn add_thinking_block(blocks: &mut Vec<ContentBlock>, text: &str) {
 fn tool_result_text(result: &ToolResultBlock) -> String {
     let mut text = String::new();
     for output in &result.output {
-        if let ContentBlock::Text(tb) = output {
-            append_content(&mut text, &tb.text);
+        match output {
+            ContentBlock::Text(tb) => append_content(&mut text, &tb.text),
+            // A document has no text of its own, but its reference is what makes the
+            // failure readable (Java `toolResultText`, #4036).
+            ContentBlock::Document(document) => {
+                append_content(
+                    &mut text,
+                    &agentscope_core::formatter::document_reference::render(document),
+                );
+            }
+            _ => {}
         }
     }
     text
@@ -440,12 +472,28 @@ fn tool_result_message(msg: &Msg, result: &ToolResultBlock, index: usize) -> Agu
     let mut text = String::new();
     let mut parts: Vec<InputContent> = Vec::new();
     for output in &result.output {
-        if let ContentBlock::Text(block) = output {
-            append_content(&mut text, &block.text);
+        match output {
+            ContentBlock::Text(block) => append_content(&mut text, &block.text),
+            ContentBlock::Document(document) => parts.push(document_input_content(document)),
+            // Media inside a tool result travels as a part too, so an inline image or a
+            // provider file handle is not lost (Java #4297).
+            block => {
+                if let Some(part) = media_input_content(block) {
+                    parts.push(part);
+                }
+            }
         }
-        if let ContentBlock::Document(document) = output {
-            parts.push(document_input_content(document));
-        }
+    }
+    // A failed result whose output carries no text (a document or an image only, or
+    // nothing at all) would publish `error: ""`, which the inbound side reads as success.
+    // Fall back to the full rendering and then to a fixed message (Java #4036).
+    if result.state == ToolResultState::Error && text.trim().is_empty() {
+        let fallback = tool_result_text(result);
+        text = if fallback.trim().is_empty() {
+            "Tool execution failed".to_string()
+        } else {
+            fallback
+        };
     }
     let content = if parts.is_empty() {
         MessageContent::Text(text.clone())
@@ -463,8 +511,19 @@ fn tool_result_message(msg: &Msg, result: &ToolResultBlock, index: usize) -> Agu
         Vec::new(),
         result.id.clone(),
     );
+    message.name = wire_name(msg);
     message.error = error.then_some(text);
     message
+}
+
+/// The sender name to publish on the wire: a blank `Msg.name` is not sent, matching the
+/// protocol field being optional (Java #4343).
+fn wire_name(msg: &Msg) -> Option<String> {
+    msg.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 /// The id of the reasoning message split out of a source message.
@@ -474,9 +533,9 @@ fn reasoning_message_id(msg: &Msg) -> String {
 
 /// Maps a media or document content block onto an AG-UI content part.
 ///
-/// Only URL media is converted: an inline Base64 image/audio/video has no outbound
-/// representation, mirroring the Java converter. A `DataBlock` is routed by its resolved MIME
-/// type, and a document keeps whichever source the protocol can express.
+/// Every [`Source`] variant has a protocol counterpart, so an inline Base64 image or a
+/// provider file handle travels structurally just like a URL (Java #4297). A `DataBlock` is
+/// routed by its MIME type.
 fn media_input_content(block: &ContentBlock) -> Option<InputContent> {
     if let ContentBlock::Document(document) = block {
         return Some(document_input_content(document));
@@ -490,13 +549,7 @@ fn media_input_content(block: &ContentBlock) -> Option<InputContent> {
         ContentBlock::Video(video) => &video.source,
         _ => return None,
     };
-    let Source::Url(url) = media_source else {
-        return None;
-    };
-    let source = InputContentSource::Url {
-        value: url.url.clone(),
-        mime_type: url.mime_type.clone(),
-    };
+    let source = to_input_content_source(media_source)?;
     Some(match block {
         ContentBlock::Image(_) => InputContent::Image {
             source,
@@ -518,15 +571,33 @@ fn media_input_content(block: &ContentBlock) -> Option<InputContent> {
 ///
 /// A URL whose MIME type cannot be resolved is skipped rather than guessed.
 fn data_input_content(source: &Source) -> Option<InputContent> {
-    let Source::Url(url) = source else {
-        return None;
-    };
-    let mime_type = resolve_mime_type(source).ok()?;
-    let source = InputContentSource::Url {
-        value: url.url.clone(),
-        mime_type: Some(mime_type.clone()),
-    };
-    Some(if mime_type.starts_with("image/") {
+    match source {
+        // A URL carries no media type of its own, so it has to be resolved; an inline
+        // payload declares one, and a provider file handle is treated as a document
+        // (Java #4297).
+        Source::Url(url) => {
+            let mime_type = resolve_mime_type(source).ok()?;
+            let source = InputContentSource::Url {
+                value: url.url.clone(),
+                mime_type: Some(mime_type.clone()),
+            };
+            Some(typed_data_input_content(source, &mime_type))
+        }
+        Source::Base64(base64) => {
+            let source = to_input_content_source(source)?;
+            Some(typed_data_input_content(source, &base64.media_type))
+        }
+        Source::FileId(_) => Some(InputContent::Document {
+            id: None,
+            source: to_input_content_source(source)?,
+            metadata: None,
+        }),
+    }
+}
+
+/// Routes an already-built source by the MIME type it declares.
+fn typed_data_input_content(source: InputContentSource, mime_type: &str) -> InputContent {
+    if mime_type.starts_with("image/") {
         InputContent::Image {
             source,
             metadata: None,
@@ -547,7 +618,60 @@ fn data_input_content(source: &Source) -> Option<InputContent> {
             source,
             metadata: None,
         }
+    }
+}
+
+/// Maps any [`Source`] onto the protocol source variants.
+///
+/// A provider file handle carries no MIME type of its own, so media sends `None` while a
+/// document supplies its block-level type.
+fn to_input_content_source(source: &Source) -> Option<InputContentSource> {
+    Some(match source {
+        Source::Url(url) => InputContentSource::Url {
+            value: url.url.clone(),
+            mime_type: url.mime_type.clone(),
+        },
+        Source::Base64(base64) => InputContentSource::Data {
+            value: base64.data.clone(),
+            mime_type: base64.media_type.clone(),
+        },
+        Source::FileId(file_id) => InputContentSource::File {
+            value: file_id.file_id.clone(),
+            provider: Some(file_id.provider.clone()),
+            mime_type: None,
+        },
     })
+}
+
+/// A textual reference for a media block on a role that cannot carry content parts.
+///
+/// Mirrors the Java `mediaReference` shapes so a downgraded message still says what was
+/// attached (Java #4297).
+fn media_reference(kind: &str, source: &Source) -> String {
+    match source {
+        Source::Url(url) => match url.mime_type.as_deref().map(str::trim) {
+            Some(mime) if !mime.is_empty() => format!("[{kind}: {}, {mime}]", url.url),
+            _ => format!("[{kind}: {}]", url.url),
+        },
+        Source::Base64(base64) => format!("[{kind}: inline {}]", base64.media_type),
+        Source::FileId(file_id) => {
+            format!("[{kind}: {}/{}]", file_id.provider, file_id.file_id)
+        }
+    }
+}
+
+/// The textual reference a non-structured role gets for a media or document block.
+fn media_block_reference(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Image(image) => Some(media_reference("image", &image.source)),
+        ContentBlock::Audio(audio) => Some(media_reference("audio", &audio.source)),
+        ContentBlock::Video(video) => Some(media_reference("video", &video.source)),
+        ContentBlock::Data(data) => Some(media_reference("data", &data.source)),
+        ContentBlock::Document(document) => Some(
+            agentscope_core::formatter::document_reference::render(document),
+        ),
+        _ => None,
+    }
 }
 
 /// Maps a document block onto the AG-UI content model.
@@ -835,6 +959,62 @@ mod tests {
 
     fn converter() -> AguiMessageConverter {
         AguiMessageConverter::new()
+    }
+
+    #[test]
+    fn an_inbound_name_becomes_the_message_name() {
+        let message = AguiMessage::user_message("m1", "hi").with_name("alice");
+        let msg = converter().to_msg(&message).unwrap();
+        assert_eq!(msg.name.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn a_blank_inbound_name_stays_absent() {
+        let message = AguiMessage::user_message("m1", "hi").with_name("   ");
+        let msg = converter().to_msg(&message).unwrap();
+        assert!(msg.name.is_none());
+    }
+
+    #[test]
+    fn an_outbound_name_is_published_and_omitted_when_blank() {
+        let named = Msg::builder()
+            .id("m1")
+            .role(agentscope_core::MsgRole::Assistant)
+            .text_content("hello")
+            .name("bob")
+            .build();
+        let wire = converter().to_agui_message(&named);
+        assert_eq!(wire.name.as_deref(), Some("bob"));
+        assert_eq!(serde_json::to_value(&wire).unwrap()["name"], json!("bob"));
+
+        let unnamed = Msg::builder()
+            .id("m2")
+            .role(agentscope_core::MsgRole::User)
+            .text_content("hello")
+            .build();
+        let value = serde_json::to_value(converter().to_agui_message(&unnamed)).unwrap();
+        assert!(
+            value.get("name").is_none(),
+            "blank names must not be sent: {value}"
+        );
+    }
+
+    #[test]
+    fn reasoning_and_tool_result_splits_carry_the_name() {
+        let source = Msg::builder()
+            .id("m1")
+            .role(agentscope_core::MsgRole::Assistant)
+            .content(vec![
+                agentscope_core::ContentBlock::Thinking(agentscope_core::ThinkingBlock::new(
+                    "thinking",
+                )),
+                agentscope_core::ContentBlock::Text(agentscope_core::TextBlock::new("answer")),
+            ])
+            .name("carol")
+            .build();
+        let split = converter().to_agui_messages(&source);
+        assert_eq!(split.len(), 2);
+        assert!(split.iter().all(|m| m.name.as_deref() == Some("carol")));
     }
 
     fn interrupt_with_metadata(
@@ -1477,7 +1657,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_media_blocks_are_skipped_outbound() {
+    fn inline_media_travels_as_structured_parts() {
         let converter = converter();
         let msg = Msg::builder()
             .id("msg-b64")
@@ -1501,8 +1681,16 @@ mod tests {
 
         let messages = converter.to_agui_messages(&msg);
 
-        assert!(!messages[0].has_blocks());
-        assert_eq!(messages[0].text_content(), Some("caption"));
+        let parts = blocks(&messages[0]);
+        assert_eq!(parts.len(), 4);
+        // Media keeps its block order; the caption text is appended last.
+        assert!(matches!(&parts[0], InputContent::Image { .. }));
+        assert_eq!(mime_of(&parts[0]), Some("image/png"));
+        assert!(matches!(&parts[1], InputContent::Audio { .. }));
+        assert_eq!(mime_of(&parts[1]), Some("audio/wav"));
+        assert!(matches!(&parts[2], InputContent::Video { .. }));
+        assert_eq!(mime_of(&parts[2]), Some("video/mp4"));
+        assert!(matches!(&parts[3], InputContent::Text { text } if text == "caption"));
     }
 
     #[test]
@@ -1554,9 +1742,13 @@ mod tests {
         assert_eq!(results[0].text_content(), Some("Generate the output"));
         assert_ne!(results[0].id, results[1].id);
         assert!(results[1].is_assistant_message());
-        let parts = blocks(&results[1]);
-        assert_eq!(parts.len(), 1);
-        assert!(matches!(&parts[0], InputContent::Image { .. }));
+        // Only user and tool messages carry content parts; on any other role the media
+        // degrades to a reference so the payload stays protocol-valid (Java #4297).
+        assert!(!results[1].has_blocks());
+        assert_eq!(
+            results[1].text_content(),
+            Some("[image: https://x/out.png, image/png]")
+        );
 
         // Reasoning alone still maps to exactly one reasoning message.
         let reasoning_only = Msg::builder()
@@ -1816,6 +2008,88 @@ mod tests {
     }
 
     #[test]
+    fn a_document_only_error_result_keeps_a_non_empty_error() {
+        // Java #4036: the output carried no text, so `error` came out empty and the
+        // inbound side read the failure as a success.
+        let converter = converter();
+        let msg = Msg::builder()
+            .id("msg-doc-err")
+            .role(MsgRole::Tool)
+            .content(vec![ContentBlock::ToolResult(
+                ToolResultBlock::builder()
+                    .id("tc-doc")
+                    .outputs(vec![ContentBlock::Document(
+                        DocumentBlock::builder()
+                            .source(Source::Url(URLSource::new("https://example.com/fail.pdf")))
+                            .build(),
+                    )])
+                    .state(ToolResultState::Error)
+                    .build(),
+            )])
+            .build();
+
+        let messages = converter.to_agui_messages(&msg);
+        let wire = &messages[0];
+        let error = wire.error.clone().expect("an error field");
+        assert!(!error.trim().is_empty(), "error must not be blank");
+        assert!(error.contains("fail.pdf"), "{error}");
+
+        let back = converter.to_msg(wire).unwrap();
+        let result = back.tool_result_blocks().next().unwrap();
+        assert_eq!(result.state, ToolResultState::Error);
+    }
+
+    #[test]
+    fn an_empty_error_result_falls_back_to_a_fixed_message() {
+        let converter = converter();
+        let msg = Msg::builder()
+            .id("msg-empty-err")
+            .role(MsgRole::Tool)
+            .content(vec![ContentBlock::ToolResult(
+                ToolResultBlock::builder()
+                    .id("tc-empty")
+                    .outputs(Vec::new())
+                    .state(ToolResultState::Error)
+                    .build(),
+            )])
+            .build();
+
+        let messages = converter.to_agui_messages(&msg);
+        assert_eq!(messages[0].error.as_deref(), Some("Tool execution failed"));
+        assert_eq!(messages[0].text_content(), Some("Tool execution failed"));
+    }
+
+    #[test]
+    fn expanded_results_keep_failure_and_success_distinct() {
+        let converter = converter();
+        let msg = Msg::builder()
+            .id("msg-two")
+            .role(MsgRole::Tool)
+            .content(vec![
+                ContentBlock::ToolResult(
+                    ToolResultBlock::builder()
+                        .id("tc-1")
+                        .outputs(vec![ContentBlock::Text(TextBlock::new("boom"))])
+                        .state(ToolResultState::Error)
+                        .build(),
+                ),
+                ContentBlock::ToolResult(
+                    ToolResultBlock::builder()
+                        .id("tc-2")
+                        .outputs(vec![ContentBlock::Text(TextBlock::new("ok"))])
+                        .state(ToolResultState::Success)
+                        .build(),
+                ),
+            ])
+            .build();
+
+        let messages = converter.to_agui_messages(&msg);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].error.as_deref(), Some("boom"));
+        assert!(messages[1].error.is_none());
+    }
+
+    #[test]
     fn an_error_echoed_as_a_part_is_not_duplicated() {
         // The outbound tool message keeps the same text in `content` and `error`, so a client
         // echoes it back as a part. Inserting it again would double the text on every round trip.
@@ -1848,11 +2122,11 @@ mod tests {
     }
 
     #[test]
-    fn an_assistant_attachment_round_trips_through_both_directions() {
+    fn a_user_attachment_round_trips_through_both_directions() {
         let converter = converter();
         let msg = Msg::builder()
             .id("m1")
-            .role(MsgRole::Assistant)
+            .role(MsgRole::User)
             .content(vec![ContentBlock::Document(
                 DocumentBlock::builder()
                     .source(Source::Url(URLSource::new(
@@ -1867,13 +2141,92 @@ mod tests {
         let back = converter
             .to_msg(&wire)
             .expect("the history must be readable back");
-        assert_eq!(back.role(), MsgRole::Assistant);
+        assert_eq!(back.role(), MsgRole::User);
         // AG-UI's document part carries `id`/`source`/`metadata` only, so the URL is what has to
         // survive the round trip (the display name is not part of the wire shape, same as Java).
         match &first_document(&back).source {
             Source::Url(url) => assert_eq!(url.url, "https://example.com/report.pdf"),
             other => panic!("expected url source, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_provider_file_handle_becomes_a_file_source() {
+        // Java #4297: a FileIdSource used to be dropped on the way out.
+        let converter = converter();
+        let msg = Msg::builder()
+            .id("msg-file")
+            .role(MsgRole::User)
+            .content(vec![
+                ContentBlock::Image(ImageBlock::new(Source::FileId(FileIdSource::new(
+                    "dashscope",
+                    "file-123",
+                )))),
+                ContentBlock::Data(DataBlock::new(Source::FileId(FileIdSource::new(
+                    "dashscope",
+                    "file-456",
+                )))),
+            ])
+            .build();
+
+        let messages = converter.to_agui_messages(&msg);
+        let parts = blocks(&messages[0]);
+        assert!(matches!(
+            &parts[0],
+            InputContent::Image {
+                source: InputContentSource::File {
+                    value,
+                    provider: Some(provider),
+                    ..
+                },
+                ..
+            } if value == "file-123" && provider == "dashscope"
+        ));
+        assert!(matches!(&parts[1], InputContent::Document { .. }));
+    }
+
+    #[test]
+    fn an_inline_data_block_is_routed_by_its_declared_type() {
+        let converter = converter();
+        let msg = Msg::builder()
+            .id("msg-data-b64")
+            .role(MsgRole::User)
+            .content(vec![ContentBlock::Data(DataBlock::new(Source::Base64(
+                Base64Source::new("audio/wav", "AAAA"),
+            )))])
+            .build();
+
+        let messages = converter.to_agui_messages(&msg);
+        let parts = blocks(&messages[0]);
+        assert!(matches!(&parts[0], InputContent::Audio { .. }));
+        assert_eq!(mime_of(&parts[0]), Some("audio/wav"));
+    }
+
+    #[test]
+    fn media_inside_a_tool_result_travels_as_parts() {
+        // Java #4297: a tool result used to carry only text and documents.
+        let converter = converter();
+        let msg = Msg::builder()
+            .id("msg-tool-media")
+            .role(MsgRole::Tool)
+            .content(vec![ContentBlock::ToolResult(ToolResultBlock::new(
+                "call-1",
+                "screenshot",
+                vec![
+                    ContentBlock::Text(TextBlock::new("shot")),
+                    ContentBlock::Image(ImageBlock::new(Source::Base64(Base64Source::new(
+                        "image/png",
+                        "iVBORw0KGgo=",
+                    )))),
+                ],
+            ))])
+            .build();
+
+        let messages = converter.to_agui_messages(&msg);
+        let parts = blocks(&messages[0]);
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&parts[0], InputContent::Image { .. }));
+        assert!(matches!(&parts[1], InputContent::Text { text } if text == "shot"));
     }
 
     #[test]
