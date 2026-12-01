@@ -208,6 +208,26 @@ pub trait Tool: Send + Sync {
     fn defer_loading(&self) -> bool {
         false
     }
+    /// Whether large-tool-result eviction may offload the results of this tool to a
+    /// workspace file, leaving a head and tail preview in the conversation.
+    ///
+    /// This is an intrinsic declaration of how the output degrades, mirroring Java
+    /// `AgentTool.isEvictable()`. Declare `false` when the result is the requested
+    /// content itself and a file pointer would defeat the call (already paginated
+    /// results); leave `true` for incidental or verbose output. Configured exclusion
+    /// lists remain user overrides on top of declarations.
+    fn is_evictable(&self) -> bool {
+        true
+    }
+    /// Whether aggregate tool-result pruning may replace older results of this tool
+    /// with a head and tail preview, mirroring Java `AgentTool.isPrunable()`.
+    ///
+    /// Declare `false` when a preview is not enough to reconstruct the value and the
+    /// full text must survive in the conversation (retrieval tools whose matches are
+    /// the content).
+    fn is_prunable(&self) -> bool {
+        true
+    }
     /// The JSON Schema for the tool parameters.
     fn parameters_schema(&self) -> serde_json::Value;
     /// Executes the tool with the given input arguments.
