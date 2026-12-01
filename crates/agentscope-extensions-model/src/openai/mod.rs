@@ -26,9 +26,9 @@ use async_openai::types::chat::{
     ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
     ChatCompletionRequestUserMessageContentPart, ChatCompletionStreamOptions, ChatCompletionTool,
     ChatCompletionToolChoiceOption, ChatCompletionTools, CompletionUsage,
-    CreateChatCompletionRequest, FinishReason, FunctionCall, FunctionName, FunctionObject,
-    ImageDetail, ImageUrl, InputAudio, InputAudioFormat, ReasoningEffort,
-    ResponseFormat as OaiResponseFormat, ResponseFormatJsonSchema, ToolChoiceOptions,
+    CreateChatCompletionRequest, FunctionCall, FunctionName, FunctionObject, ImageDetail, ImageUrl,
+    InputAudio, InputAudioFormat, ReasoningEffort, ResponseFormat as OaiResponseFormat,
+    ResponseFormatJsonSchema, ToolChoiceOptions,
 };
 use async_openai::Client;
 use futures::stream::BoxStream;
@@ -44,7 +44,6 @@ use agentscope_core::message::{
 };
 use agentscope_core::model::catalog::{descriptor_for, ModelDescriptor};
 use agentscope_core::model::context_windows::resolve_context_window;
-use agentscope_core::model::finish_reasons as FinishReasons;
 use agentscope_core::model::generate_options::GenerateOptions;
 use agentscope_core::model::model::{Model, ModelCapabilities};
 use agentscope_core::model::provider::{
@@ -450,7 +449,7 @@ impl OpenAiChatModel {
                     .create_byot::<_, OpenAiCompletionResponse>(body)
                     .await
                     .map_err(map_openai_error)?;
-                Ok::<_, Error>(completion_to_response(completion))
+                completion_to_response(completion)
             });
             return Box::pin(response);
         }
@@ -482,6 +481,11 @@ impl OpenAiChatModel {
                 loop {
                     match chunks.next().await {
                         Some(Ok(chunk)) => {
+                            // An in-band failure frame ends the call with a retryable
+                            // error instead of being accumulated.
+                            if let Some(err) = chunk_failure(&chunk) {
+                                return Some((Err(err), (chunks, acc)));
+                            }
                             if let Some(resp) = acc.accumulate(&chunk) {
                                 return Some((Ok(resp), (chunks, acc)));
                             }
@@ -1624,14 +1628,82 @@ struct OpenAiStreamChunk {
     choices: Vec<OpenAiStreamChoice>,
     #[serde(default)]
     usage: Option<CompletionUsage>,
+    /// In-band failure frame (a bare `{"error": {...}}`), sent by a relay that
+    /// already answered `200 OK` and therefore cannot change the status code.
+    #[serde(default)]
+    error: Option<OpenAiChoiceError>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenAiStreamChoice {
     #[serde(default)]
     delta: OpenAiStreamDelta,
+    /// Kept as the raw string on purpose: relays report values the OpenAI schema
+    /// does not define (`error`, `sensitive`, ...), and decoding into the strict
+    /// `FinishReason` enum failed the whole chunk (and with it the turn) on them.
     #[serde(default)]
-    finish_reason: Option<FinishReason>,
+    finish_reason: Option<String>,
+    /// The relay's own failure object, in OpenRouter's mid-stream shape where the
+    /// cause sits beside `"finish_reason": "error"`.
+    #[serde(default)]
+    error: Option<OpenAiChoiceError>,
+}
+
+/// An error object attached to a relayed response instead of an HTTP status.
+///
+/// OpenRouter documents the mid-stream shape as
+/// `{"code": 502, "message": "...", "metadata": {"error_type": "provider_unavailable"}}`;
+/// plain error frames carry the same object at the top level. `code` is a number
+/// when the relay kept the upstream status and a string (`rate_limit_exceeded`)
+/// when it only has the symbolic code.
+#[derive(Debug, Deserialize, Default)]
+struct OpenAiChoiceError {
+    #[serde(default)]
+    code: Option<serde_json::Value>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default, alias = "error_type")]
+    r#type: Option<String>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+impl OpenAiChoiceError {
+    /// HTTP status the relay attached, when it kept one.
+    fn status(&self) -> Option<u16> {
+        match self.code.as_ref()? {
+            serde_json::Value::Number(value) => value.as_u64().and_then(|v| u16::try_from(v).ok()),
+            serde_json::Value::String(value) => value.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Symbolic code (`rate_limit_exceeded`, `provider_unavailable`, ...).
+    fn code_text(&self) -> Option<String> {
+        match self.code.as_ref()? {
+            serde_json::Value::String(value) => Some(value.clone()),
+            other => Some(other.to_string()),
+        }
+    }
+
+    /// Provider error type, from the object itself or its metadata.
+    fn error_type(&self) -> Option<String> {
+        non_empty(self.r#type.as_deref())
+            .map(str::to_string)
+            .or_else(|| {
+                self.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("error_type"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+    }
+
+    fn text(&self) -> String {
+        non_empty(self.message.as_deref())
+            .map(str::to_string)
+            .unwrap_or_else(|| "the provider reported an error".to_string())
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1924,8 +1996,14 @@ impl StreamIncrementer {
                     }
                 }
             }
-            if let Some(fr) = &choice.finish_reason {
-                self.finish_reason = Some(finish_reason_string(fr.clone()));
+            if let Some(reason) = &choice.finish_reason {
+                if !is_known_finish_reason(reason) {
+                    tracing::warn!(
+                        finish_reason = %reason,
+                        "non-standard finish reason; the response is treated as a normal stop"
+                    );
+                }
+                self.finish_reason = Some(reason.clone());
             }
         }
         if let Some(usage) = &chunk.usage {
@@ -1985,14 +2063,81 @@ impl StreamIncrementer {
     }
 }
 
-fn finish_reason_string(fr: FinishReason) -> String {
-    match fr {
-        FinishReason::Stop => FinishReasons::STOP.to_string(),
-        FinishReason::Length => FinishReasons::LENGTH.to_string(),
-        FinishReason::ToolCalls => FinishReasons::TOOL_CALLS.to_string(),
-        FinishReason::ContentFilter => "content_filter".to_string(),
-        FinishReason::FunctionCall => "function_call".to_string(),
+/// The finish reasons the OpenAI schema defines. Anything else (`error`,
+/// `sensitive`, ...) is a provider extension: it is carried through verbatim and
+/// only logged, so a silently different termination is at least visible.
+fn is_known_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "stop" | "length" | "tool_calls" | "content_filter" | "function_call"
+    )
+}
+
+/// The in-band failure carried by one choice, if any.
+fn choice_failure(error: Option<&OpenAiChoiceError>, finish_reason: Option<&str>) -> Option<Error> {
+    if let Some(error) = error {
+        return Some(in_band_error(error));
     }
+    finish_reason
+        .is_some_and(|reason| reason.eq_ignore_ascii_case("error"))
+        .then(bare_error_finish_reason)
+}
+
+/// The in-band failure carried by one streamed chunk, if any.
+///
+/// Relays that already sent `200 OK` cannot change the status code, so a failed
+/// generation arrives as an error object (top level or inside the choice) or as
+/// a bare `"finish_reason": "error"`. Surfacing it here turns the call into a
+/// normal retryable model failure instead of accumulating half an answer.
+fn chunk_failure(chunk: &OpenAiStreamChunk) -> Option<Error> {
+    if let Some(error) = &chunk.error {
+        return Some(in_band_error(error));
+    }
+    chunk
+        .choices
+        .iter()
+        .find_map(|choice| choice_failure(choice.error.as_ref(), choice.finish_reason.as_deref()))
+}
+
+/// Maps an in-band error object onto the core error the agent loop retries on.
+///
+/// The real status travels inside the payload, so retry decisions follow it: a
+/// relayed 429/499/5xx retries, a relayed 4xx does not. Without a status the named
+/// cause still decides (`invalid_request_error` stays permanent); an unrecognised
+/// cause is a mid-stream upstream loss and is retried like a dropped connection.
+fn in_band_error(error: &OpenAiChoiceError) -> Error {
+    let message = error.text();
+    match error.status() {
+        Some(status) => ModelError::from_parts(
+            "openai",
+            status,
+            message,
+            error.error_type(),
+            error.code_text(),
+        )
+        .to_core(),
+        None => {
+            let mut err =
+                ModelError::from_parts("openai", 0, message, error.error_type(), error.code_text());
+            if matches!(err.kind, ErrorKind::Unknown) {
+                err.kind = ErrorKind::Network;
+            }
+            err.to_core()
+        }
+    }
+}
+
+/// A bare `"finish_reason": "error"` without an error object: the relay lost the
+/// upstream mid-stream. Treated as a dropped connection so the call is retried.
+fn bare_error_finish_reason() -> Error {
+    let mut err = ModelError::new(
+        "openai",
+        0,
+        "the model stream ended with finish_reason 'error'",
+    );
+    err.kind = ErrorKind::Network;
+    err.log();
+    err.to_core()
 }
 
 fn parse_arguments(args: &str) -> JsonMap {
@@ -2023,6 +2168,9 @@ struct OpenAiCompletionResponse {
     choices: Vec<OpenAiCompletionChoice>,
     #[serde(default)]
     usage: Option<CompletionUsage>,
+    /// Top-level in-band failure object (see [`OpenAiChoiceError`]).
+    #[serde(default)]
+    error: Option<OpenAiChoiceError>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2030,7 +2178,9 @@ struct OpenAiCompletionChoice {
     #[serde(default)]
     message: OpenAiCompletionMessage,
     #[serde(default)]
-    finish_reason: Option<FinishReason>,
+    finish_reason: Option<String>,
+    #[serde(default)]
+    error: Option<OpenAiChoiceError>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2077,10 +2227,16 @@ struct OpenAiCompletionFunction {
 /// function tools; they are rare and not used by any supported backend.
 fn completion_to_response(
     response: OpenAiCompletionResponse,
-) -> agentscope_core::model::ChatResponse {
+) -> Result<agentscope_core::model::ChatResponse> {
+    if let Some(error) = &response.error {
+        return Err(in_band_error(error));
+    }
     let mut blocks: Vec<ContentBlock> = Vec::new();
     let mut finish_reason: Option<String> = None;
     for choice in &response.choices {
+        if let Some(err) = choice_failure(choice.error.as_ref(), choice.finish_reason.as_deref()) {
+            return Err(err);
+        }
         let message = &choice.message;
         if let Some(thinking) = thinking_block(
             reasoning_text_from(
@@ -2109,8 +2265,14 @@ fn completion_to_response(
                 call.function.thought_signature.clone(),
             )));
         }
-        if let Some(fr) = &choice.finish_reason {
-            finish_reason = Some(finish_reason_string(fr.clone()));
+        if let Some(reason) = &choice.finish_reason {
+            if !is_known_finish_reason(reason) {
+                tracing::warn!(
+                    finish_reason = %reason,
+                    "non-standard finish reason; the response is treated as a normal stop"
+                );
+            }
+            finish_reason = Some(reason.clone());
         }
     }
     let usage = response
@@ -2118,7 +2280,13 @@ fn completion_to_response(
         .as_ref()
         .map(usage_from_completion)
         .unwrap_or_default();
-    agentscope_core::model::ChatResponse::new(response.id, blocks, usage, None, finish_reason)
+    Ok(agentscope_core::model::ChatResponse::new(
+        response.id,
+        blocks,
+        usage,
+        None,
+        finish_reason,
+    ))
 }
 
 #[cfg(test)]
@@ -2720,8 +2888,10 @@ mod tests {
                     tool_calls: None,
                 },
                 finish_reason: None,
+                error: None,
             }],
             usage: None,
+            error: None,
         };
         let r1 = inc.accumulate(&chunk1).expect("thinking delta emitted");
         assert!(matches!(
@@ -2742,8 +2912,10 @@ mod tests {
                     tool_calls: None,
                 },
                 finish_reason: None,
+                error: None,
             }],
             usage: None,
+            error: None,
         };
         let r2 = inc.accumulate(&chunk2).expect("text delta emitted");
         assert!(matches!(
@@ -2779,8 +2951,10 @@ mod tests {
                     }]),
                 },
                 finish_reason: None,
+                error: None,
             }],
             usage: None,
+            error: None,
         };
         assert!(inc.accumulate(&frag1).is_none());
         let frag2 = OpenAiStreamChunk {
@@ -2802,9 +2976,11 @@ mod tests {
                         }),
                     }]),
                 },
-                finish_reason: Some(FinishReason::ToolCalls),
+                finish_reason: Some("tool_calls".to_string()),
+                error: None,
             }],
             usage: None,
+            error: None,
         };
         assert!(inc.accumulate(&frag2).is_none());
 
@@ -3407,7 +3583,7 @@ mod tests {
         });
         let response: OpenAiCompletionResponse =
             serde_json::from_value(raw).expect("completion decodes");
-        let mapped = completion_to_response(response);
+        let mapped = completion_to_response(response).expect("completion maps");
 
         assert_eq!(mapped.id, "chatcmpl-1");
         assert_eq!(mapped.finish_reason.as_deref(), Some("tool_calls"));
@@ -3703,5 +3879,157 @@ mod tests {
             serde_json::json!("fresh question"),
             "automatic marking must be skipped above the cap: {body:?}"
         );
+    }
+
+    #[test]
+    fn a_bare_error_finish_reason_is_a_retryable_failure() {
+        // OpenRouter and the relays that copy it report a mid-stream failure as
+        // `finish_reason: "error"` on an HTTP 200 stream. Decoding that into the
+        // strict `FinishReason` enum used to fail the whole chunk with a serde
+        // error; it must instead surface a retryable failure.
+        let chunk: OpenAiStreamChunk = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}]
+        }))
+        .expect("an unknown finish reason must not fail the chunk");
+        let error = chunk_failure(&chunk).expect("the frame is a failure");
+        assert!(error.is_retryable(), "the call must be retried: {error}");
+        assert!(
+            error.to_string().contains("finish_reason 'error'"),
+            "the message must say what happened: {error}"
+        );
+        assert!(error.http_status_code().is_none(), "{error:?}");
+    }
+
+    #[test]
+    fn a_nested_502_is_retried_and_a_nested_400_is_not() {
+        // OpenRouter puts the real cause beside `finish_reason`: 502 for a broken
+        // upstream, a 4xx when the request itself is the problem. The retry decision
+        // must follow that code, not the fact that the stream started with 200.
+        let failure = |code: u16| {
+            let chunk: OpenAiStreamChunk = serde_json::from_value(serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "partial output"},
+                    "finish_reason": "error",
+                    "error": {
+                        "code": code,
+                        "message": "Provider disconnected mid-stream",
+                        "metadata": {"error_type": "provider_unavailable"}
+                    }
+                }]
+            }))
+            .expect("error object decodes");
+            chunk_failure(&chunk).expect("the frame is a failure")
+        };
+
+        let upstream = failure(502);
+        assert_eq!(upstream.http_status_code(), Some(502));
+        assert!(upstream.is_retryable(), "{upstream}");
+
+        let bad_request = failure(400);
+        assert_eq!(bad_request.http_status_code(), Some(400));
+        assert!(!bad_request.is_retryable(), "{bad_request}");
+    }
+
+    #[test]
+    fn a_top_level_error_frame_is_a_failure() {
+        let chunk: OpenAiStreamChunk = serde_json::from_value(serde_json::json!({
+            "error": {
+                "code": 429,
+                "message": "Rate limit exceeded",
+                "type": "rate_limit_error"
+            }
+        }))
+        .expect("error frame decodes");
+        let error = chunk_failure(&chunk).expect("the frame is a failure");
+        assert_eq!(error.http_status_code(), Some(429));
+        assert!(error.is_retryable(), "{error}");
+    }
+
+    #[test]
+    fn a_statusless_named_permanent_cause_is_not_retried() {
+        // Without a status the named cause still decides: a relayed request error
+        // would fail identically on a replay, so it must not burn the retry budget.
+        let chunk: OpenAiStreamChunk = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "error",
+                "error": {"message": "bad tool schema", "type": "invalid_request_error"}
+            }]
+        }))
+        .expect("error object decodes");
+        let error = chunk_failure(&chunk).expect("the frame is a failure");
+        assert!(!error.is_retryable(), "{error}");
+    }
+
+    #[test]
+    fn a_statusless_error_object_is_retried() {
+        let chunk: OpenAiStreamChunk = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "error",
+                "error": {"message": "upstream vanished"}
+            }]
+        }))
+        .expect("error object decodes");
+        let error = chunk_failure(&chunk).expect("the frame is a failure");
+        assert!(error.is_retryable(), "{error}");
+    }
+
+    #[test]
+    fn a_non_standard_finish_reason_does_not_break_the_stream() {
+        // Zhipu reports `finish_reason: "sensitive"` when its content filter fires.
+        // The chunk must still decode and the reason must reach the final response
+        // verbatim, so the turn is neither aborted nor silently rewritten to stop.
+        let chunk: OpenAiStreamChunk = serde_json::from_value(serde_json::json!({
+            "id": "r9",
+            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "sensitive"}]
+        }))
+        .expect("an unknown finish reason must not fail the chunk");
+        assert!(chunk_failure(&chunk).is_none(), "not a failure frame");
+
+        let mut inc = StreamIncrementer::default();
+        let first = inc.accumulate(&chunk).expect("text delta");
+        assert!(matches!(&first.content[0], ContentBlock::Text(t) if t.text == "hi"));
+
+        let tail: OpenAiStreamChunk = serde_json::from_value(serde_json::json!({
+            "id": "r9",
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": {"name": "lookup", "arguments": "{}"}
+                }]},
+                "finish_reason": "sensitive"
+            }]
+        }))
+        .expect("chunk decodes");
+        inc.accumulate(&tail);
+        let final_resp = inc.into_final().expect("final response").expect("ok");
+        assert_eq!(final_resp.finish_reason.as_deref(), Some("sensitive"));
+    }
+
+    #[test]
+    fn a_non_streaming_error_object_is_reported_not_returned_as_content() {
+        let response: OpenAiCompletionResponse = serde_json::from_value(serde_json::json!({
+            "id": "chatcmpl-err",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "partial output"},
+                "finish_reason": "error",
+                "error": {"code": 503, "message": "Provider unavailable"}
+            }]
+        }))
+        .expect("completion decodes");
+        let error = match completion_to_response(response) {
+            Ok(_) => panic!("a failed generation must not become a reply"),
+            Err(error) => error,
+        };
+        assert_eq!(error.http_status_code(), Some(503));
+        assert!(error.is_retryable(), "{error}");
     }
 }
