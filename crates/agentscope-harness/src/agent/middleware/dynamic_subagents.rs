@@ -6,7 +6,9 @@
 //! layer (namespace-isolated). Same-name declarations from Layer 1 override
 //! Layer 2, and dynamic declarations override same-name programmatic (static)
 //! entries. The merged set is pushed into a `DefaultAgentManager` when present,
-//! and the subagent section + async-task summary are prepended to the SYSTEM msg.
+//! and the subagent section + async-task summary are appended as a trailing
+//! `<system-reminder>` (never into the SYSTEM prompt: that would invalidate the
+//! provider prompt cache at the first token — see the core middleware constraint).
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -16,9 +18,8 @@ use agentscope_core::tool::Tool;
 use futures::StreamExt;
 
 use crate::agent::middleware::{
-    build_delivery_reminder, build_task_summary, prepend_events, prepend_to_system_message,
-    render_subagent_section, subagents::deliver_after_completion,
-    subagents::take_subagent_exposed_events,
+    build_delivery_reminder, build_task_summary, prepend_events, render_subagent_section,
+    subagents::deliver_after_completion, subagents::take_subagent_exposed_events,
 };
 use crate::agent::subagent::task::{task_session_key, TaskRepository};
 use crate::agent::subagent::{
@@ -181,7 +182,11 @@ impl Middleware for DynamicSubagentsMiddleware {
             let mut rebuilt = if addition.is_empty() {
                 input.messages
             } else {
-                prepend_to_system_message(input.messages, &addition)
+                agentscope_core::middleware::append_state_reminder(
+                    input.messages,
+                    "subagent_state",
+                    &addition,
+                )
             };
             if let Some(dm) = delivery_msg {
                 rebuilt.push(dm);

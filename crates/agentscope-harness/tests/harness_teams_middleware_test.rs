@@ -72,18 +72,32 @@ async fn run_turn(mw: &TeamsMiddleware, slot: Slot, next: Next<ReasoningInput>) 
 }
 
 #[tokio::test]
-async fn injects_team_context_into_system_prompt() {
+async fn appends_team_context_as_a_trailing_reminder() {
     let (_c, mw, _) = setup(TeamRole::Member);
     let (slot, next) = capture_pair();
     let out = run_turn(&mw, slot, next).await;
 
-    let sys = text_of(&out.messages[0]);
+    // HARD CONSTRAINT: the already-sent prefix must stay byte-identical. The team section
+    // changes with membership, so it is appended at the tail instead of rewriting the system
+    // prompt (which would invalidate the provider prompt cache from the first token).
+    assert_eq!(text_of(&out.messages[0]), "base prompt");
+    assert_eq!(out.messages.len(), 2);
+
+    let reminder = out.messages.last().unwrap();
+    assert_eq!(reminder.role, MsgRole::User);
+    assert_eq!(reminder.name(), Some("system"));
+    assert_eq!(
+        reminder
+            .metadata
+            .get(Msg::METADATA_REMINDER_KIND)
+            .and_then(|v| v.as_str()),
+        Some("team_state")
+    );
+    let sys = text_of(reminder);
     assert!(sys.contains("<agent-teams>"), "{sys}");
     assert!(sys.contains("team `t1`"), "{sys}");
     assert!(sys.contains("- lead [LEAD]"), "{sys}");
     assert!(sys.contains("Available operations"), "{sys}");
-    // Base prompt preserved after injection.
-    assert!(sys.contains("base prompt"), "{sys}");
 }
 
 #[tokio::test]
@@ -113,9 +127,11 @@ async fn no_mailbox_no_extra_message() {
     let (_c, mw, _) = setup(TeamRole::Member);
     let (slot, next) = capture_pair();
     let out = run_turn(&mw, slot, next).await;
-    // Only the system message remains (no assistant tail).
-    assert_eq!(out.messages.len(), 1);
+    // The system prompt plus the trailing team-state reminder; no assistant tail.
+    assert_eq!(out.messages.len(), 2);
     assert_eq!(out.messages[0].role, MsgRole::System);
+    assert_eq!(out.messages[1].role, MsgRole::User);
+    assert!(!text_of(out.messages.last().unwrap()).contains("<team-message"));
 }
 
 #[test]

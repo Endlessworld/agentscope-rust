@@ -1,8 +1,13 @@
 //! Managed subagent mechanism, mirroring `SubagentsMiddleware`.
 //!
-//! On every reasoning step it prepends rich subagent usage guidance and the current
-//! async task summary to the leading SYSTEM message, and pushes newly-terminal
-//! background-task results back to the agent as a `<system-reminder>` delivery.
+//! On every reasoning step it appends the rich subagent usage guidance and the current
+//! async task summary as a trailing `<system-reminder>`, and pushes newly-terminal
+//! background-task results back to the agent the same way.
+//!
+//! Both travel at the **tail** of the request on purpose: the core middleware has a hard
+//! constraint that a request's already-sent prefix (system prompt included) must stay
+//! byte-identical, otherwise the provider's prompt cache is invalidated at the mutation point.
+//! Never move this content back into the SYSTEM message.
 use std::sync::{Arc, Mutex};
 
 use agentscope_core::agent::RuntimeContext;
@@ -201,7 +206,11 @@ impl Middleware for SubagentsMiddleware {
                 addition.push_str(&summary);
             }
 
-            let mut rebuilt = prepend_to_system_message(input.messages, &addition);
+            let mut rebuilt = agentscope_core::middleware::append_state_reminder(
+                input.messages,
+                "subagent_state",
+                &addition,
+            );
             if let Some(dm) = delivery_msg.clone() {
                 rebuilt.push(dm);
             }
@@ -305,9 +314,12 @@ pub fn build_delivery_reminder(deliveries: &[TaskDelivery]) -> Msg {
     );
     sb.push_str("</system-reminder>");
     let mut metadata = serde_json::Map::new();
-    metadata.insert("synthetic".to_string(), serde_json::Value::Bool(true));
     metadata.insert(
-        "reminder_kind".to_string(),
+        Msg::METADATA_SYNTHETIC.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    metadata.insert(
+        Msg::METADATA_REMINDER_KIND.to_string(),
         serde_json::Value::String("task_delivery".to_string()),
     );
     Msg::builder()
@@ -329,6 +341,11 @@ fn state_literal(status: TaskStatus) -> String {
 
 /// Appends the given extra content to the leading SYSTEM message of `messages`.
 /// If no SYSTEM message is present, a new one is inserted at index 0.
+///
+/// **Legacy helper — do not use from a per-step middleware.** It rewrites `messages[0]`,
+/// which invalidates the provider prompt cache from the first token; per-step state must go
+/// through [`agentscope_core::middleware::append_state_reminder`] instead. Kept public for
+/// host code that composes a one-shot system prompt before the conversation starts.
 pub fn prepend_to_system_message(messages: Vec<Msg>, extra: &str) -> Vec<Msg> {
     if extra.is_empty() {
         return messages;

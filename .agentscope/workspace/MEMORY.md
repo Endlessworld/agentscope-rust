@@ -1,6 +1,6 @@
 # MEMORY.md
 
-> 精简于 2026-10-21（并入 G1–G10 提交级分析、裁决 A1–D3 落地、A2/A3/A4/A5/A6/C2/C4/C5 实施与提交、judge crate、双轨 session 对齐 Java、harness grep/glob 增强、迁移分析附录 B 重审、session/context 迁移在办、wave-reports 回执约定）；旧全文备份在 `.agentscope/workspace/MEMORY.md.bak`。原则：只保留对**后续任务仍有指导意义**的稳定事实、约定与教训。
+> 精简于 2026-10-21 原则：只保留对**后续任务仍有指导意义**的稳定事实、约定与教训。
 
 ## 最高规则（不可违背，优先级高于本文其它任何条目）
 - **Git：`dev` 分支禁止使用合并操作**。合入 `dev` 一律用 **cherry-pick（用户口中的「优选」）** 或 rebase，保持**线性历史**；`dev` 上不得出现任何 merge commit，也不得出现 `Merge branch ...` 记录。
@@ -9,7 +9,7 @@
 - 自检：`git log --merges --oneline -5` 在 `dev` 上必须无输出；`git log --oneline` 应是一条直线。
 
 ## 环境与工作方式
-- 路径跨会话不同（见过 `E:\local-github\agentscope-rust` 与 `D:\IdeaProjects\agentscope-rust`；Java 源在 `E:\local-github\agentscope-java`，`D:\IdeaProjects\agentscope-java` 不存在）。**以任务说明中的路径为准**，勿凭记忆断言盘符。
+- 路径跨会话不同（见过`D:\IdeaProjects\agentscope-rust`；Java 源在`D:\IdeaProjects\agentscope-java` ）。**以任务说明中的路径为准**，勿凭记忆断言盘符。
 - Windows + PowerShell；偏好简洁中文；目录勘察一行一条并标 `[目录]`/`[文件]`，最多 20 个顶层条目；只读探索不落盘。
 - 常见只读角色：①「只读任务模式」——用户明确「不要修改任何文件」，如全量测试跑 `cargo test --workspace -j 2 --no-fail-fast` 并把输出落文件，汇总须含所有 `test result:` 行、`FAILED`/`failures:`/`panicked` 原文与「是否有编译错误」；②「Rust 代码审核员」——对象为新增未提交文件 + 相关 `Cargo.toml`，逐文件给「路径 → 结论：OK / 具体问题+行号」，末尾按「必须修复 / 建议改进 / 可接受」三档 + 测试数量线索。
 - 审核固定维度：①依赖最小必要、与 workspace 其它 crate 版本一致（须 grep 核对）、是否本应放 workspace 依赖却写死；②协议实现正确性（握手 / namespace connect / ping-pong / 事件解析 / 重连退避）；③单测充分且离线；④`unwrap`/panic 风险；⑤schema 符合性、id 校验、类型映射；⑥是否引入被限制 crate；⑦死代码 / 未接线模块；⑧**trait 方法是否漏实现**。
@@ -1730,3 +1730,18 @@
 - 提交后发现的坑（并发编辑）：工作树里 `crates/agentscope-core/src/agent/react_agent.rs:2689` 被外部会话改成 `set_extension(TASK_CONTEXT_STATE_CONTEXT_KEY, state.tasks_context.clone())`。这是**错误改法**：`Extensions::insert` 内部再包一层 `Arc::new`，而 `tasks_context` 本身是 `Arc<TaskContextState>`，读取方 `extension::<TaskContextState>()` 的 downcast 会失败 → 任务快照静默丢失。已 `git restore` 回滚到已提交的 `set_extension_arc`，core lib 605 passed。
 - 该类外部改动特征：改动出现在提交之后、且只动 1 行、缺少配套 reader 修改；遇到「提交后 status 又变脏」先看 diff 是否为自己所写，再判断语义（本例可用 `insert`/`insert_arc` 的 Arc 包裹语义快速证伪）。
 - 本次未提交的临时探针 `crates/agentscope-core/tests/tmp_projection_probe.rs`、`crates/agentscope-harness/tests/tmp_todo_dup_probe.rs` 已由外部清理消失，勿再引入。
+
+- 2026-12-01（`dev`，未提交）KV-cache 全链路整改：①根因修复 `react_agent.rs:2689` 的 `set_extension(TASK_CONTEXT_STATE_CONTEXT_KEY, state.tasks_context.clone())` → `set_extension_arc`（`Extensions::insert` 会再包一层 Arc，导致 `extension::<TaskContextState>()` downcast 失败、`<TASK_STATE>` 投影从未生效，模型因此看到 2–3 份 todo 列表）。
+- 2026-12-01 删除 `crates/agentscope-core/src/middleware/task_reminder.rs`（67 行）：它每步无条件把全量 todo 列表作为 `<system-reminder>` push 进 messages（无变更检测），是重复列表的第二来源。已同步清理 `middleware/mod.rs` 的 mod/pub use、`lib.rs` re-export、`react_agent.rs` 的 import 与 `chain.add(...)`（`let mut chain`→`let`）、`harness_agent.rs:2130` doc 措辞。结论：`<TASK_STATE>`（state 派生、transient、抗 compaction）是唯一权威待办投影，保留。
+- 2026-12-01 新增最高级约束（不可豁免）：**任意 Middleware 任何情况下不得破坏 KV Cache**。落点：仓库根 `AGENTS.md`（§0 最高优先级，含判据「除尾部新增之外的消息必须逐字节相同」）、`crates/agentscope-core/src/middleware/mod.rs` 模块文档、`crates/agentscope-core/src/middleware/middleware.rs` 的 `Middleware` trait 文档。
+- 2026-12-01 新增唯一合规出口 `agentscope_core::middleware::append_state_reminder(messages, kind, text) -> Vec<Msg>`：User + `name="system"` + `<system-reminder>` 包裹 + metadata `synthetic=true`/`reminderKind=kind`，**只追加到尾部、永不写入 AgentState**（下次请求从活状态重算，不重放陈旧副本）；空文本直接返回原列表。
+- 2026-12-01 修复 `SubagentsMiddleware`/`DynamicSubagentsMiddleware`/`TeamsMiddleware` 的 `messages[0]` 改写：原 `prepend_to_system_message`（每次子代理看板/任务摘要变化就重写 system prompt → 整请求缓存全失效）改为 `append_state_reminder` 尾部追加（kind 分别为 `subagent_state`/`team_state` 等）。三个测试文件同步改为断言尾消息位置而非 `messages[0]`。
+- KV-cache 安全清单（append-only，已核实）：`task_context_projection.rs`（`<TASK_STATE>` 尾部投影）、`repeated_failure_guard.rs`（合成 User 提醒，只进本次 `ReasoningInput.messages`）、`inbox.rs`（`context_mut().extend(...)` 追加到历史末尾）、子代理投递（`subagents.rs`/`dynamic_subagents.rs` 的 `rebuilt.push(dm)`）。**必须追加、禁止改写**的是 system prompt 与已发送历史。
+- 2026-12-01 尚存 cache 风险点（未改，按需再议）：`react_agent.rs` 的 `normalize_system_messages`、`plan_mode.rs:204` 的 `insert(0)`、`ToolResultEvictionMiddleware`、`ContextMiddleware` 预算淘汰（`builder.rs`）、`ToolCallPairSanitizerMiddleware`、`ConversationCompactionMiddleware`（后两者属预算驱动的一次性重置，可接受）；扩展层：RAG `GenericRagMiddleware` 每步检索（`extensions-rag/src/hook.rs`）、judge AutoMode 把伪造 `Denied` 写进历史（语义污染）。
+- Teams 现状（2026-12-01 核查）：`TeamClient`/`LocalTeamClient`/`TeamTool`(name="team", 10 ops)/`TeamsMiddleware` + 3 个测试文件都已实现，但**零生产接线**——仅 `harness_agent_test.rs:236` 调 `teams_mode()`（注册点 `harness_agent.rs:2322-2324`，装配在 `:2814`）；缺口：只有 LocalTeamClient（无分布式）、plan submit/approve ops 缺失。
+- Inbox 现状：默认启用（`harness_agent.rs:2778` 自动创建 `WorkspaceMessageBus`），ACP 经 `async_tool_timeout` 使用（`coding_agent.rs:150`）。
+- 本轮验证基线：`cargo check --workspace --all-targets -j 2` EXIT=0；`agentscope-core --lib` **607 passed / 3 ignored**（605+2 新增 `append_state_reminder` 测试）；`agentscope-harness --lib` **762 passed**；`harness_teams_middleware_test` 12、`harness_subagent_middleware_test` 10、`harness_dynamic_subagents_test` 4 全绿；8 个改动文件 `rustfmt --check` 干净（team 调用与 `append_state_reminder` 签名按 rustfmt 期望换行后收敛）。
+
+- 2026-12-01 环境更正：Java 源当前位于 `D:\IdeaProjects\agentscope-java`（git HEAD `aeeb3fd18`，2026-12-01），`E:\local-github\agentscope-java` 已不存在；`D:\local-github` 下只有 acp-gateway/agent-tui/ai-agents/blaze/mordant-agent（无 agentscope）。此前"Java 源在 E 盘、D 盘不存在"的记载已作废。
+- 2026-12-01 Java `TeamsMiddleware` 现状（`agentscope-harness/src/main/java/io/agentscope/harness/agent/middleware/TeamsMiddleware.java`，772 行，测试 489 行/17 个 @Test，未标 @Deprecated）：功能远多于 Rust 138 行版本——双段注入（稳定 guidance 追加进 system 消息 + `<RUNTIME_STATE>` 尾部合成消息携带 roster/board digest/notices）、`onAgent` 钩子（lead 每 turn 刷新 board digest、worker turn 结束 `settleOwnedTasks` 自动 fail 未结算任务）、wakeup 链路（静态 `BY_SESSION`/`BY_MEMBER` + `MessageBus.inboxPush`+`enqueueWakeup` + `TeamWakeups.register`）、`hasOutstandingTeamWork()`、`RecoveryContext` 渲染；`TeamTool` 用构造注入的 `TeamContext.availableActions()` 做门控（不信任 args），19 个 action（含 unclaimTask/listClaimableTasks/listMessages/listMembers/submitPlan/approvePlan/rejectPlan/completeTeam），邮箱读取走非破坏性 `listMessages`。
+- 2026-12-01 Rust↔Java team 能力差距（可作为后续迁移依据）：Rust `TeamsMiddleware` 仅 on_reasoning 尾部 reminder(drain mailbox 破坏性) + 无 wakeup/无 digest/无 turn 结算；Rust `TeamTool` 从 args 读 role（可伪造 LEAD）、`shutdown_member` 未门控、10 个 op；Rust `TeamContext` 只有 team_id/member/role/available_operations（无 namespace/objective/members/recoveryContext）。

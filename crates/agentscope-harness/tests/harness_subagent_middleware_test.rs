@@ -202,10 +202,22 @@ async fn middleware_injects_section_summary_and_delivery_and_marks_delivered() {
     assert!(repo.is_delivered(&ctx(), "sess", "t1").await);
 
     let msgs = captured.lock().unwrap().clone().expect("next called");
-    let sys_text = msgs[0].text_content();
-    assert!(sys_text.contains("## Subagents"));
-    assert!(sys_text.contains("coder"));
-    assert!(sys_text.contains("Async tasks"));
+    // HARD CONSTRAINT: the already-sent prefix (system prompt included) is never rewritten.
+    assert_eq!(msgs[0].text_content(), "base");
+    let state = msgs
+        .iter()
+        .find(|m| m.text_content().contains("## Subagents"))
+        .expect("subagent state reminder");
+    let state_text = state.text_content();
+    assert!(state_text.contains("coder"));
+    assert!(state_text.contains("Async tasks"));
+    assert_eq!(
+        state
+            .metadata
+            .get(Msg::METADATA_REMINDER_KIND)
+            .and_then(|v| v.as_str()),
+        Some("subagent_state")
+    );
 
     let last_text = msgs.last().unwrap().text_content();
     assert!(last_text.contains("<system-reminder>"));

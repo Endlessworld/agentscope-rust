@@ -1,6 +1,10 @@
-//! `TeamsMiddleware` — injects the agent-team context into the system prompt and
-//! drains the member's mailbox into the reasoning input before each model call,
+//! `TeamsMiddleware` — appends the agent-team context as a trailing `<system-reminder>`
+//! and drains the member's mailbox into the reasoning input before each model call,
 //! mirroring `io.agentscope.harness.agent.middleware.TeamsMiddleware`.
+//!
+//! The team section changes whenever membership does, so it must never be merged into the
+//! SYSTEM prompt: rewriting `messages[0]` invalidates the provider prompt cache from the first
+//! token. See the core middleware prompt-cache constraint.
 //!
 //! The role-clipped [`TeamTool`](crate::tool::TeamTool) itself is registered at
 //! build time; this middleware owns the per-turn prompt/mailbox wiring.
@@ -10,7 +14,6 @@ use agentscope_core::agent::RuntimeContext;
 use agentscope_core::message::{ContentBlock, Msg, MsgRole};
 use agentscope_core::middleware::{EventStream, Middleware, Next, ReasoningInput};
 
-use super::subagents::prepend_to_system_message;
 use crate::agent::team::{TeamClient, TeamContext, TeamRole};
 
 /// Middleware binding one agent to one team.
@@ -102,11 +105,15 @@ impl Middleware for TeamsMiddleware {
         input: ReasoningInput,
         next: Next<ReasoningInput>,
     ) -> EventStream {
-        // System prompt injection: team context section.
+        // Trailing state reminder: team context section. Never the system prompt.
         let section = self.team_section();
         let mut input = input;
         if let Some(section) = &section {
-            input.messages = prepend_to_system_message(input.messages, section);
+            input.messages = agentscope_core::middleware::append_state_reminder(
+                input.messages,
+                "team_state",
+                section,
+            );
         }
 
         // Mailbox drain: deliver pending team messages as an assistant message.

@@ -312,8 +312,13 @@ async fn dynamic_middleware_merges_static_and_dynamic_and_refreshes_manager() {
     let _events: Vec<_> = stream.collect().await;
 
     let msgs = captured.lock().unwrap().clone().expect("next called");
-    let text = msgs[0].text_content();
-    assert!(text.contains("## Subagents"));
+    // HARD CONSTRAINT: the system prompt is never rewritten by the per-step middleware.
+    assert_eq!(msgs[0].text_content(), "base");
+    let text = msgs
+        .iter()
+        .find(|m| m.text_content().contains("## Subagents"))
+        .map(|m| m.text_content())
+        .expect("subagent state reminder");
     assert!(text.contains("static_agent"));
     assert!(text.contains("dynamic_agent"));
     assert!(text.contains("Dynamic agent"));
