@@ -210,9 +210,20 @@ impl PostgresAgentStateStore {
     /// [`AgentStateStore::list_session_ids`]).
     fn list_session_ids_sync(&self, user_segment: &str) -> PgResult<Vec<String>> {
         let prefix = format!("{user_segment}:");
-        let pattern = format!("{prefix}%");
+        // The user segment is data, not a pattern: an unescaped `_` or `%` in it would
+        // widen the match to other users' sessions (Java #4341). `!` is the escape
+        // character used by every other LIKE search in this crate.
+        let mut escaped = String::with_capacity(prefix.len());
+        for ch in prefix.chars() {
+            if ch == crate::sql::LIKE_ESCAPE || ch == '%' || ch == '_' {
+                escaped.push(crate::sql::LIKE_ESCAPE);
+            }
+            escaped.push(ch);
+        }
+        let pattern = format!("{escaped}%");
         let sql = format!(
-            "SELECT DISTINCT session_id FROM {} WHERE session_id LIKE $1 ORDER BY session_id",
+            "SELECT DISTINCT session_id FROM {} WHERE session_id LIKE $1 ESCAPE '!' \\
+             ORDER BY session_id",
             self.full_table
         );
         let QueryOutcome::Rows(rows) = self.client.query(&sql, &[SqlValue::text(pattern)])? else {
@@ -1162,6 +1173,17 @@ mod tests {
         s.save(Some("u2"), "s9", "k", json!(1)).await;
         assert_eq!(s.list_session_ids(Some("u1")).await, vec!["s1", "s2"]);
         assert_eq!(s.list_session_ids(Some("u2")).await, vec!["s9"]);
+    }
+
+    #[tokio::test]
+    async fn list_session_ids_escapes_like_metacharacters_in_the_user_segment() {
+        // Java #4341: `u_1:%` used to match `uX1:...` because `_` is a wildcard.
+        let c = client();
+        let s = store(&c);
+        s.save(Some("u_1"), "s1", "k", json!(1)).await;
+        s.save(Some("uX1"), "s2", "k", json!(1)).await;
+        assert_eq!(s.list_session_ids(Some("u_1")).await, vec!["s1"]);
+        assert_eq!(s.list_session_ids(Some("uX1")).await, vec!["s2"]);
     }
 
     // Java: PostgresAgentStateStoreTest#listSessionIdsForAnonymousUser, #listSessionIdsForBlankUser
