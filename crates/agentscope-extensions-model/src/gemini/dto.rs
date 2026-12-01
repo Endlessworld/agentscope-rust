@@ -271,13 +271,29 @@ impl GeminiGenerationConfig {
 }
 
 /// Extended-thinking configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Every field is optional and omitted when unset: the adapter sends exactly what the
+/// caller asked for, and compatibility between `thinkingBudget` (2.5) and
+/// `thinkingLevel` (3.x/4) is decided by the Gemini API, not by us (Java #4224).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiThinkingConfig {
-    /// Always `true` when the adapter sets a budget (matching the Java formatter).
-    pub include_thoughts: bool,
-    /// The thinking budget in tokens.
-    pub thinking_budget: u32,
+    /// Tri-state `includeThoughts`; `None` leaves the field out entirely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_thoughts: Option<bool>,
+    /// The thinking budget in tokens, used by the 2.5 generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
+    /// The thinking level (`LOW`/`HIGH`/...), used by the 3.x/4 generations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+}
+
+impl GeminiThinkingConfig {
+    /// Whether every field is unset, so the whole block can be omitted.
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -376,8 +392,9 @@ mod tests {
             frequency_penalty: Some(0.1),
             presence_penalty: Some(0.2),
             thinking_config: Some(GeminiThinkingConfig {
-                include_thoughts: true,
-                thinking_budget: 512,
+                include_thoughts: Some(true),
+                thinking_budget: Some(512),
+                thinking_level: None,
             }),
         };
         let value = serde_json::to_value(&config).unwrap();

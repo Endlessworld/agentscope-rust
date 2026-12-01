@@ -489,7 +489,21 @@ pub fn apply_options(
     let pick_i64 =
         |f: fn(&GenerateOptions) -> Option<i64>| f(options).or_else(|| f(default_options));
 
-    let thinking_budget = pick_u32(|o| o.thinking_budget);
+    // Thinking is three independent knobs: the budget (2.5), the level derived from
+    // `reasoningEffort` (3.x/4) and the tri-state `includeThoughts`. `thinkingBudget`
+    // no longer implies `includeThoughts` (Java #4224).
+    let thinking_config = GeminiThinkingConfig {
+        include_thoughts: options
+            .include_thoughts
+            .or(default_options.include_thoughts),
+        thinking_budget: pick_u32(|o| o.thinking_budget),
+        thinking_level: options
+            .reasoning_effort
+            .clone()
+            .or_else(|| default_options.reasoning_effort.clone())
+            .map(|effort| effort.trim().to_uppercase())
+            .filter(|level| !level.is_empty()),
+    };
     GeminiGenerationConfig {
         temperature: pick(|o| o.temperature),
         top_p: pick(|o| o.top_p),
@@ -498,10 +512,7 @@ pub fn apply_options(
         max_output_tokens: pick_u32(|o| o.max_tokens),
         frequency_penalty: pick(|o| o.frequency_penalty),
         presence_penalty: pick(|o| o.presence_penalty),
-        thinking_config: thinking_budget.map(|budget| GeminiThinkingConfig {
-            include_thoughts: true,
-            thinking_budget: budget,
-        }),
+        thinking_config: (!thinking_config.is_unset()).then_some(thinking_config),
     }
 }
 
@@ -988,7 +999,65 @@ mod tests {
         assert_eq!(config.top_k, Some(40.0));
         assert_eq!(config.seed, Some(9));
         assert_eq!(config.max_output_tokens, Some(2048));
-        assert_eq!(config.thinking_config.unwrap().thinking_budget, 512);
+        assert_eq!(config.thinking_config.unwrap().thinking_budget, Some(512));
+    }
+
+    #[test]
+    fn thinking_effort_maps_to_a_level_without_a_budget() {
+        let options = GenerateOptions {
+            reasoning_effort: Some("  high ".into()),
+            ..Default::default()
+        };
+        let config = apply_options(&options, &GenerateOptions::default());
+        let thinking = config.thinking_config.expect("thinking config");
+        assert_eq!(thinking.thinking_level.as_deref(), Some("HIGH"));
+        assert_eq!(thinking.thinking_budget, None);
+        assert_eq!(thinking.include_thoughts, None);
+    }
+
+    #[test]
+    fn a_thinking_budget_no_longer_implies_include_thoughts() {
+        let options = GenerateOptions {
+            thinking_budget: Some(256),
+            ..Default::default()
+        };
+        let config = apply_options(&options, &GenerateOptions::default());
+        let thinking = config.thinking_config.expect("thinking config");
+        assert_eq!(thinking.thinking_budget, Some(256));
+        assert_eq!(thinking.include_thoughts, None);
+    }
+
+    #[test]
+    fn include_thoughts_false_is_sent_explicitly_and_unset_fields_are_omitted() {
+        let options = GenerateOptions {
+            include_thoughts: Some(false),
+            ..Default::default()
+        };
+        let config = apply_options(&options, &GenerateOptions::default());
+        let value = serde_json::to_value(config.thinking_config.expect("thinking config")).unwrap();
+        assert_eq!(value["includeThoughts"], serde_json::json!(false));
+        let object = value.as_object().unwrap();
+        assert!(!object.contains_key("thinkingBudget"));
+        assert!(!object.contains_key("thinkingLevel"));
+    }
+
+    #[test]
+    fn no_thinking_options_omit_the_whole_block() {
+        let config = apply_options(&GenerateOptions::default(), &GenerateOptions::default());
+        assert!(config.thinking_config.is_none());
+    }
+
+    #[test]
+    fn default_options_supply_the_thinking_knobs() {
+        let defaults = GenerateOptions {
+            reasoning_effort: Some("low".into()),
+            include_thoughts: Some(true),
+            ..Default::default()
+        };
+        let config = apply_options(&GenerateOptions::default(), &defaults);
+        let thinking = config.thinking_config.expect("thinking config");
+        assert_eq!(thinking.thinking_level.as_deref(), Some("LOW"));
+        assert_eq!(thinking.include_thoughts, Some(true));
     }
 
     #[test]

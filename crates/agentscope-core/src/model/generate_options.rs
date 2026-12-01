@@ -24,6 +24,9 @@ pub struct GenerateOptions {
     pub presence_penalty: Option<f64>,
     pub thinking_budget: Option<u32>,
     pub reasoning_effort: Option<String>,
+    /// Tri-state Gemini `includeThoughts`: `None` sends nothing, `Some` sends the flag.
+    /// Mirrors the Java `GenerateOptions.includeThoughts` (null = omitted).
+    pub include_thoughts: Option<bool>,
     pub execution_config: Option<ExecutionConfig>,
     pub tool_choice: Option<ToolChoice>,
     pub top_k: Option<u32>,
@@ -72,6 +75,7 @@ impl GenerateOptions {
             .reasoning_effort
             .clone()
             .or_else(|| fallback.reasoning_effort.clone());
+        b.include_thoughts = primary.include_thoughts.or(fallback.include_thoughts);
         b.execution_config = ExecutionConfig::merge_configs(
             primary.execution_config.as_ref(),
             fallback.execution_config.as_ref(),
@@ -117,6 +121,9 @@ pub struct GenerateOptionsBuilder {
     pub presence_penalty: Option<f64>,
     pub thinking_budget: Option<u32>,
     pub reasoning_effort: Option<String>,
+    /// Tri-state Gemini `includeThoughts`: `None` sends nothing, `Some` sends the flag.
+    /// Mirrors the Java `GenerateOptions.includeThoughts` (null = omitted).
+    pub include_thoughts: Option<bool>,
     pub execution_config: Option<ExecutionConfig>,
     pub tool_choice: Option<ToolChoice>,
     pub top_k: Option<u32>,
@@ -182,6 +189,10 @@ impl GenerateOptionsBuilder {
         self.reasoning_effort = Some(v.into());
         self
     }
+    pub fn include_thoughts(mut self, v: bool) -> Self {
+        self.include_thoughts = Some(v);
+        self
+    }
     pub fn execution_config(mut self, v: ExecutionConfig) -> Self {
         self.execution_config = Some(v);
         self
@@ -238,6 +249,7 @@ impl GenerateOptionsBuilder {
             presence_penalty: self.presence_penalty,
             thinking_budget: self.thinking_budget,
             reasoning_effort: self.reasoning_effort,
+            include_thoughts: self.include_thoughts,
             execution_config: self.execution_config,
             tool_choice: self.tool_choice,
             top_k: self.top_k,

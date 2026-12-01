@@ -10,6 +10,8 @@ use agentscope_core::{
     ToolResultBlock, ToolResultState, ToolUseBlock,
 };
 
+use std::collections::HashMap;
+
 use super::dto::{GeminiResponse, GeminiUsageMetadata};
 
 /// Metadata key preserving the raw Gemini server-tool response payload.
@@ -308,6 +310,12 @@ pub fn parse_response(response: &GeminiResponse) -> ChatResponse {
 pub struct GeminiStreamIncrementer {
     id: Option<String>,
     tool_calls: Vec<ToolUseBlock>,
+    /// Fingerprint of a streamed tool call -> the id assigned when it was first seen.
+    ///
+    /// Gemini may repeat the same `functionCall` in later chunks; without this cache each
+    /// repetition would get a fresh generated id and the consumer could not pair the call
+    /// with its result (Java #4167).
+    tool_call_ids: HashMap<String, String>,
     usage: Option<ChatUsage>,
     finish_reason: Option<String>,
 }
@@ -341,7 +349,23 @@ impl GeminiStreamIncrementer {
         let mut blocks: Vec<ContentBlock> = Vec::new();
         for block in blocks_of(response) {
             match block {
-                ContentBlock::ToolUse(tool) => self.tool_calls.push(tool),
+                ContentBlock::ToolUse(mut tool) => {
+                    let fingerprint = format!(
+                        "{}|{}",
+                        tool.name,
+                        tool.content.as_deref().unwrap_or_default()
+                    );
+                    let id = self
+                        .tool_call_ids
+                        .entry(fingerprint)
+                        .or_insert_with(|| tool.id.clone())
+                        .clone();
+                    tool.id = id;
+                    // The same call repeated by the provider must not be buffered twice.
+                    if !self.tool_calls.iter().any(|seen| seen.id == tool.id) {
+                        self.tool_calls.push(tool);
+                    }
+                }
                 other => blocks.push(other),
             }
         }
@@ -385,6 +409,61 @@ mod tests {
 
     fn response(value: serde_json::Value) -> GeminiResponse {
         serde_json::from_value(value).unwrap()
+    }
+
+    fn tool_call_chunk(name: &str, id: Option<&str>) -> GeminiResponse {
+        let mut call = serde_json::json!({ "name": name, "args": { "city": "Paris" } });
+        if let Some(id) = id {
+            call["id"] = serde_json::json!(id);
+        }
+        response(serde_json::json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "functionCall": call }] }
+            }]
+        }))
+    }
+
+    fn buffered_tool_ids(incrementer: GeminiStreamIncrementer) -> Vec<String> {
+        let tail = incrementer.into_final().expect("tail response");
+        tail.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse(tool) => Some(tool.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_repeated_tool_call_keeps_one_generated_id() {
+        let mut incrementer = GeminiStreamIncrementer::new();
+        assert!(incrementer
+            .accumulate(&tool_call_chunk("get_weather", None))
+            .is_none());
+        assert!(incrementer
+            .accumulate(&tool_call_chunk("get_weather", None))
+            .is_none());
+        let ids = buffered_tool_ids(incrementer);
+        assert_eq!(ids.len(), 1, "the repeated call must be buffered once");
+        assert!(!ids[0].is_empty());
+    }
+
+    #[test]
+    fn distinct_tool_calls_without_ids_get_distinct_ids() {
+        let mut incrementer = GeminiStreamIncrementer::new();
+        incrementer.accumulate(&tool_call_chunk("get_weather", None));
+        incrementer.accumulate(&tool_call_chunk("get_time", None));
+        let ids = buffered_tool_ids(incrementer);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn a_provider_id_wins_over_the_generated_one() {
+        let mut incrementer = GeminiStreamIncrementer::new();
+        incrementer.accumulate(&tool_call_chunk("get_weather", Some("call_1")));
+        incrementer.accumulate(&tool_call_chunk("get_weather", Some("call_1")));
+        assert_eq!(buffered_tool_ids(incrementer), vec!["call_1".to_string()]);
     }
 
     #[test]
