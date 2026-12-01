@@ -28,6 +28,9 @@ const MIN_LEASE_TTL: Duration = Duration::from_millis(100);
 /// Default lease duration when the host does not configure one.
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 
+/// Page size while walking a session's threads for a fork.
+const SESSION_FORK_PAGE: usize = 100;
+
 /// What one [`DurableRuntime::tick`] achieved. One tick never advances more than one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TickOutcome {
@@ -164,6 +167,161 @@ impl DurableRuntime {
         spec: ThreadSpec,
     ) -> Result<ThreadView> {
         crate::delegation::fork_thread(self.backend.as_ref(), parent, request_id, spec).await
+    }
+
+    /// Forks a whole session: every thread of `source` is recreated under `target`'s key.
+    ///
+    /// Each thread keeps its id and binding, so a fork is the same conversation under a new
+    /// session identity. A thread whose source never checkpointed has no baseline to copy and is
+    /// created empty; failing the whole fork instead would let one unfinished thread spoil a
+    /// session that is otherwise forkable. Forking a session onto itself is rejected.
+    ///
+    /// Idempotent: the target session and its threads are read back when they already exist, so
+    /// a retry after a partial failure finishes the remaining threads instead of starting over.
+    pub async fn fork_session(
+        &self,
+        source: &SessionKey,
+        request_id: &str,
+        target: SessionSpec,
+    ) -> Result<SessionView> {
+        if source == &target.key {
+            return Err(DurableError::invalid(
+                "A session cannot be forked onto itself",
+            ));
+        }
+        // The source must exist: forking a missing session would create an empty one and hide
+        // the caller's mistake.
+        self.backend.session(source).await?;
+        let view = self.ensure_session(target.clone()).await?;
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .backend
+                .threads(source, cursor.as_deref(), SESSION_FORK_PAGE)
+                .await?;
+            for thread in &page.items {
+                self.fork_thread_into(request_id, &target.key, thread)
+                    .await?;
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(view)
+    }
+
+    /// Copies one source thread under `session`, installing its checkpoint when it has one.
+    ///
+    /// A thread the target session already owns is kept: `create` makes the primary thread
+    /// before any fork runs, and rewriting it would either fail or duplicate the baseline. A
+    /// primary thread that carries no checkpoint yet receives the source baseline.
+    async fn fork_thread_into(
+        &self,
+        request_id: &str,
+        session: &SessionKey,
+        thread: &ThreadView,
+    ) -> Result<()> {
+        let source_thread = &thread.definition.key;
+        let thread_id = source_thread.thread_id.clone();
+        let spec = ThreadSpec {
+            key: ThreadKey {
+                session: session.clone(),
+                thread_id: thread_id.clone(),
+            },
+            binding: thread.definition.binding.clone(),
+        };
+        let state = self.backend.thread_state(source_thread).await?;
+        let Some(metadata) = state.checkpoint_metadata else {
+            // No baseline to copy: the empty thread is the fork.
+            debug!(
+                session = %session.session_id,
+                thread = %thread_id,
+                "source thread has no checkpoint; forking it empty"
+            );
+            return self.ensure_thread(spec).await.map(|_| ());
+        };
+        let exists = match self.backend.thread(&spec.key).await {
+            Ok(_) => true,
+            Err(error) if error.code() == ErrorCode::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if exists {
+            if self
+                .backend
+                .thread_state(&spec.key)
+                .await?
+                .checkpoint_metadata
+                .is_some()
+            {
+                return Ok(());
+            }
+        } else {
+            self.backend.create_thread(spec.clone()).await?;
+        }
+        let position = metadata.position.parse::<u64>().map_err(|_| {
+            DurableError::invalid(format!(
+                "Invalid checkpoint position: {}",
+                metadata.position
+            ))
+        })?;
+        let checkpoint = self.backend.checkpoint(source_thread, position).await?;
+        // The core journal is what a resumed session replays: a fork that copied only the durable
+        // checkpoint would restore the engine state but lose the conversation. The copy renumbers
+        // `seq` from 1 so the target's positions stay contiguous even when the source compacted
+        // away its oldest events.
+        let mut journal: Vec<serde_json::Value> = Vec::new();
+        let mut after = 0u64;
+        loop {
+            let page = self.backend.read_journal(source_thread, after, 128).await?;
+            if page.is_empty() {
+                break;
+            }
+            let mut next = after;
+            for mut entry in page {
+                // `read_journal` pages by position, not by count: advance the cursor with the
+                // source's own `seq` so a journal whose oldest events were compacted away does
+                // not hand the same entries back on the next page.
+                if let Some(seq) = entry.get("seq").and_then(serde_json::Value::as_u64) {
+                    next = next.max(seq);
+                }
+                if let Some(object) = entry.as_object_mut() {
+                    object.insert(
+                        "seq".to_string(),
+                        serde_json::Value::from(journal.len() as u64 + 1),
+                    );
+                }
+                journal.push(entry);
+            }
+            if next <= after {
+                break;
+            }
+            after = next;
+        }
+        self.backend
+            .restore(Restoration {
+                request_id: format!("{request_id}#{thread_id}"),
+                expected_position: 0,
+                target: spec,
+                checkpoint: checkpoint.checkpoint,
+                journal,
+                resources: Vec::new(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Idempotent thread creation: an existing thread is read back instead of failing.
+    pub async fn ensure_thread(&self, spec: ThreadSpec) -> Result<ThreadView> {
+        let key = spec.key.clone();
+        match self.backend.create_thread(spec).await {
+            Ok(view) => Ok(view),
+            Err(error) if error.code() == ErrorCode::Conflict => {
+                debug!(thread = %key.thread_id, "thread exists; reading it back");
+                self.backend.thread(&key).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Registers the adapter for one harness name; a later registration under the same name wins.

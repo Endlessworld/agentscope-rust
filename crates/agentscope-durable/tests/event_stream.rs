@@ -1,6 +1,6 @@
 //! The reader-facing event stream: delta filters, turn handles and pending interactions.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -169,6 +169,45 @@ async fn a_turn_handle_returns_the_ending_without_polling() {
 
     let result = handle.result().await.expect("result").expect("ending");
     assert_eq!(result, json!({ "reply": "ok" }));
+}
+
+/// The async wait yields to the runtime.
+///
+/// With `std::thread::sleep` a timer task on the same runtime could not run until the wait
+/// returned; the await-based interval lets it run while the wait is still pending.
+#[cfg(feature = "async-wait")]
+#[tokio::test]
+async fn the_async_wait_yields_to_the_runtime() {
+    let backend = Arc::new(TxnBackend::in_memory());
+    let key = session(&backend).await;
+    let thread = thread_of(&key);
+    // Submitted but never ticked: the turn cannot become terminal during the wait.
+    let receipt = backend
+        .submit(&thread, "req-1", json!({ "text": "hi" }))
+        .await
+        .expect("submit");
+    let runtime = Arc::new(
+        DurableRuntime::new(backend.clone(), "owner-a")
+            .with_adapter("stub", Arc::new(EchoAdapter) as Arc<dyn HarnessAdapter>),
+    );
+    let session = DurableSession::shared(runtime, thread);
+    let handle = session.turn_handle(&receipt.turn_id);
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&fired);
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        flag.store(true, Ordering::SeqCst);
+    });
+    handle
+        .wait_until_terminal_async(Duration::from_millis(200), Duration::from_millis(10))
+        .await
+        .expect_err("a turn that is never ticked cannot end");
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the wait must yield so other tasks on the runtime can run"
+    );
+    timer.await.expect("timer task");
 }
 
 #[tokio::test]

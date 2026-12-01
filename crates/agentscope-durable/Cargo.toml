@@ -18,9 +18,16 @@ async-trait.workspace = true
 futures.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+# Only the optional non-blocking wait needs the runtime: keeping it optional leaves the
+# dependency set of the sync hosts unchanged.
+tokio = { workspace = true, optional = true }
 
-# `tokio` is only used by the unit tests in `runtime.rs` (`#[tokio::test]`): keeping it a
-# dev-dependency stops every dependent crate from pulling the runtime in through this one.
+[features]
+# Adds `TurnHandle::wait_until_terminal_async`, the non-blocking twin of the sync wait.
+async-wait = ["dep:tokio"]
+
+# `tokio` is a dev-dependency as well, so the unit tests in `runtime.rs` can use
+# `#[tokio::test]` without the feature being on (Cargo allows the same crate in both tables).
 [dev-dependencies]
 tokio.workspace = true
 # The store-model probe writes a throwaway database; production code does not use it.

@@ -27,6 +27,13 @@ use crate::types::{
     ThreadStateView, TurnPage, TurnReceipt, TurnStatus, TurnTask, TurnView,
 };
 
+/// Consecutive failed reads a wait tolerates before reporting the failure.
+///
+/// The durable state is shared: a store that renames between two operations, or a network
+/// backend blipping, looks exactly like a missing file on one read. Ending the whole wait on
+/// the first failure turned a live run into an error the caller could not retry (#4473).
+const DEFAULT_POLL_RETRIES: u32 = 3;
+
 /// How many turns one page of [`DurableSession::waiting`] asks for.
 const WAIT_PAGE: usize = 100;
 /// How many invocations one page of [`DurableSession::task`] reads; a turn has one per process.
@@ -247,6 +254,7 @@ impl DurableSession {
             runtime: self.runtime.clone(),
             thread: self.thread.clone(),
             turn_id: turn_id.into(),
+            poll_retries: DEFAULT_POLL_RETRIES,
         }
     }
 
@@ -338,6 +346,8 @@ pub struct TurnHandle {
     runtime: Arc<DurableRuntime>,
     thread: ThreadKey,
     turn_id: String,
+    /// Consecutive failed reads a wait tolerates; see [`DEFAULT_POLL_RETRIES`].
+    poll_retries: u32,
 }
 
 impl TurnHandle {
@@ -349,6 +359,15 @@ impl TurnHandle {
         &self.turn_id
     }
 
+    /// Sets how many consecutive failed reads [`Self::wait_until_terminal`] tolerates.
+    ///
+    /// `0` restores the strict behaviour: the first failed read ends the wait. The async twin
+    /// [`Self::wait_until_terminal_async`] honours the same setting.
+    pub fn with_poll_retry(mut self, retries: u32) -> Self {
+        self.poll_retries = retries;
+        self
+    }
+
     /// The turn as committed right now.
     pub async fn view(&self) -> Result<TurnView> {
         self.runtime.turn(&self.thread, &self.turn_id).await
@@ -357,27 +376,85 @@ impl TurnHandle {
     /// Polls until the turn is terminal, or fails once `timeout` is spent.
     ///
     /// A terminal turn returns without sleeping, so a caller that arrives after the ending does
-    /// not pay one poll interval.
+    /// not pay one poll interval. A transient read failure is retried up to
+    /// [`Self::with_poll_retry`] consecutive times: the committed state is shared, and one
+    /// unreadable moment is not an ending.
+    ///
+    /// # Blocking
+    ///
+    /// The interval is slept with `std::thread::sleep`, so calling this from an async executor
+    /// thread stalls every task on that worker. Async callers use
+    /// [`Self::wait_until_terminal_async`] (feature `async-wait`) or poll [`Self::view`] from
+    /// their own scheduler.
     pub async fn wait_until_terminal(
         &self,
         timeout: Duration,
         poll_interval: Duration,
     ) -> Result<TurnView> {
         let deadline = Instant::now() + timeout;
+        let mut failures = 0u32;
         loop {
-            let view = self.view().await?;
-            if view.status.terminal() {
+            if let Some(view) = self.poll_terminal(&mut failures).await? {
                 return Ok(view);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(DurableError::unavailable(format!(
-                    "Turn `{}` did not reach a terminal status before the timeout",
-                    self.turn_id
-                )));
+                return Err(self.timed_out());
             }
             std::thread::sleep(poll_interval.min(deadline - now));
         }
+    }
+
+    /// The non-blocking twin of [`Self::wait_until_terminal`].
+    ///
+    /// Same retry and timeout semantics; the interval is awaited instead of slept, so a host
+    /// that runs on a runtime can wait without stalling its worker.
+    #[cfg(feature = "async-wait")]
+    pub async fn wait_until_terminal_async(
+        &self,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<TurnView> {
+        let deadline = Instant::now() + timeout;
+        let mut failures = 0u32;
+        loop {
+            if let Some(view) = self.poll_terminal(&mut failures).await? {
+                return Ok(view);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(self.timed_out());
+            }
+            tokio::time::sleep(poll_interval.min(deadline - now)).await;
+        }
+    }
+
+    /// One poll: the view when the turn has ended, `None` while it still runs.
+    ///
+    /// A read failure is counted against [`Self::with_poll_retry`]; past that boundary it is
+    /// returned instead of being mistaken for a still-running turn.
+    async fn poll_terminal(&self, failures: &mut u32) -> Result<Option<TurnView>> {
+        match self.view().await {
+            Ok(view) => {
+                *failures = 0;
+                Ok(view.status.terminal().then_some(view))
+            }
+            Err(error) => {
+                *failures += 1;
+                if *failures > self.poll_retries {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// The error a wait reports when the deadline passes first.
+    fn timed_out(&self) -> DurableError {
+        DurableError::unavailable(format!(
+            "Turn `{}` did not reach a terminal status before the timeout",
+            self.turn_id
+        ))
     }
 
     /// The ending the turn committed, or `None` while it is still running.
