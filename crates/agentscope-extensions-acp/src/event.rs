@@ -227,6 +227,13 @@ const PATH_ARG_KEYS: &[&str] = &[
 ];
 
 /// Derives ACP `locations` from the tool-call arguments.
+///
+/// Two batch shapes matter because the built-in filesystem tools use them:
+/// - `read_file`: `{"filePath": ["/a.md", "/b.md"], "offset": 40}` - `filePath`
+///   is a list, and `offset` (0-indexed) maps to a 1-based line
+/// - `write_file` / `edit_file`: `{"operations": [{"path": "/a.md", ...}]}`
+///
+/// Anything else is still covered by the top-level [`PATH_ARG_KEYS`].
 pub(crate) fn locations_from(raw_input: &str) -> Vec<ToolCallLocation> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_input) else {
         return Vec::new();
@@ -238,16 +245,49 @@ pub(crate) fn locations_from(raw_input: &str) -> Vec<ToolCallLocation> {
         .get("line")
         .or_else(|| object.get("line_number"))
         .and_then(|v| v.as_u64())
-        .and_then(|n| u32::try_from(n).ok());
+        .and_then(|n| u32::try_from(n).ok())
+        // `read_file` pages by 0-indexed `offset`: the first line it returned.
+        .or_else(|| {
+            object
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .map(|n| n.saturating_add(1))
+        });
     let mut locations = Vec::new();
     for key in PATH_ARG_KEYS {
-        if let Some(p) = object.get(*key).and_then(|v| v.as_str()) {
-            if !p.trim().is_empty() {
-                locations.push(ToolCallLocation::new(PathBuf::from(p)).line(line));
+        if let Some(value) = object.get(*key) {
+            push_paths(&mut locations, value, line);
+        }
+    }
+    if let Some(operations) = object.get("operations").and_then(|v| v.as_array()) {
+        for operation in operations {
+            if let Some(path) = operation.get("path") {
+                push_paths(&mut locations, path, None);
             }
         }
     }
+    // A batch may touch the same file twice (two edits); one chip is enough.
+    let mut seen = HashSet::new();
+    locations.retain(|l| seen.insert(l.path.clone()));
     locations
+}
+
+/// Accepts a single path or a batch (`filePath: ["/a", "/b"]`).
+fn push_paths(out: &mut Vec<ToolCallLocation>, value: &serde_json::Value, line: Option<u32>) {
+    match value {
+        serde_json::Value::String(path) => {
+            if !path.trim().is_empty() {
+                out.push(ToolCallLocation::new(PathBuf::from(path)).line(line));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                push_paths(out, item, line);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Wraps a tool's text output as ACP `content` so clients can render it in the
@@ -1249,6 +1289,30 @@ mod tests {
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn locations_cover_batched_file_paths_and_operations() {
+        // read_file: `filePath` is a list, `offset` is 0-indexed.
+        let read = locations_from(r#"{"filePath": ["/a.md", "/b.md"], "offset": 40}"#);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].path, std::path::PathBuf::from("/a.md"));
+        assert_eq!(read[0].line, Some(41));
+
+        // write_file / edit_file: paths live inside `operations`.
+        let write = locations_from(
+            r#"{"operations": [{"path": "/a.md", "content": "x"}, {"path": "/b.md", "content": "y"}]}"#,
+        );
+        let paths: Vec<String> = write
+            .iter()
+            .map(|l| l.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(paths, vec!["/a.md", "/b.md"]);
+        assert!(write.iter().all(|l| l.line.is_none()));
+
+        // Two edits on one file still render a single chip.
+        let dup = locations_from(r#"{"operations": [{"path": "/a.md"}, {"path": "/a.md"}]}"#);
+        assert_eq!(dup.len(), 1);
     }
 
     #[test]
