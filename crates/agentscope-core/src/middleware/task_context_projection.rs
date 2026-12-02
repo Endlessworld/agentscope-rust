@@ -1,29 +1,36 @@
 //! Pure, transient projection of [`TaskContextState`] onto the model's message list.
 //! Mirrors `io.agentscope.core.middleware.TaskContextProjection`.
 //!
-//! Nothing here mutates or persists: the projection is recomputed for every model call.
-//! It appends one synthetic `<TASK_STATE>` message carrying the task scope, requirements
-//! and bounded verification results. Historical `todo_write` receipts are kept verbatim:
-//! rewriting them mid-history would invalidate the provider's prompt cache on every todo
-//! update, and the synthetic message already points at the live receipt.
+//! The agent's own `todo_write` receipts are the todo list. Rewriting them would invalidate the
+//! provider's prompt cache, and re-rendering the same list here would show the agent two lists
+//! that can disagree after a task switch. So the per-call projection carries only what no tool
+//! receipt carries — requirements, bounded verification results and the task scope — and stands
+//! in for the todo list *only* when the history lost every receipt.
 //!
-//! The synthetic message is *never* appended to durable conversation history: it is added
-//! to the per-call projection only and carries
+//! [`snapshot_message`] is the one durable form: it is written into the replacement history
+//! once, when a conversation is compacted, because the summary may restate or drop the todo
+//! list and the receipts it replaced are gone. It is not synthetic, so it stays in history.
+//!
+//! The transient message is *never* appended to durable conversation history: it is added to
+//! the per-call projection only and carries
 //! [`Msg::METADATA_SYNTHETIC`]/[`Msg::METADATA_REMINDER_KIND`] so a replay can drop it.
 
 use crate::message::{ContentBlock, JsonMap, Msg, MsgRole, ToolResultBlock};
 use crate::state::context::{TaskContextState, TaskScope};
 use crate::state::requirement::TaskRequirement;
-use crate::tool::todo::{
-    render, METADATA_REPRESENTATION, METADATA_STATE_KEY, METADATA_STATE_REVISION,
-    REPRESENTATION_FULL, STATE_KEY_TASKS_CONTEXT,
-};
+use crate::tool::todo::{render, METADATA_STATE_KEY, STATE_KEY_TASKS_CONTEXT};
 
 /// Message id of the synthetic task-state reminder (stable so replays can dedupe it).
 pub const TASK_STATE_MESSAGE_ID: &str = "harness:todo_state";
 
 /// [`Msg::METADATA_REMINDER_KIND`] value of the synthetic task-state reminder.
 pub const TASK_STATE_REMINDER_KIND: &str = "todo_state";
+
+/// [`Msg::METADATA_REMINDER_KIND`] value of the durable post-compaction snapshot.
+pub const TASK_STATE_SNAPSHOT_KIND: &str = "todo_snapshot";
+
+/// Message id prefix of the durable post-compaction snapshot.
+pub const TASK_STATE_SNAPSHOT_MESSAGE_ID: &str = "harness:todo_snapshot";
 
 /// Runtime-context key carrying the committed task snapshot for one model call.
 ///
@@ -50,27 +57,10 @@ pub fn project(
 ) -> Vec<Msg> {
     // Project from a detached snapshot: a concurrent mutation must not tear the output.
     let state = state.snapshot();
-    let rendered = render(state.tasks());
 
-    // The last *current* full receipt is the only todo rendering that may be trusted as the
-    // agent's live plan. `position` counts blocks across all messages (Java parity).
-    let mut last_full: Option<usize> = None;
-    let mut position = 0usize;
-    for message in &input {
-        for block in message.content() {
-            if let ContentBlock::ToolResult(result) = block {
-                if current(result, &state, &rendered) {
-                    last_full = Some(position);
-                }
-            }
-            position += 1;
-        }
-    }
-    let visible = last_full.is_some();
-
-    // Historical receipts stay verbatim. Demoting them rewrites a message behind the
-    // request tail, which invalidates the provider's prompt-cache prefix on every todo
-    // update; the `<TASK_STATE>` reminder below already marks the live state.
+    // Stale synthetic projections never accumulate in history. Receipts and compaction
+    // snapshots stay verbatim: rewriting them behind the request tail would invalidate the
+    // provider's prompt-cache prefix.
     let mut messages = Vec::with_capacity(input.len() + 1);
     for message in input {
         if is_task_state_reminder(&message) {
@@ -80,7 +70,11 @@ pub fn project(
     }
 
     let render_scope_section = requirements || verification_results;
-    let needed = (!visible && (!state.tasks().is_empty() || state.revision() > 0))
+    // The todo list belongs to `todo_write` (or to the snapshot written at compaction).
+    // Rendering it again here would put two lists in one context, and after a task switch
+    // the older one is still in the history. Only a history that lost both gets a stand-in.
+    let stand_in_todos = !state.tasks().is_empty() && !carries_todo_state(&messages);
+    let needed = stand_in_todos
         || (requirements && !state.requirements().is_empty())
         || (render_scope_section && state.scope().is_some())
         || (verification_results && !state.verifications().is_empty());
@@ -92,11 +86,9 @@ pub fn project(
     if render_scope_section {
         text.push_str(&render_scope(state.scope()));
     }
-    if visible {
-        text.push_str("Todo progress: use the current full tool receipt.\n");
-    } else {
+    if stand_in_todos {
         text.push_str("Current todo status (agent-maintained, not independent verification):\n");
-        text.push_str(&escape(&rendered));
+        text.push_str(&escape(&render(state.tasks())));
     }
     if requirements {
         text.push_str(&render_requirements(state.requirements()));
@@ -127,6 +119,58 @@ pub fn project(
     messages
 }
 
+/// Renders the task state as one durable message for a compacted history.
+///
+/// Compaction is the only place where task state enters history: the summary may restate or
+/// drop the todo list, and the original `todo_write` receipts it replaced are gone. Writing
+/// one snapshot here keeps the state recoverable without injecting a second copy on every
+/// request. Returns `None` when there is nothing worth remembering.
+pub fn snapshot_message(state: &TaskContextState) -> Option<Msg> {
+    let state = state.snapshot();
+    if state.tasks().is_empty()
+        && state.requirements().is_empty()
+        && state.verifications().is_empty()
+        && state.scope().is_none()
+    {
+        return None;
+    }
+    let mut text = format!(
+        "<TASK_STATE revision=\"{}\" snapshot=\"compaction\">\n",
+        state.revision()
+    );
+    text.push_str(&render_scope(state.scope()));
+    if !state.tasks().is_empty() {
+        text.push_str(
+            "Todo status at compaction (agent-maintained, not independent verification):\n",
+        );
+        text.push_str(&escape(&render(state.tasks())));
+    }
+    text.push_str(&render_requirements(state.requirements()));
+    text.push_str(&render_verifications(&state));
+    text.push_str(
+        "\nThis snapshot supersedes any todo list in the summary; later todo_write receipts \
+         supersede this snapshot.",
+    );
+    text.push_str("\n</TASK_STATE>");
+    let mut metadata = JsonMap::new();
+    metadata.insert(
+        Msg::METADATA_REMINDER_KIND.to_string(),
+        serde_json::Value::String(TASK_STATE_SNAPSHOT_KIND.to_string()),
+    );
+    Some(
+        Msg::builder()
+            .id(format!(
+                "{TASK_STATE_SNAPSHOT_MESSAGE_ID}:{}",
+                state.revision()
+            ))
+            .role(MsgRole::User)
+            .name("system")
+            .text_content(text)
+            .metadata(metadata)
+            .build(),
+    )
+}
+
 /// Whether the block is a receipt of the session task context.
 fn tracked(result: &ToolResultBlock) -> bool {
     result.name.as_deref() == Some("todo_write")
@@ -137,34 +181,24 @@ fn tracked(result: &ToolResultBlock) -> bool {
             == Some(STATE_KEY_TASKS_CONTEXT)
 }
 
-fn representation(result: &ToolResultBlock) -> Option<&str> {
-    result
+/// Whether the history already carries the todo list (a receipt or a compaction snapshot).
+fn carries_todo_state(messages: &[Msg]) -> bool {
+    messages.iter().any(|message| {
+        is_snapshot(message)
+            || message.content().iter().any(|block| match block {
+                ContentBlock::ToolResult(result) => tracked(result),
+                _ => false,
+            })
+    })
+}
+
+/// Whether the message is the durable snapshot written at compaction.
+fn is_snapshot(message: &Msg) -> bool {
+    message
         .metadata
-        .get(METADATA_REPRESENTATION)
+        .get(Msg::METADATA_REMINDER_KIND)
         .and_then(|v| v.as_str())
-}
-
-fn receipt_revision(result: &ToolResultBlock) -> Option<u64> {
-    result
-        .metadata
-        .get(METADATA_STATE_REVISION)
-        .and_then(|value| {
-            value
-                .as_u64()
-                .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
-        })
-}
-
-/// Whether the receipt is the complete current state of *this* revision.
-fn current(result: &ToolResultBlock, state: &TaskContextState, rendered: &str) -> bool {
-    tracked(result)
-        && receipt_revision(result) == Some(state.revision())
-        && representation(result) == Some(REPRESENTATION_FULL)
-        && result.output.len() == 1
-        && match &result.output[0] {
-            ContentBlock::Text(text) => text.text == rendered,
-            _ => false,
-        }
+        == Some(TASK_STATE_SNAPSHOT_KIND)
 }
 
 fn is_task_state_reminder(message: &Msg) -> bool {
@@ -269,6 +303,9 @@ mod tests {
         RequirementAuthority, RequirementDecision, RequirementKind, RequirementStatus,
     };
     use crate::state::verification::{TaskVerification, VerificationOutcome};
+    use crate::tool::todo::{
+        METADATA_REPRESENTATION, METADATA_STATE_REVISION, REPRESENTATION_FULL,
+    };
     use serde_json::json;
 
     fn task(subject: &str) -> Task {
@@ -310,30 +347,95 @@ mod tests {
     }
 
     #[test]
-    fn historical_full_receipts_are_preserved_and_the_live_receipt_is_kept() {
+    fn a_receipt_in_history_keeps_the_projection_off_the_todo_list() {
         let mut state = TaskContextState::new();
         state.replace_tasks(vec![task("step one")], 0).unwrap();
-        // A requirement keeps the projection interesting: the synthetic message is needed
-        // even though a live receipt is visible.
-        state
-            .propose(
-                RequirementKind::Constraint,
-                "keep tests offline",
-                "user message 2",
-            )
-            .unwrap();
         let rendered = render(state.tasks());
+        let input = vec![
+            Msg::user("plan"),
+            Msg::tool_blocks(vec![receipt("t1", 1, "1 open todo(s):\n- [ ] step two")]),
+            Msg::tool_blocks(vec![receipt("t2", state.revision(), &rendered)]),
+        ];
+        // The receipts are the todo list: nothing is rewritten and no second copy is
+        // appended, so a task switch cannot leave two lists that disagree.
+        assert_eq!(project_all(input.clone(), &state), input);
+    }
 
+    #[test]
+    fn a_history_without_any_receipt_gets_one_stand_in_list() {
+        let mut state = TaskContextState::new();
+        state.replace_tasks(vec![task("step one")], 0).unwrap();
+        let out = project_all(vec![Msg::user("plan")], &state);
+        assert_eq!(out.len(), 2);
+        let text = out[1].text_content();
+        assert!(
+            text.starts_with(&format!("<TASK_STATE revision=\"{}\">\n", state.revision())),
+            "{text}"
+        );
+        assert!(text.contains("Current todo status"), "{text}");
+        assert!(text.contains("- [ ]step one"), "{text}");
+    }
+
+    #[test]
+    fn a_compaction_snapshot_suppresses_the_stand_in_list() {
+        let mut state = TaskContextState::new();
+        state.replace_tasks(vec![task("step one")], 0).unwrap();
+        let snapshot = snapshot_message(&state).expect("snapshot");
+        let input = vec![Msg::system("summary"), snapshot, Msg::user("go")];
+        assert_eq!(project_all(input.clone(), &state), input);
+    }
+
+    #[test]
+    fn a_snapshot_is_durable_and_carries_the_todo_list() {
+        let mut state = TaskContextState::new();
+        state.replace_tasks(vec![task("step one")], 0).unwrap();
+        let snapshot = snapshot_message(&state).expect("snapshot");
+        assert_eq!(snapshot.role(), MsgRole::User);
+        assert_eq!(snapshot.name(), Some("system"));
+        assert_eq!(snapshot.metadata.get(Msg::METADATA_SYNTHETIC), None);
+        assert_eq!(
+            snapshot
+                .metadata
+                .get(Msg::METADATA_REMINDER_KIND)
+                .and_then(|v| v.as_str()),
+            Some(TASK_STATE_SNAPSHOT_KIND)
+        );
+        let text = snapshot.text_content();
+        assert!(
+            text.starts_with(&format!(
+                "<TASK_STATE revision=\"{}\" snapshot=\"compaction\">",
+                state.revision()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("- [ ]step one"), "{text}");
+        assert!(
+            text.contains("later todo_write receipts supersede this snapshot"),
+            "{text}"
+        );
+        assert!(snapshot_message(&TaskContextState::new()).is_none());
+    }
+
+    #[test]
+    fn historical_receipts_and_the_live_receipt_are_kept_verbatim() {
+        let mut state = TaskContextState::new();
+        state.replace_tasks(vec![task("step one")], 0).unwrap();
+        let rendered = render(state.tasks());
         let input = vec![
             Msg::user("plan"),
             Msg::tool_blocks(vec![receipt("t1", 1, "1 open todo(s):\n- [ ] step two")]),
             Msg::tool_blocks(vec![receipt("t2", state.revision(), &rendered)]),
         ];
         let out = project_all(input, &state);
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 3);
 
         let historical = tool_results(&out[1]);
-        assert_eq!(historical.len(), 1);
+        assert_eq!(
+            historical[0].text_content(),
+            "1 open todo(s):\n- [ ] step two"
+        );
+        assert_eq!(historical[0].id.as_deref(), Some("t1"));
+        assert_eq!(historical[0].name.as_deref(), Some("todo_write"));
         assert_eq!(
             historical[0]
                 .metadata
@@ -341,50 +443,9 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some(REPRESENTATION_FULL)
         );
-        assert_eq!(
-            historical[0].text_content(),
-            "1 open todo(s):\n- [ ] step two"
-        );
-        assert_eq!(historical[0].id.as_deref(), Some("t1"));
-        assert_eq!(historical[0].name.as_deref(), Some("todo_write"));
 
         let live = tool_results(&out[2]);
-        assert_eq!(
-            live[0]
-                .metadata
-                .get(METADATA_REPRESENTATION)
-                .and_then(|v| v.as_str()),
-            Some(REPRESENTATION_FULL)
-        );
         assert_eq!(live[0].text_content(), rendered);
-
-        let reminder = &out[3];
-        assert_eq!(reminder.id(), TASK_STATE_MESSAGE_ID);
-        assert_eq!(reminder.name(), Some("system"));
-        assert_eq!(reminder.role(), MsgRole::User);
-        assert_eq!(
-            reminder.metadata.get(Msg::METADATA_SYNTHETIC),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            reminder
-                .metadata
-                .get(Msg::METADATA_REMINDER_KIND)
-                .and_then(|v| v.as_str()),
-            Some(TASK_STATE_REMINDER_KIND)
-        );
-        let text = reminder.text_content();
-        assert!(
-            text.starts_with(&format!(
-                "<TASK_STATE revision=\"{}\">\nTodo progress: use the current full tool receipt.\n",
-                state.revision()
-            )),
-            "{text}"
-        );
-        // The agent-maintained rendering is *not* repeated when a live receipt exists.
-        assert!(!text.contains("Current todo status"), "{text}");
-        assert!(text.contains("keep tests offline"), "{text}");
-        assert!(text.ends_with("\n</TASK_STATE>"), "{text}");
     }
 
     #[test]

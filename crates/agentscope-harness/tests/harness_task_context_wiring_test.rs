@@ -191,6 +191,12 @@ async fn task_projection_runs_inside_the_real_build_path() {
         !joined.contains("Todo update recorded at revision"),
         "historical receipt was rewritten: {joined}"
     );
+    // A live receipt is the todo list: no second `<TASK_STATE>` copy may appear before a
+    // compaction, otherwise a task switch leaves two lists in one context.
+    assert!(
+        !joined.contains("<TASK_STATE"),
+        "uncompacted history must not carry a task-state copy: {joined}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

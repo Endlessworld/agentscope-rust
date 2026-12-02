@@ -199,11 +199,19 @@ async fn compact_conversation(
 
     // The retained tail's usage records were produced against the old (pre-summary)
     // prefix. Anchoring on them would count a request the provider never saw.
-    let replacement = crate::agent::context::strip_provider_usage(replacement);
+    let mut replacement = crate::agent::context::strip_provider_usage(replacement);
     let summary = replacement
         .first()
         .map(|message| message.text_content())
         .unwrap_or_default();
+    // One durable snapshot: compaction is the only place task state enters history, so the
+    // todo list survives the receipts the summary replaced without being re-injected later.
+    if let Some(snapshot) = {
+        let guard = state.lock().unwrap();
+        agentscope_core::middleware::snapshot_message(&guard.tasks_context)
+    } {
+        replacement.push(snapshot);
+    }
     {
         let mut guard = state.lock().unwrap();
         let mut new_context = system;
@@ -637,6 +645,93 @@ mod tests {
                 .and_then(|value| value.as_str()),
             Some("compaction")
         );
+    }
+
+    #[tokio::test]
+    async fn a_compaction_writes_one_durable_task_snapshot() {
+        let state = state_with_history();
+        {
+            let mut guard = state.lock().unwrap();
+            let mut tasks = (*guard.tasks_context).clone();
+            tasks
+                .replace_tasks(
+                    vec![agentscope_core::state::Task::builder()
+                        .subject("ship it")
+                        .description("ship it")
+                        .build()],
+                    0,
+                )
+                .unwrap();
+            guard.tasks_context = Arc::new(tasks);
+        }
+        let history = state.lock().unwrap().context().to_vec();
+        let ctx = RuntimeContext::new()
+            .with_agent_id("agent")
+            .with_session_id("s1");
+        let ctx = RuntimeContext {
+            state: Some(Arc::clone(&state)),
+            ..ctx
+        };
+
+        let middleware = ConversationCompactionMiddleware::new(
+            Arc::new(ConversationCompactor::new(None)),
+            CompactionConfig::builder()
+                .trigger_messages(0)
+                .trigger_tokens(100)
+                .keep_messages(1)
+                .build(),
+            "agent",
+        );
+        let mut chain = MiddlewareChain::new();
+        chain.add(Box::new(middleware));
+        let seen: Arc<Mutex<Vec<Msg>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let core: Next<ReasoningInput> = Box::new(move |input: ReasoningInput| -> EventStream {
+            *captured.lock().unwrap() = input.messages;
+            Box::pin(futures::stream::once(async {
+                Ok(agentscope_core::event::AgentEvent::ModelCallEnd(
+                    Default::default(),
+                ))
+            }))
+        });
+        let mut messages = vec![Msg::system("frozen system prompt")];
+        messages.extend(history);
+        let input = ReasoningInput::new(messages, Vec::new(), GenerateOptions::default());
+        let events: Vec<_> = chain.wrap_reasoning(ctx, input, core).collect().await;
+        assert!(events.iter().all(|event| event.is_ok()), "{events:?}");
+
+        // The compacted history carries exactly one snapshot, and it is durable: a
+        // synthetic marker would let a replay drop the only surviving todo list.
+        let snapshot = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|message| {
+                message
+                    .metadata
+                    .get(Msg::METADATA_REMINDER_KIND)
+                    .and_then(|value| value.as_str())
+                    == Some(agentscope_core::middleware::TASK_STATE_SNAPSHOT_KIND)
+            })
+            .cloned()
+            .expect("task snapshot");
+        assert!(snapshot.metadata.get(Msg::METADATA_SYNTHETIC).is_none());
+        let text = snapshot.text_content();
+        assert!(text.contains("snapshot=\"compaction\""), "{text}");
+        assert!(text.contains("- [ ]ship it"), "{text}");
+        let stored = state.lock().unwrap();
+        let snapshots = stored
+            .context()
+            .iter()
+            .filter(|message| {
+                message
+                    .metadata
+                    .get(Msg::METADATA_REMINDER_KIND)
+                    .and_then(|value| value.as_str())
+                    == Some(agentscope_core::middleware::TASK_STATE_SNAPSHOT_KIND)
+            })
+            .count();
+        assert_eq!(snapshots, 1, "exactly one snapshot per compaction");
     }
 
     #[tokio::test]

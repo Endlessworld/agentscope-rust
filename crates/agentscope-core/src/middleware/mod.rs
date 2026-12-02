@@ -37,8 +37,8 @@ pub use input::{
 pub use middleware::{ExtensionPoint, Middleware, MiddlewareChain, Next, PointParticipants};
 pub use repeated_failure_guard::{RepeatedFailureGuard, METADATA_REMINDER_KIND, REMINDER_KIND};
 pub use task_context_projection::{
-    project, project_all, TASK_CONTEXT_STATE_CONTEXT_KEY, TASK_STATE_MESSAGE_ID,
-    TASK_STATE_REMINDER_KIND,
+    project, project_all, snapshot_message, TASK_CONTEXT_STATE_CONTEXT_KEY, TASK_STATE_MESSAGE_ID,
+    TASK_STATE_REMINDER_KIND, TASK_STATE_SNAPSHOT_KIND, TASK_STATE_SNAPSHOT_MESSAGE_ID,
 };
 
 /// Appends a transient state reminder at the **tail** of the request.

@@ -393,8 +393,12 @@ impl HarnessAgent {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // One durable snapshot: the compacted history is the only place task state
+            // enters history, so a later request does not re-inject the todo list.
+            let snapshot = agentscope_core::middleware::snapshot_message(&guard.tasks_context);
             let mut new_context = system;
             new_context.extend(replacement);
+            new_context.extend(snapshot);
             *guard.context_mut() = new_context;
         }
         Ok(Some(CompactedHistory { metrics, summary }))

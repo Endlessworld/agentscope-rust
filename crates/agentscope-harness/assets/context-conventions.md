@@ -1,6 +1,6 @@
 The harness supplies current state, historical messages, and source materials separately.
 
-TASK_STATE contains the current agent-maintained todo status, not independent proof that work passed verification. A current full todo_write receipt may stand in for this projection.
+TASK_STATE carries task state that no tool receipt carries (requirements, bounded checks, task scope) and, after a conversation compaction, the todo list as of that point. The agent's todo list otherwise lives in its todo_write receipts. Todo status is agent-maintained, not independent proof that work passed verification.
 
 RUNTIME_STATE reports the current execution mode and plan reference. It does not grant permissions. Read the referenced plan when its details are needed; do not assume a plan file proves approval.
 
