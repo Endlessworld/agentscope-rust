@@ -170,6 +170,105 @@ async fn thinking_and_tool_call_reach_client() {
     );
 }
 
+/// A successful `write_file` must hand the client the patch view (`rawOutput.metadata`),
+/// not only the plain-text summary: that object is what a client's diff pane reads.
+#[tokio::test]
+async fn a_write_file_result_carries_the_patch_view_to_the_client() {
+    let model = Arc::new(ScriptedModel {
+        responses: std::sync::Mutex::new(vec![
+            ChatResponse::builder()
+                .content(vec![CoreBlock::ToolUse(ToolUseBlock::new(
+                    "c1",
+                    "write_file",
+                    {
+                        let mut input = JsonMap::new();
+                        input.insert(
+                            "operations".to_string(),
+                            serde_json::json!([{"path": "note.txt", "content": "第一行\n"}]),
+                        );
+                        input
+                    },
+                ))])
+                .build(),
+            ChatResponse::builder()
+                .content(vec![CoreBlock::Text(TextBlock::new("done"))])
+                .build(),
+        ]),
+    });
+    let dir = unique_workspace("write-patch");
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    let agent = HarnessAgent::builder()
+        .name("acp-patch")
+        .model(model)
+        .cwd(dir.clone())
+        .workspace(dir.join("ws"))
+        .register_filesystem_tools(true)
+        .max_iters(4)
+        .build();
+    let mut session = AcpAgentSession::new(
+        SessionId::new("s-patch"),
+        dir.clone(),
+        agent,
+        vec![],
+        vec![],
+    );
+
+    let raws: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let raws_c = Arc::clone(&raws);
+    let contents: Arc<
+        std::sync::Mutex<Vec<Vec<agent_client_protocol::v1::schema::ToolCallContent>>>,
+    > = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let contents_c = Arc::clone(&contents);
+    session
+        .run_prompt(
+            vec![ContentBlock::Text(
+                agent_client_protocol::v1::schema::TextContent::new("write it"),
+            )],
+            move |n: SessionNotification| {
+                if let SessionUpdate::ToolCallUpdate(update) = n.update {
+                    if let Some(raw) = update.fields.raw_output {
+                        raws_c.lock().unwrap().push(raw);
+                    }
+                    if let Some(content) = update.fields.content {
+                        contents_c.lock().unwrap().push(content);
+                    }
+                }
+            },
+        )
+        .await;
+
+    // A client renders the change from `content`'s diff item (and keeps its own patch view from
+    // `rawOutput.metadata`); both come from the same `acp_diffs` entry, so a client sees the
+    // file change in whichever form it reads.
+    let has_diff = contents.lock().unwrap().iter().flatten().any(|item| {
+        matches!(
+            item,
+            agent_client_protocol::v1::schema::ToolCallContent::Diff(diff)
+                if diff.path == std::path::PathBuf::from("note.txt")
+                    && diff.new_text == "第一行\n"
+        )
+    });
+    assert!(
+        has_diff,
+        "content must carry the diff, not only the text summary"
+    );
+
+    let raws = raws.lock().unwrap().clone();
+    let files = raws
+        .iter()
+        .find_map(|raw| raw.pointer("/metadata/files"))
+        .unwrap_or_else(|| panic!("no patch view in {raws:?}"));
+    let first = &files.as_array().expect("files array")[0];
+    assert_eq!(first["status"], "added");
+    assert_eq!(first["additions"], 1);
+    assert!(
+        first["patch"].as_str().unwrap().contains("+第一行"),
+        "{}",
+        first["patch"]
+    );
+}
+
 /// A model that fails before producing any output, like an expired API key.
 struct FailingModel;
 

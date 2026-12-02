@@ -22,6 +22,7 @@ pub mod event;
 #[cfg(feature = "durable")]
 mod event_queue;
 pub mod ext;
+mod file_patch;
 pub mod mcp_over_acp;
 pub mod mem;
 pub mod model_config;

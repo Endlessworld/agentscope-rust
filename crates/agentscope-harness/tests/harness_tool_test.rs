@@ -76,6 +76,10 @@ async fn filesystem_tools_registered_and_dispatch() {
     // The batch tools dropped the historical `### ` header on purpose (580691b).
     assert!(result_text(&r).contains("/a.txt"));
     assert!(result_text(&r).contains("Written"));
+    // The ACP mapper renders the inline diff from this metadata; the tool must always
+    // report it or the client is left with the plain-text summary only.
+    let diffs = r.metadata.get("acp_diffs").expect("acp_diffs metadata");
+    assert_eq!(diffs.as_array().map(Vec::len), Some(1), "{diffs}");
 
     let read_call = ToolUseBlock::new(
         "2",
@@ -103,6 +107,10 @@ async fn edit_file_via_toolkit() {
     let call = ToolUseBlock::new("1", "edit_file", serde_json::json!({ "operations": [{ "path": "/a.txt", "old_string": "two", "new_string": "three", "replace_all": true }] }).as_object().cloned().unwrap());
     let r = toolkit.call_tool(&call, Default::default()).await.unwrap();
     assert!(result_text(&r).contains("2 replacement"));
+    assert!(
+        r.metadata.contains_key("acp_diffs"),
+        "edit_file must report the diff"
+    );
     let data = fs.read(&ctx(), "/a.txt", 0, 0).await.unwrap();
     assert_eq!(data.content, "one three three");
 }
@@ -228,6 +236,96 @@ async fn shell_execute_tool() {
 
 /// A scripted model: the first call asks for one `execute` tool call, the second
 /// (after the tool result) ends the turn.
+/// A `write_file` result must carry `acp_diffs` on the `ToolResultEnd` event: the ACP mapper
+/// builds `rawOutput.metadata` from it, and a client renders the inline diff from that object.
+#[tokio::test]
+async fn write_file_event_carries_the_acp_diffs_metadata() {
+    struct WriteThenAnswer(Mutex<u32>);
+
+    #[async_trait::async_trait]
+    impl Model for WriteThenAnswer {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<ToolSchema>,
+            _options: GenerateOptions,
+        ) -> futures::stream::BoxStream<'_, agentscope_core::error::Result<ChatResponse>> {
+            let first = {
+                let mut calls = self.0.lock().unwrap();
+                *calls += 1;
+                *calls == 1
+            };
+            let content = if first {
+                let mut input = serde_json::Map::new();
+                input.insert(
+                    "operations".to_string(),
+                    serde_json::json!([{"path": "note.txt", "content": "第一行\n"}]),
+                );
+                vec![ContentBlock::ToolUse(ToolUseBlock::new(
+                    "call-1",
+                    "write_file",
+                    input,
+                ))]
+            } else {
+                vec![ContentBlock::Text(TextBlock::new("done"))]
+            };
+            Box::pin(futures::stream::once(async move {
+                Ok(ChatResponse::builder().content(content).build())
+            }))
+        }
+
+        fn model_name(&self) -> &str {
+            "write-then-answer"
+        }
+    }
+
+    let dir = temp_dir("write_event").await;
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    let agent = HarnessAgent::builder()
+        .name("write-event")
+        .model(Arc::new(WriteThenAnswer(Mutex::new(0))))
+        .cwd(dir.clone())
+        .workspace(dir.join("ws"))
+        .register_filesystem_tools(true)
+        .max_iters(4)
+        .build();
+
+    let events: Vec<_> = agent
+        .stream_events(vec![Msg::user("write it")], StreamOptions::defaults())
+        .collect()
+        .await;
+    let mut end = None;
+    for ev in events {
+        let ev = ev.expect("the run must succeed");
+        if let agentscope_core::event::AgentEvent::ToolResultEnd(data) = ev {
+            end = Some(data);
+        }
+    }
+    let end = end.expect("a ToolResultEnd event");
+    // Serializing the event (as every durable/ACP transport does) must not move the tool
+    // metadata out of reach: it rides in `EventData::metadata`, not in the flattened fields.
+    let round_tripped: agentscope_core::event::AgentEvent = serde_json::from_value(
+        serde_json::to_value(&agentscope_core::event::AgentEvent::ToolResultEnd(
+            end.clone(),
+        ))
+        .expect("serialize"),
+    )
+    .expect("deserialize");
+    let agentscope_core::event::AgentEvent::ToolResultEnd(end) = round_tripped else {
+        panic!("expected a ToolResultEnd event");
+    };
+    assert!(
+        end.metadata.get("acp_diffs").is_some(),
+        "got {:?}",
+        end.metadata
+    );
+    assert!(
+        end.fields.get("metadata").is_none(),
+        "the flattened fields must not carry a second copy: {:?}",
+        end.fields
+    );
+}
+
 struct ExecuteThenAnswer {
     command: String,
     calls: Mutex<u32>,

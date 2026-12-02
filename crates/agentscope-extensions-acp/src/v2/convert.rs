@@ -616,3 +616,34 @@ fn with_cancel_capability(mut object: serde_json::Value) -> Option<serde_json::V
 fn present<T: serde::Serialize>(value: Option<T>) -> Option<serde_json::Value> {
     value.and_then(|value| serde_json::to_value(value).ok())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_call_update_keeps_the_patch_view_in_v2() {
+        // The filesystem tools report `acp_diffs`; `event.rs` turns them into the
+        // `rawOutput.metadata.files` view, and this conversion must not drop it.
+        let mut fields = v1::ToolCallUpdateFields::new();
+        fields.status = Some(v1::ToolCallStatus::Completed);
+        fields.raw_output = Some(serde_json::json!({
+            "metadata": {
+                "files": [{
+                    "file": "a.txt",
+                    "patch": "Index: a.txt\n",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1
+                }],
+                "truncated": false
+            }
+        }));
+        let converted =
+            tool_call_update(v1::ToolCallUpdate::new("call_1", fields)).expect("converted");
+        let value = serde_json::to_value(converted).expect("json");
+        assert_eq!(value["status"], "completed");
+        assert_eq!(value["rawOutput"]["metadata"]["truncated"], false);
+        assert_eq!(value["rawOutput"]["metadata"]["files"][0]["file"], "a.txt");
+    }
+}

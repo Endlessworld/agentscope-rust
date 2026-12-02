@@ -304,10 +304,10 @@ fn content_from(text: &str) -> Vec<ToolCallContent> {
 /// Metadata key under which filesystem tools report ACP diffs.
 const METADATA_ACP_DIFFS: &str = "acp_diffs";
 
-/// Builds ACP `ToolCallContent::Diff` entries from a tool result's `metadata`
-/// (`acp_diffs: [{path, old_text?, new_text}]`), so clients render inline file
-/// diffs instead of only the plain-text summary.
-fn diffs_from(metadata: Option<&serde_json::Value>) -> Vec<ToolCallContent> {
+/// One `acp_diffs` entry: `(path, previous content or `None` for a new file, new content)`.
+type DiffEntry<'a> = (&'a str, Option<&'a str>, &'a str);
+
+fn diff_entries<'a>(metadata: Option<&'a serde_json::Value>) -> Vec<DiffEntry<'a>> {
     let Some(entries) = metadata
         .and_then(|m| m.get(METADATA_ACP_DIFFS))
         .and_then(|v| v.as_array())
@@ -316,16 +316,72 @@ fn diffs_from(metadata: Option<&serde_json::Value>) -> Vec<ToolCallContent> {
     };
     entries
         .iter()
-        .filter_map(|e| {
-            let path = e.get("path").and_then(|v| v.as_str())?;
-            let new_text = e.get("new_text").and_then(|v| v.as_str())?;
-            let mut diff = Diff::new(PathBuf::from(path), new_text);
-            if let Some(old) = e.get("old_text").and_then(|v| v.as_str()) {
-                diff = diff.old_text(old);
-            }
-            Some(ToolCallContent::Diff(diff))
+        .filter_map(|entry| {
+            let path = entry.get("path")?.as_str()?;
+            let new_text = entry.get("new_text")?.as_str()?;
+            let old_text = entry.get("old_text").and_then(|v| v.as_str());
+            Some((path, old_text, new_text))
         })
         .collect()
+}
+
+/// Builds ACP `ToolCallContent::Diff` entries so clients render inline file
+/// diffs instead of only the plain-text summary.
+fn diffs_from(metadata: Option<&serde_json::Value>) -> Vec<ToolCallContent> {
+    diff_entries(metadata)
+        .into_iter()
+        .map(|(path, old, new)| {
+            let mut diff = Diff::new(PathBuf::from(path), new);
+            if let Some(old) = old {
+                diff = diff.old_text(old);
+            }
+            ToolCallContent::Diff(diff)
+        })
+        .collect()
+}
+
+/// Builds the `rawOutput.metadata.files` view: one unified patch per changed file.
+///
+/// Clients that keep their own patch view read this instead of reconstructing the
+/// change from the structured `Diff` content. The flag says whether any patch was cut
+/// short by [`crate::file_patch`]'s size limit.
+fn files_from(metadata: Option<&serde_json::Value>) -> (Vec<serde_json::Value>, bool) {
+    let mut truncated = false;
+    let files = diff_entries(metadata)
+        .into_iter()
+        .filter_map(|(path, old, new)| {
+            let patch = crate::file_patch::unified(path, old, new);
+            if patch.text.is_empty() {
+                return None;
+            }
+            truncated |= patch.truncated;
+            Some(serde_json::json!({
+                "file": path,
+                "patch": patch.text,
+                "status": if old.is_some() { "modified" } else { "added" },
+                "additions": patch.additions,
+                "deletions": patch.deletions,
+            }))
+        })
+        .collect();
+    (files, truncated)
+}
+
+/// The `raw_output` value carrying the patch view, falling back to the text output.
+fn raw_output_with_files(
+    raw_output: &str,
+    metadata: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let (files, truncated) = files_from(metadata);
+    if files.is_empty() {
+        return json_value_from(raw_output.to_string());
+    }
+    Some(serde_json::json!({
+        "metadata": {
+            "files": files,
+            "truncated": truncated,
+        }
+    }))
 }
 
 /// Builds an ACP `Plan` session update from a `todo_write` call's arguments.
@@ -519,7 +575,7 @@ fn result_fields(
         .status(status)
         .raw_input(json_value_from(raw_input.to_string()))
         .locations(non_empty(locations_from(raw_input)))
-        .raw_output(json_value_from(raw_output.to_string()))
+        .raw_output(raw_output_with_files(raw_output, metadata))
         .content(non_empty(content))
 }
 
@@ -693,7 +749,18 @@ impl ToolEventMapper {
                     "ERROR" | "DENIED" => ToolCallStatus::Failed,
                     _ => ToolCallStatus::Completed,
                 };
-                let metadata = data.fields.get("metadata");
+                // New events carry the tool metadata in `EventData::metadata`; older journal
+                // entries still keep it under `fields["metadata"]` (that key collides with the
+                // field of the same name and is swallowed by a JSON round trip).
+                let fallback;
+                let metadata = match data.fields.get("metadata") {
+                    Some(value) => Some(value),
+                    None if !data.metadata.is_empty() => {
+                        fallback = serde_json::Value::Object(data.metadata.clone());
+                        Some(&fallback)
+                    }
+                    None => None,
+                };
                 let Some(acc) = self.calls.get_mut(&id) else {
                     return Vec::new();
                 };
@@ -1479,6 +1546,25 @@ mod tests {
         assert_eq!(diffs[0].path, std::path::PathBuf::from("a.txt"));
         assert_eq!(diffs[0].old_text.as_deref(), Some("old\n"));
         assert_eq!(diffs[0].new_text, "new\n");
+
+        // The same change is also reported in the patch-view shape clients read from
+        // `rawOutput.metadata.files`.
+        let raw = u.fields.raw_output.as_ref().expect("raw output");
+        let files = raw
+            .pointer("/metadata/files")
+            .and_then(|value| value.as_array())
+            .expect("files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["file"], "a.txt");
+        assert_eq!(files[0]["status"], "modified");
+        assert_eq!(files[0]["additions"], 1);
+        assert_eq!(files[0]["deletions"], 1);
+        assert_eq!(
+            raw.pointer("/metadata/truncated"),
+            Some(&serde_json::json!(false))
+        );
+        let patch = files[0]["patch"].as_str().expect("patch text");
+        assert!(patch.ends_with("@@ -1,1 +1,1 @@\n-old\n+new\n"), "{patch}");
     }
 
     #[test]

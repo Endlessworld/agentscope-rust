@@ -3153,12 +3153,6 @@ fn emit_tool_result_end(
         "state".to_string(),
         serde_json::Value::String(tool_result_state_str(state).to_string()),
     );
-    if !metadata.is_empty() {
-        fields.insert(
-            "metadata".to_string(),
-            serde_json::to_value(metadata).unwrap_or(serde_json::Value::Null),
-        );
-    }
     // Flat copy of the cancel flag: transports that only forward the flat fields still see it.
     if metadata
         .get("cancelled")
@@ -3167,10 +3161,16 @@ fn emit_tool_result_end(
     {
         fields.insert("cancelled".to_string(), serde_json::Value::Bool(true));
     }
-    emit_delta(
-        delta_tx,
-        AgentEvent::with_fields(AgentEventType::ToolResultEnd, fields),
-    );
+    let mut data = EventData::default();
+    data.fields = fields;
+    if !metadata.is_empty() {
+        // Carried in the event's own `metadata` field, never as a `fields["metadata"]` entry:
+        // `fields` is `#[serde(flatten)]`, so a same-named key collides with
+        // `EventData::metadata` and is silently swallowed by the JSON round trip every durable
+        // or ACP transport performs (the reader then saw no metadata at all).
+        data.metadata = metadata.clone();
+    }
+    emit_delta(delta_tx, AgentEvent::ToolResultEnd(data));
 }
 
 /// Emits a `RequireExternalExecution` event through the delta_tx channel for a tool
@@ -7262,11 +7262,7 @@ mod tests {
         while let Some(event) = stream.next().await {
             let event = event.unwrap();
             if event.event_type() == AgentEventType::ToolResultEnd {
-                carried = event
-                    .data()
-                    .fields
-                    .get("metadata")
-                    .is_some_and(|metadata| metadata.get("acp_diffs").is_some());
+                carried = event.data().metadata.get("acp_diffs").is_some();
             }
         }
         assert!(
