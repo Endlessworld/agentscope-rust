@@ -14,8 +14,8 @@ use agentscope_durable::preview::{Preview, PreviewSink};
 use agentscope_durable::types::*;
 use agentscope_durable::{DurableRuntime, Result as DurableResult, SessionBackend, TickOutcome};
 use agentscope_durable_worker::{
-    DriveReport, Driver, EdgeDriver, Hands, IntentKind, LocalDriver, PreviewFeed, StubBrain,
-    StubHands, StubReply, Worker,
+    Brain, BrainView, DriveReport, Driver, EdgeDriver, Hands, Intent, IntentKind, LocalDriver,
+    PreviewFeed, StubBrain, StubHands, StubReply, Worker,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -64,6 +64,12 @@ struct World {
 }
 
 async fn world(brain: Arc<StubBrain>, hands: Arc<dyn Hands>) -> World {
+    world_with(brain, hands).await
+}
+
+/// The same world for any brain, so a test can compare a scripted decision with a decision that
+/// only reads the view.
+async fn world_with(brain: Arc<dyn Brain>, hands: Arc<dyn Hands>) -> World {
     let backend = Arc::new(TxnBackend::in_memory());
     let key = SessionKey::new("ns", "s1").expect("session key");
     backend
@@ -562,4 +568,180 @@ async fn a_step_forwards_previews_without_changing_the_recorded_result() {
     let effect = report.effect.expect("effect");
     assert_eq!(effect.result["via"], json!("preview"));
     assert_eq!(feed.dropped(), 0);
+}
+
+/// Hands that emits three frames and, while still inside the effect, records how many of them
+/// the host has already received.
+struct BatchingHands {
+    published: Arc<AtomicUsize>,
+    published_inside_effect: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Hands for BatchingHands {
+    fn capabilities(&self) -> ExecutorCapabilities {
+        ExecutorCapabilities::default()
+    }
+
+    async fn apply(&self, _request: &ExecutionRequest) -> DurableResult<ExecutionResult> {
+        panic!("a step with a sink must apply through the preview path");
+    }
+
+    async fn apply_with_preview(
+        &self,
+        _request: &ExecutionRequest,
+        preview: PreviewSink,
+    ) -> DurableResult<ExecutionResult> {
+        for stage in 0..3 {
+            preview(Preview::Progress(json!({ "stage": stage })));
+        }
+        // A step collects its frames, so at this point the host must have received none.
+        self.published_inside_effect
+            .store(self.published.load(Ordering::SeqCst), Ordering::SeqCst);
+        Ok(ExecutionResult::succeeded(json!({ "stages": 3 })))
+    }
+}
+
+#[tokio::test]
+async fn a_step_publishes_the_frames_it_collected_once_the_effect_has_finished() {
+    let brain = new_brain(vec![act("c1")]);
+    let published = Arc::new(AtomicUsize::new(0));
+    let inside_effect = Arc::new(AtomicUsize::new(usize::MAX));
+    let hands = Arc::new(BatchingHands {
+        published: Arc::clone(&published),
+        published_inside_effect: Arc::clone(&inside_effect),
+    });
+    let world = world(Arc::clone(&brain), Arc::clone(&hands) as Arc<dyn Hands>).await;
+
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: PreviewSink = {
+        let received = Arc::clone(&received);
+        let published = Arc::clone(&published);
+        Arc::new(move |frame| {
+            published.fetch_add(1, Ordering::SeqCst);
+            received.lock().expect("received").push(frame);
+        })
+    };
+    let report = world
+        .worker
+        .step_with_preview(&world.thread, Some(sink))
+        .await
+        .expect("step");
+
+    assert_eq!(
+        inside_effect.load(Ordering::SeqCst),
+        0,
+        "no frame reaches the host while the effect is still running"
+    );
+    let received = std::mem::take(&mut *received.lock().expect("received"));
+    assert_eq!(
+        received,
+        (0..3)
+            .map(|stage| Preview::Progress(json!({ "stage": stage })))
+            .collect::<Vec<_>>(),
+        "one publish pass, in the order the effect emitted"
+    );
+    assert_eq!(published.load(Ordering::SeqCst), 3);
+
+    // Batching is delivery-only: the report is the one a plain step produces.
+    assert_eq!(report.tick, TickOutcome::Settled);
+    assert_eq!(report.kind(), Some(IntentKind::Act));
+    assert_eq!(
+        report.effect.expect("effect").result,
+        json!({ "stages": 3 })
+    );
+    assert!(report.written_back.is_some());
+    assert!(report.more_work);
+}
+
+// ---------------------------------------------------------------------------
+// decision thinning: the view is all a decision reads
+// ---------------------------------------------------------------------------
+
+/// A brain that reads nothing but the two facts a decision is entitled to.
+struct ViewOnlyBrain {
+    seen: std::sync::Mutex<Vec<(ThreadKey, Option<String>)>>,
+}
+
+impl ViewOnlyBrain {
+    fn new() -> Self {
+        Self {
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self) -> Vec<(ThreadKey, Option<String>)> {
+        self.seen.lock().expect("seen").clone()
+    }
+}
+
+#[async_trait]
+impl Brain for ViewOnlyBrain {
+    async fn think(&self, view: &BrainView<'_>) -> DurableResult<Intent> {
+        self.seen
+            .lock()
+            .expect("seen")
+            .push((view.thread.clone(), view.turn_id.map(str::to_string)));
+        let call = ToolCall::new("c1", "stub", "write_file", json!({ "path": "a.md" }))?;
+        Ok(Intent::Act(view.request(call)?))
+    }
+}
+
+#[tokio::test]
+async fn a_decision_from_the_view_alone_is_the_same_decision() {
+    // The same world twice: once with the scripted brain, once with a brain that can see nothing
+    // but the view. Agreeing reports is what "the thinned view changed no decision" means.
+    let scripted = new_brain(vec![act("c1")]);
+    let scripted_world = world(
+        Arc::clone(&scripted),
+        Arc::new(StubHands::new()) as Arc<dyn Hands>,
+    )
+    .await;
+
+    let view_only = Arc::new(ViewOnlyBrain::new());
+    let view_world = world_with(
+        Arc::clone(&view_only) as Arc<dyn Brain>,
+        Arc::new(StubHands::new()) as Arc<dyn Hands>,
+    )
+    .await;
+
+    let expected = scripted_world
+        .worker
+        .step(&scripted_world.thread)
+        .await
+        .expect("step");
+    let actual = view_world
+        .worker
+        .step(&view_world.thread)
+        .await
+        .expect("step");
+
+    assert_eq!(actual.tick, expected.tick);
+    assert_eq!(actual.kind(), expected.kind());
+    assert_eq!(actual.written_back, expected.written_back);
+    assert_eq!(actual.more_work, expected.more_work);
+    assert_eq!(actual.effect, expected.effect);
+
+    let (Some(Intent::Act(expected_request)), Some(Intent::Act(actual_request))) =
+        (expected.intent, actual.intent)
+    else {
+        panic!("both brains decide to act");
+    };
+    assert_eq!(
+        actual_request, expected_request,
+        "the same durable identity out of the same view"
+    );
+
+    let seen = view_only.seen();
+    assert_eq!(seen.len(), 1, "one decision per step");
+    assert_eq!(seen[0].0, view_world.thread, "the view names the thread");
+    assert_eq!(
+        seen[0].1.as_deref(),
+        Some(actual_request.turn_id.as_str()),
+        "the view names the turn by id, not by handing over the whole turn"
+    );
+    assert_eq!(
+        actual_request.execution_id,
+        format!("{}:c1", actual_request.turn_id)
+    );
 }

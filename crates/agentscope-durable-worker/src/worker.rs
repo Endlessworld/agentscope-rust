@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use agentscope_durable::preview::PreviewSink;
+use agentscope_durable::preview::{Preview, PreviewSink};
 use agentscope_durable::types::{
     ExecutionRequest, ExecutionResult, ExecutionState, Signal, ThreadKey,
 };
@@ -135,12 +135,17 @@ impl Worker {
             .brain
             .think(&BrainView {
                 thread,
-                turn: Some(&turn),
-                tick,
+                turn_id: Some(turn.turn_id.as_str()),
             })
             .await?;
         if let Intent::Act(request) = &intent {
-            let effect = self.apply(request, preview.as_ref()).await;
+            // A step collects the frames its effect emits and publishes them once the effect is
+            // done: the host is called after the step's work, never from inside it.
+            let batch = preview.is_some().then(PreviewBatch::new);
+            let effect = self.apply(request, batch.as_ref()).await;
+            if let (Some(batch), Some(sink)) = (batch.as_ref(), preview.as_ref()) {
+                batch.publish(sink);
+            }
             // An effect nobody can account for is not permission to keep going: the turn stops
             // here until a host reconciles it (never a retry, which would risk a second effect).
             report.more_work = effect.state != ExecutionState::Unknown;
@@ -152,17 +157,16 @@ impl Worker {
     }
 
     /// Applies one intent. A failed apply is `UNKNOWN`, never "did not happen".
+    ///
+    /// `preview` is where the effect's frames go while it runs; nothing reaches the host from
+    /// inside the effect.
     async fn apply(
         &self,
         request: &ExecutionRequest,
-        preview: Option<&PreviewSink>,
+        preview: Option<&PreviewBatch>,
     ) -> ExecutionResult {
         let applied = match preview {
-            Some(sink) => {
-                self.hands
-                    .apply_with_preview(request, Arc::clone(sink))
-                    .await
-            }
+            Some(batch) => self.hands.apply_with_preview(request, batch.sink()).await,
             None => self.hands.apply(request).await,
         };
         match applied {
@@ -197,5 +201,58 @@ impl Worker {
         )?;
         self.runtime.signal(thread, turn_id, signal.clone()).await?;
         Ok(signal.id)
+    }
+}
+
+/// Frames one step may hold before the rest are dropped.
+///
+/// The same width as a [`PreviewFeed`](crate::PreviewFeed)'s queue, so a step can never buffer
+/// more than a reader could have taken frame by frame.
+const PREVIEW_BATCH_CAPACITY: usize = crate::previews::DEFAULT_CAPACITY;
+
+/// The frames one step's effect emits, held until the step has finished.
+///
+/// The hands write here instead of to the host, and [`publish`](Self::publish) drains the batch
+/// front to back when the effect is done: the host sees the same frames in the same order, but
+/// one contiguous burst after the step's work rather than calls interleaved with it.
+struct PreviewBatch {
+    frames: Arc<Mutex<Vec<Preview>>>,
+}
+
+impl PreviewBatch {
+    fn new() -> Self {
+        Self {
+            frames: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// The sink handed to the hands for the duration of one apply.
+    fn sink(&self) -> PreviewSink {
+        let frames = Arc::clone(&self.frames);
+        Arc::new(move |frame: Preview| {
+            let mut frames = match frames.lock() {
+                Ok(frames) => frames,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // Lossy like every other preview hop: a chatty effect cannot make a step buffer more
+            // than a reader could have kept up with.
+            if frames.len() < PREVIEW_BATCH_CAPACITY {
+                frames.push(frame);
+            }
+        })
+    }
+
+    /// Publishes every collected frame, in the order the effect emitted it.
+    fn publish(&self, sink: &PreviewSink) {
+        let frames = {
+            let mut held = match self.frames.lock() {
+                Ok(held) => held,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *held)
+        };
+        for frame in frames {
+            sink(frame);
+        }
     }
 }

@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use agentscope_durable::types::{ExecutionRequest, ThreadKey, ToolCall, TurnView};
-use agentscope_durable::{DurableError, Result, TickOutcome};
+use agentscope_durable::types::{ExecutionRequest, ThreadKey, ToolCall};
+use agentscope_durable::{DurableError, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -16,14 +16,17 @@ use crate::intent::Intent;
 /// Deliberately a snapshot of values rather than a handle to the runtime. A brain that could
 /// reach the runtime could execute, and then "the brain only decides" would be a convention
 /// instead of a boundary.
+///
+/// Deliberately narrow, too: a decision needs the thread it is about and the turn it is made
+/// against, and nothing else. The turn is named by id instead of being handed over whole, so a
+/// brain cannot grow a dependency on facts a decision does not decide — a turn's ending, its
+/// output, its recovery budget. Those are what the step writes and the host reads.
 #[derive(Debug, Clone, Copy)]
 pub struct BrainView<'a> {
     /// The thread the step is about.
     pub thread: &'a ThreadKey,
-    /// The turn the tick just advanced; `None` when the thread has no active turn.
-    pub turn: Option<&'a TurnView>,
-    /// What the tick immediately before this decision achieved.
-    pub tick: TickOutcome,
+    /// The turn the tick just advanced, by id; `None` when the thread has no active turn.
+    pub turn_id: Option<&'a str>,
 }
 
 impl BrainView<'_> {
@@ -33,13 +36,13 @@ impl BrainView<'_> {
     /// ([`ToolCall::execution_id`]) and two brains can never disagree about what "the same
     /// effect" is.
     pub fn request(&self, call: ToolCall) -> Result<ExecutionRequest> {
-        let turn = self.turn.ok_or_else(|| {
+        let turn_id = self.turn_id.ok_or_else(|| {
             DurableError::unavailable("the thread has no active turn to plan against")
         })?;
         ExecutionRequest::new(
-            call.execution_id(&turn.turn_id),
+            call.execution_id(turn_id),
             self.thread.clone(),
-            turn.turn_id.clone(),
+            turn_id.to_string(),
             call,
         )
     }
@@ -131,5 +134,47 @@ impl Brain for StubBrain {
             StubReply::Wait(key) => Ok(Intent::wait(key)),
             StubReply::Done(output) => Ok(Intent::done(output)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentscope_durable::types::SessionKey;
+    use serde_json::json;
+
+    use super::*;
+
+    fn thread() -> ThreadKey {
+        ThreadKey::new(SessionKey::new("ns", "s1").expect("session key"), "main").expect("thread")
+    }
+
+    fn call() -> ToolCall {
+        ToolCall::new("c1", "stub", "write_file", json!({ "path": "a.md" })).expect("tool call")
+    }
+
+    #[test]
+    fn a_view_derives_the_effect_identity_from_the_turn_and_the_call() {
+        let thread = thread();
+        let view = BrainView {
+            thread: &thread,
+            turn_id: Some("turn_1"),
+        };
+        let request = view.request(call()).expect("request");
+        assert_eq!(request.execution_id, "turn_1:c1");
+        assert_eq!(request.thread, thread);
+        assert_eq!(request.turn_id, "turn_1");
+    }
+
+    #[test]
+    fn a_view_without_a_turn_cannot_name_an_effect() {
+        let thread = thread();
+        let view = BrainView {
+            thread: &thread,
+            turn_id: None,
+        };
+        let error = view
+            .request(call())
+            .expect_err("a decision needs a live turn");
+        assert!(error.message().contains("no active turn"));
     }
 }
