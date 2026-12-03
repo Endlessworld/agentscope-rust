@@ -1,6 +1,6 @@
 //! One step: one tick, at most one decision, at most one effect — and never a wait.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agentscope_durable::preview::PreviewSink;
 use agentscope_durable::types::{
@@ -54,6 +54,9 @@ pub struct Worker {
     runtime: Arc<DurableRuntime>,
     brain: Arc<dyn Brain>,
     hands: Arc<dyn Hands>,
+    /// Where a step's previews go. Installed by the host that built this worker; the sink is
+    /// best-effort and never changes what the step records.
+    preview: Mutex<Option<PreviewSink>>,
 }
 
 impl Worker {
@@ -62,7 +65,23 @@ impl Worker {
             runtime,
             brain,
             hands,
+            preview: Mutex::new(None),
         }
+    }
+
+    /// Installs the sink every subsequent [`step`](Self::step) forwards previews to.
+    ///
+    /// Installing it here rather than per call is what lets a driver keep using `step`: a long
+    /// sandboxed command reports progress while it runs, and the host that owns the worker is
+    /// the one that can render it.
+    pub fn set_preview_sink(&self, sink: PreviewSink) {
+        if let Ok(mut slot) = self.preview.lock() {
+            *slot = Some(sink);
+        }
+    }
+
+    fn preview_sink(&self) -> Option<PreviewSink> {
+        self.preview.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub fn runtime(&self) -> &Arc<DurableRuntime> {
@@ -76,7 +95,7 @@ impl Worker {
     /// tick on a live turn asks for at most one intent, applies at most that one effect, and
     /// writes its result back durably before returning.
     pub async fn step(&self, thread: &ThreadKey) -> Result<StepReport> {
-        self.step_with_preview(thread, None).await
+        self.step_with_preview(thread, self.preview_sink()).await
     }
 
     /// Same as [`step`](Self::step), with best-effort previews forwarded to `preview`.

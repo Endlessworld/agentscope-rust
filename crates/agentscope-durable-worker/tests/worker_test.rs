@@ -511,6 +511,38 @@ impl Hands for PreviewingHands {
 }
 
 #[tokio::test]
+async fn an_installed_sink_receives_previews_from_a_plain_step() {
+    let brain = new_brain(vec![act("c1")]);
+    let world = world(brain, Arc::new(PreviewingHands) as Arc<dyn Hands>).await;
+
+    // A driver only ever calls `step`; installing the sink on the worker is what makes a
+    // sandboxed command's progress reach the host at all.
+    let mut feed = PreviewFeed::new(4);
+    world.worker.set_preview_sink(feed.sink());
+    let report = world.worker.step(&world.thread).await.expect("step");
+
+    assert_eq!(
+        feed.try_recv(),
+        Some(Preview::Progress(json!({ "stage": "started" })))
+    );
+    assert_eq!(
+        report.effect.expect("effect").result["via"],
+        json!("preview")
+    );
+}
+
+#[tokio::test]
+async fn a_worker_without_a_sink_steps_exactly_as_before() {
+    let brain = new_brain(vec![act("c1")]);
+    let world = world(brain, Arc::new(PreviewingHands) as Arc<dyn Hands>).await;
+
+    let report = world.worker.step(&world.thread).await.expect("step");
+
+    // No sink installed: the hands are called the plain way and no frame is fabricated.
+    assert_eq!(report.effect.expect("effect").result["via"], json!("apply"));
+}
+
+#[tokio::test]
 async fn a_step_forwards_previews_without_changing_the_recorded_result() {
     let brain = new_brain(vec![act("c1")]);
     let world = world(brain, Arc::new(PreviewingHands) as Arc<dyn Hands>).await;
