@@ -661,19 +661,26 @@ impl DurableRuntime {
         Ok(())
     }
 
+    /// Applies one control command to a job's child turn and answers the job as it now stands.
+    ///
+    /// The command identity carries the replay: the same request id answers the recorded
+    /// receipt, and a cancel derived from the job (see [`JobCommand::cancel`]) is therefore
+    /// idempotent. A command that names a turn other than the job's child is a `NOT_FOUND`.
+    ///
+    /// Only the durable intent is recorded here. A job's turn is executed by whichever worker
+    /// owns its child thread and observes the command at its next boundary; claiming that
+    /// thread here would fence the worker actually running the job.
+    pub async fn command_job(&self, session: &SessionKey, command: JobCommand) -> Result<JobView> {
+        self.backend.command_job(session, command).await
+    }
+
     /// Requests cancellation of a job's child turn and answers the job as it now stands.
     ///
     /// Idempotent: the command identity is derived from the job, so a repeat is a replay of the
     /// first request, and a cancel that arrives after the child turn settled answers the settled
     /// job instead of an error.
-    ///
-    /// Only the durable intent is recorded here. A job's turn is executed by whichever worker
-    /// owns its child thread and observes the cancellation at its next boundary; claiming that
-    /// thread here would fence the worker actually running the job.
     pub async fn cancel_job(&self, session: &SessionKey, job_id: &str) -> Result<JobView> {
-        self.backend
-            .command_job(session, JobCommand::cancel(job_id)?)
-            .await
+        self.command_job(session, JobCommand::cancel(job_id)?).await
     }
 
     /// Best-effort external cancellation: the durable intent is already recorded, so nothing

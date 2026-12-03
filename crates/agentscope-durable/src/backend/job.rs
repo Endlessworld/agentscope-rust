@@ -82,6 +82,15 @@ pub(super) fn command(
 ) -> Result<JobView> {
     command.validate()?;
     let current = job(store, session, &command.job_id)?;
+    // A job names exactly the one child turn its delegation record froze. A command that names a
+    // different turn is about a job this session does not hold.
+    if command
+        .turn_id
+        .as_deref()
+        .is_some_and(|turn_id| turn_id != current.child.turn_id)
+    {
+        return Err(DurableError::not_found("Job Turn not found"));
+    }
     match command.action {
         JobAction::Cancel => {
             turn::control(
@@ -97,6 +106,57 @@ pub(super) fn command(
                     // turn moved on, and a settle is still the right answer.
                     expected_revision: 0,
                 },
+            )?;
+        }
+        JobAction::Steer => {
+            // A steer folds the input into the turn a worker is executing; the control path
+            // refuses a turn that is not active, which is the same guard the Java surface has.
+            turn::control(
+                store,
+                &current.child.thread,
+                ControlCommand {
+                    turn_id: current.child.turn_id.clone(),
+                    request_id: command.request_id,
+                    kind: ControlKind::Steer,
+                    target: None,
+                    value: command.input.unwrap_or(Value::Null),
+                    expected_revision: 0,
+                },
+            )?;
+        }
+        JobAction::Enqueue => {
+            // Enqueue admits the next turn of the child thread with the parent's identity, so a
+            // follow-up is still attributable to the tool call that started the job.
+            turn::submit_with_parent(
+                store,
+                &current.child.thread,
+                &command.request_id,
+                command.input.unwrap_or(Value::Null),
+                Some(current.parent.clone()),
+            )?;
+        }
+        JobAction::Interrupt => {
+            // Interrupt stops the active turn and queues its replacement in one command. Two
+            // identities, derived from the command's request id, keep the cancel and the
+            // admission apart in the store while both replay on a repeat.
+            turn::control(
+                store,
+                &current.child.thread,
+                ControlCommand {
+                    turn_id: current.child.turn_id.clone(),
+                    request_id: format!("{}:cancel", command.request_id),
+                    kind: ControlKind::Cancel,
+                    target: None,
+                    value: Value::Null,
+                    expected_revision: 0,
+                },
+            )?;
+            turn::submit_with_parent(
+                store,
+                &current.child.thread,
+                &command.request_id,
+                command.input.unwrap_or(Value::Null),
+                Some(current.parent.clone()),
             )?;
         }
     }
@@ -120,6 +180,14 @@ fn view(job_id: &str, link: &DelegationLink, turn: &TurnData) -> Result<JobView>
         cancel_requested: turn.cancel,
         output: turn.output.clone(),
         error: turn.error.clone(),
+        waiting: turn
+            .waiting
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?,
+        interaction_ids: turn.waiting.iter().map(|wait| wait.key.clone()).collect(),
+        // This runtime executes locally, so there is no remote deployment to report.
+        remote: None,
         created_at: turn.admitted_at,
         updated_at: updated_at(turn),
     })
@@ -151,4 +219,83 @@ fn updated_at(turn: &TurnData) -> i64 {
 /// is what the job is called.
 fn job_part(job_id: &str) -> String {
     format!("{}{job_id}", delegation_prefix())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Cancelling a job twice answers the first receipt: the identity derived from the job makes
+    /// the repeat a replay rather than a second control record.
+    #[tokio::test]
+    async fn cancelling_a_job_twice_answers_the_first_receipt() {
+        let backend = TxnBackend::in_memory();
+        let session = SessionKey::new("ns", "s1").expect("session key");
+        let binding = ThreadBinding::new("harness", "def-1", "state-1").expect("binding");
+        backend
+            .create(SessionSpec {
+                key: session.clone(),
+                primary_binding: binding.clone(),
+                metadata: serde_json::json!({}),
+            })
+            .await
+            .expect("create");
+        let parent = ThreadKey::new(session.clone(), "main").expect("parent thread");
+        backend
+            .submit(&parent, "req-1", serde_json::json!({}))
+            .await
+            .expect("submit");
+        let lease = backend
+            .claim(&parent, "owner", Duration::from_secs(30))
+            .await
+            .expect("claim")
+            .expect("a claimable turn");
+        backend.prepare_run(&lease, "invoke-1").await.expect("run");
+        let frame = backend.frame(&lease).await.expect("frame");
+        let call =
+            ToolCall::new("call-1", "local", "delegate", serde_json::json!({})).expect("tool call");
+        let mut intent = Commit::new("intent", frame.turn.revision, TurnStatus::Running);
+        intent.tools = vec![call];
+        backend.commit(&lease, intent).await.expect("intent");
+        let execution_id = backend.frame(&lease).await.expect("frame").tools[0]
+            .request
+            .execution_id
+            .clone();
+        let child = ThreadKey::new(session.clone(), "child").expect("child thread");
+        backend
+            .delegate(
+                &lease,
+                &execution_id,
+                "delegate-1",
+                DelegationTarget {
+                    child: ThreadSpec {
+                        key: child,
+                        binding,
+                    },
+                    input: serde_json::json!({ "task": "x" }),
+                },
+            )
+            .await
+            .expect("delegate");
+        let job_id = crate::json::hash_text("delegate-1");
+
+        let command = JobCommand::cancel(job_id.clone()).expect("cancel");
+        let first = backend
+            .command_job(&session, command.clone())
+            .await
+            .expect("cancel");
+        assert_eq!(
+            first.status,
+            TurnStatus::Cancelled,
+            "a queued turn settles at cancel"
+        );
+        assert!(first.cancel_requested);
+        let second = backend
+            .command_job(&session, command)
+            .await
+            .expect("replay");
+        assert_eq!(first, second, "a repeat answers the first receipt");
+        assert_eq!(backend.job(&session, &job_id).await.expect("job"), first);
+    }
 }
