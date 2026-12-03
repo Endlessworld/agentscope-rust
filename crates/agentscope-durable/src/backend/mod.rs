@@ -330,6 +330,15 @@ fn state_of_checkpoint_entry(entry: Value) -> Result<Value> {
         .ok_or_else(|| DurableError::invalid("Checkpoint entry carries no payload"))?;
     let data: Value = serde_json::from_str(payload)
         .map_err(|error| DurableError::invalid(format!("Checkpoint payload: {error}")))?;
+    // A prefix frame deliberately omits the conversation: hand the whole payload back so the
+    // caller can see `contextFromEvents` and splice the `message/*` facts in.
+    if data
+        .get("contextFromEvents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(data);
+    }
     let state_json = data
         .get("stateJson")
         .and_then(Value::as_str)

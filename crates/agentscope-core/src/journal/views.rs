@@ -859,22 +859,23 @@ pub(crate) fn finish_projection(
                 let mut restored = crate::state::AgentState::from_json_str(state_json)?;
                 if context_from_events {
                     *restored.context_mut() = messages;
+                    if let Some(expected) = &state_digest {
+                        // The frame says which conversation it was written from. The digest covers
+                        // only the messages (the part a replay rebuilds); before realigning,
+                        // `restored.context` is exactly that rebuild.
+                        let actual = super::recorder::context_digest(restored.context())?;
+                        if actual != u64::from_str_radix(expected.trim(), 16).unwrap_or(actual) {
+                            return Err(journal_error(format!(
+                                "checkpoint state digest {expected} does not match the state \
+                                 rebuilt from the journal"
+                            )));
+                        }
+                    }
                 }
                 realign_tool_results(&mut restored, &results);
                 for extension in &extensions {
                     super::JournalEventCodecRegistry::default_registry()
                         .apply_extension(&mut restored, extension)?;
-                }
-                if let Some(expected) = &state_digest {
-                    // The frame says which state it was written from; a rebuild that names a
-                    // different one is a bug (or a corrupted history), never a state to resume.
-                    let actual = super::recorder::state_digest(&restored)?;
-                    if actual != u64::from_str_radix(expected.trim(), 16).unwrap_or(actual) {
-                        return Err(journal_error(format!(
-                            "checkpoint state digest {expected} does not match the state rebuilt \
-                             from the journal"
-                        )));
-                    }
                 }
                 state = Some(restored.to_json()?);
             }

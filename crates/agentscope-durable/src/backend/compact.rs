@@ -166,8 +166,7 @@ fn reclaim_payloads(
     // Two passes rather than one: the newest payload has to be known before an older one can be
     // judged superseded, and it is the last entry of the branch. Both passes page: the walk is
     // over the whole branch, and asking for it in one call truncated a long journal silently.
-    let mut newest: Option<String> = None;
-    let mut stale: Vec<String> = Vec::new();
+    let mut checkpoints: Vec<(String, bool)> = Vec::new();
     scan_keys(txn, &prefix, None, |txn, part| {
         let Some(entry) = txn.get(part)? else {
             return Ok(true);
@@ -182,17 +181,19 @@ fn reclaim_payloads(
         if !carries_state(payload) {
             return Ok(true);
         }
-        if let Some(previous) = newest.replace(part.to_string()) {
-            stale.push(previous);
-        }
+        checkpoints.push((part.to_string(), !is_prefix(payload)));
         Ok(true)
     })?;
-    for part in stale {
-        let Some(mut entry) = txn.get(&part)? else {
+    let keep = payloads_to_keep(&checkpoints);
+    for (part, _) in &checkpoints {
+        if keep.contains(part) {
+            continue;
+        }
+        let Some(mut entry) = txn.get(part)? else {
             continue;
         };
         entry["payloadJson"] = Value::String(RECLAIMED_PAYLOAD.to_string());
-        txn.put(&part, Some(entry))?;
+        txn.put(part, Some(entry))?;
         outcome.payloads += 1;
     }
     Ok(())
@@ -203,6 +204,31 @@ fn carries_state(payload: &str) -> bool {
         .ok()
         .and_then(|data| data.get("stateJson").map(|_| ()))
         .is_some()
+}
+
+/// Whether a checkpoint payload is a prefix frame (it leaves the conversation to `message/*`).
+fn is_prefix(payload: &str) -> bool {
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|data| data.get("contextFromEvents").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// The checkpoint payloads a reclaim keeps: the newest one, plus the newest full frame when the
+/// newest is a prefix frame. A prefix frame rebuilds the conversation from the `message/*` facts
+/// after a full one, so reclaiming that full frame would leave the projection no state to start
+/// from.
+fn payloads_to_keep(checkpoints: &[(String, bool)]) -> std::collections::HashSet<String> {
+    let mut keep = std::collections::HashSet::new();
+    if let Some((part, _)) = checkpoints.last() {
+        keep.insert(part.clone());
+    }
+    if checkpoints.last().is_some_and(|(_, full)| !full) {
+        if let Some((part, _)) = checkpoints.iter().rev().find(|(_, full)| *full) {
+            keep.insert(part.clone());
+        }
+    }
+    keep
 }
 
 /// Deletes checkpoint history records older than the current position.
@@ -339,6 +365,38 @@ mod tests {
         assert!(data.get("stateJson").is_none());
         assert!(!carries_state(RECLAIMED_PAYLOAD));
         assert!(carries_state(r#"{"stateJson":"{}"}"#));
+    }
+
+    #[test]
+    fn a_reclaim_keeps_the_full_frame_under_a_prefix_frame() {
+        let checkpoints = vec![
+            ("a".to_string(), true),
+            ("b".to_string(), true),
+            ("c".to_string(), false),
+        ];
+        let keep = payloads_to_keep(&checkpoints);
+        assert!(
+            keep.contains("b"),
+            "the newest full frame is the rebuild's base"
+        );
+        assert!(keep.contains("c"), "the newest payload is always kept");
+        assert!(!keep.contains("a"));
+    }
+
+    #[test]
+    fn a_reclaim_of_full_frames_keeps_only_the_newest() {
+        let checkpoints = vec![("a".to_string(), true), ("b".to_string(), true)];
+        let keep = payloads_to_keep(&checkpoints);
+        assert_eq!(keep.len(), 1);
+        assert!(keep.contains("b"));
+    }
+
+    #[test]
+    fn a_reclaim_with_no_full_frame_keeps_the_newest_prefix() {
+        let checkpoints = vec![("a".to_string(), false)];
+        let keep = payloads_to_keep(&checkpoints);
+        assert_eq!(keep.len(), 1);
+        assert!(keep.contains("a"));
     }
 
     #[test]

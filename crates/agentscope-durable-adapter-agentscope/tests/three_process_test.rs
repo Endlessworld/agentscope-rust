@@ -32,7 +32,7 @@ use agentscope_core::agent::{
 };
 use agentscope_core::error::{Error, Result as CoreResult};
 use agentscope_core::journal::{
-    InvocationRecorder, JournalEvent, ThreadJournal, RECORDER_CONTEXT_KEY,
+    InvocationRecorder, JournalEvent, JournalProjection, ThreadJournal, RECORDER_CONTEXT_KEY,
 };
 use agentscope_core::message::{
     ContentBlock, GenerateReason, JsonMap, Msg, TextBlock, ToolResultBlock, ToolUseBlock,
@@ -688,11 +688,29 @@ fn the_store_keeps_the_state_after_the_writer_process_exits() {
         .position
         .parse::<u64>()
         .expect("checkpoint position");
+    // The conversation is journalled once, as `message/*` facts; a turn boundary writes a
+    // prefix checkpoint that names them instead of repeating them, and the projection splices
+    // them back into the state.
     let checkpoint = block_on(backend.checkpoint(&thread, position)).expect("checkpoint");
-    let saved: AgentState =
-        serde_json::from_value(checkpoint.checkpoint.clone()).expect("native state");
     assert_eq!(
-        saved.context().last().map(Msg::text_content).as_deref(),
+        checkpoint
+            .checkpoint
+            .get("contextFromEvents")
+            .and_then(Value::as_bool),
+        Some(true),
+        "a turn boundary writes a prefix frame"
+    );
+    let log = BackendThreadJournal::new(
+        Arc::new(TxnBackend::with_store(Arc::clone(&store))),
+        thread.clone(),
+    );
+    let restored = block_on(JournalProjection::read(&log))
+        .expect("projection")
+        .restore()
+        .expect("restore")
+        .expect("a checkpoint restored the state");
+    assert_eq!(
+        restored.context().last().map(Msg::text_content).as_deref(),
         Some("answered by the writer")
     );
     // And the journal carries the finalization the writer committed.

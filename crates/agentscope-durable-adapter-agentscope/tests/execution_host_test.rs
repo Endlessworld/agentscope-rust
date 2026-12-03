@@ -19,7 +19,7 @@ use agentscope_core::journal::{
 };
 use agentscope_core::message::{ContentBlock, GenerateReason, Msg, TextBlock};
 use agentscope_core::model::{ChatResponse, GenerateOptions, Model, ToolSchema};
-use agentscope_core::state::AgentState;
+use agentscope_core::state::{AgentState, SansContext};
 use agentscope_durable::backend::TxnBackend;
 use agentscope_durable::types::*;
 use agentscope_durable::SessionBackend;
@@ -675,4 +675,78 @@ async fn a_checkpoint_from_another_state_version_is_not_restored() {
         error.to_string().contains("state version"),
         "the refusal names the versions: {error}"
     );
+}
+
+/// A prefix (P) checkpoint leaves the conversation to the `message/*` facts, so restoring it
+/// must splice them back in instead of resuming with an empty context.
+#[tokio::test]
+async fn a_prefix_checkpoint_restores_the_conversation_from_message_facts() {
+    let (backend, thread, lease) = running_turn().await;
+    let state = AgentState::builder()
+        .session_id("s-durable")
+        .user_id("alice")
+        .cur_iter(1)
+        .build();
+    let sans = serde_json::to_value(SansContext(&state)).expect("sans context");
+    let frame = json!({
+        "projectorVersion": 1,
+        "contextFromEvents": true,
+        "stateJson": sans.to_string(),
+    });
+    let thread_state = backend.thread_state(&thread).await.expect("thread state");
+    let turn = backend.turn(&thread, &lease.turn_id).await.expect("turn");
+    let facts = [
+        (
+            "message/user",
+            json!({ "index": 0, "message": Msg::user("the first thing") }),
+        ),
+        (
+            "message/assistant",
+            json!({ "index": 1, "message": Msg::assistant("done") }),
+        ),
+        ("state/checkpoint", frame.clone()),
+    ];
+    let mut entries = Vec::new();
+    for (index, (event_type, data)) in facts.iter().enumerate() {
+        let seq = thread_state.journal_position + 1 + index as u64;
+        let event = JournalEvent {
+            schema_version: JournalEvent::SCHEMA_VERSION,
+            event_id: format!("prefix-{seq}"),
+            seq,
+            occurred_at: 1_700_000_000_000 + seq as i64,
+            event_type: (*event_type).to_string(),
+            execution_run_id: Some("run-1".to_string()),
+            turn_id: Some(lease.turn_id.clone()),
+            required: true,
+            payload_json: serde_json::to_string(data).expect("payload").into(),
+        };
+        entries.push(serde_json::to_value(event).expect("entry"));
+    }
+    let mut commit = Commit::new("seed-prefix", turn.revision, TurnStatus::Running);
+    commit.journal = Some(JournalAppend {
+        expected_position: thread_state.journal_position,
+        entries,
+    });
+    commit.checkpoint = frame;
+    backend
+        .commit(&lease, commit)
+        .await
+        .expect("seed prefix checkpoint");
+
+    let host = AgentScopeExecutionHost::open(
+        Arc::clone(&backend) as Arc<dyn SessionBackend>,
+        thread.clone(),
+        lease.clone(),
+        "run-1",
+    )
+    .await
+    .expect("host");
+    let restored = host.state().expect("restored state");
+    assert_eq!(
+        restored.context().len(),
+        2,
+        "a prefix frame restores the conversation from the `message/*` facts"
+    );
+    assert_eq!(restored.context()[0].text_content(), "the first thing");
+    assert_eq!(restored.context()[1].text_content(), "done");
 }

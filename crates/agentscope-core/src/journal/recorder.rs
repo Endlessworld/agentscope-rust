@@ -73,15 +73,15 @@ const CHECKPOINT_INTERVAL_BYTES: u64 = 15 << 20;
 /// Whether a turn boundary may write a prefix checkpoint (a P-frame: the state without
 /// `context`).
 ///
-/// Off: the durable layer's `commit.checkpoint` is read back by `AgentScopeExecutionHost` as the
-/// only source of the previous invocation's state, and that path has no conversation to splice a
-/// prefix frame's messages into. Turning this on before moving that recovery path onto the
-/// journal projection would resume turns with an empty context.
+/// On: a turn boundary writes the state without its `context` and names the `message/*` facts
+/// that carry it; recovery splices them back through `JournalProjection`. The first capture and
+/// every `CHECKPOINT_INTERVAL_BYTES` still write a full frame, so a history always has at least
+/// one frame that carries the conversation itself.
 ///
-/// The writer and the projection already support it (`contextFromEvents` + `stateDigest`, with
-/// `JournalProjection` rebuilding the transcript from the `message/*` facts), so this switch is
-/// the only missing piece.
-const CHECKPOINT_PREFIX_FRAMES: bool = false;
+/// `AgentScopeExecutionHost::open` reads a prefix frame through the projection (see
+/// [`checkpoint::decode_frame`] in the durable adapter); a caller that only decodes the raw
+/// checkpoint would resume with an empty context.
+const CHECKPOINT_PREFIX_FRAMES: bool = true;
 
 /// Whether a `bytes`-sized fact may join the pending buffer.
 ///
@@ -1867,13 +1867,7 @@ impl InvocationRecorder {
         if checkpoint_due {
             self.append_serialized_required(
                 "state/checkpoint",
-                checkpoint_payload(
-                    state,
-                    reason,
-                    state_escaped_len,
-                    full_checkpoint,
-                    state_fingerprint,
-                )?,
+                checkpoint_payload(state, reason, state_escaped_len, full_checkpoint)?,
                 true,
             )?;
         } else {
@@ -2291,11 +2285,25 @@ fn message_json(state: &AgentState) -> crate::error::Result<Vec<MessageFingerpri
 /// The hash a checkpoint records for its state.
 ///
 /// A prefix checkpoint leaves the conversation out, so a replay rebuilds it from the `message/*`
-/// facts. Recording the hash of the whole state turns that rebuild into a checked claim: a
+/// facts. Recording the hash of the **conversation** turns that rebuild into a checked claim: a
 /// projection that splices a different conversation back in fails instead of resuming from a
 /// state nobody ever held.
+///
+/// Only the messages are hashed. The rest of the state is read back from the frame verbatim, and
+/// its `HashMap` fields (`permission_context.*_rules`, ...) serialize in an order a re-parse need
+/// not reproduce, so hashing them would reject a correct rebuild.
 pub(crate) fn state_digest(state: &AgentState) -> crate::error::Result<u64> {
-    Ok(state_fingerprint(state)?.0)
+    context_digest(state.context())
+}
+
+/// Hash of a conversation, in message order.
+///
+/// `Msg` serialization is stable across a JSON round trip (unlike the state's `HashMap`s), so
+/// this is deterministic between the writer's live state and a reader that re-parsed the facts.
+pub(crate) fn context_digest(messages: &[Msg]) -> crate::error::Result<u64> {
+    let mut sink = HashingSink::default();
+    serde_json::to_writer(&mut sink, messages).map_err(crate::error::Error::from)?;
+    Ok(sink.finish().hash)
 }
 
 /// Serializes the state once into a hashing sink to fingerprint it without its JSON text,
@@ -2367,14 +2375,15 @@ fn checkpoint_payload(
     reason: &str,
     escaped_len: usize,
     full: bool,
-    digest: u64,
 ) -> crate::error::Result<String> {
     let mut out: Vec<u8> = Vec::with_capacity(escaped_len + reason.len() + 112);
     if full {
         out.extend_from_slice(b"{\"projectorVersion\":1,\"stateJson\":\"");
     } else {
-        // `stateDigest` covers the whole state *including* the conversation the frame leaves
-        // out: a replay that splices a different one back in must fail, not resume.
+        // `stateDigest` names the conversation the frame leaves out: a replay that splices a
+        // different one back in must fail, not resume. It covers only the messages, the part a
+        // replay rebuilds (see `state_digest`).
+        let digest = state_digest(state)?;
         out.extend_from_slice(b"{\"projectorVersion\":1,\"contextFromEvents\":true,");
         out.extend_from_slice(
             format!("\"stateDigest\":\"{digest:016x}\",\"stateJson\":\"").as_bytes(),
@@ -3029,10 +3038,9 @@ mod tests {
         recorder.close().await;
     }
 
-    /// A prefix checkpoint omits the conversation and records a hash of the whole state instead.
+    /// A prefix checkpoint omits the conversation and records a hash of that conversation.
     /// Recovery rebuilds the transcript from the `message/*` facts and must arrive at exactly
-    /// the state the writer held — the digest rejects a rebuild that would resume from a state
-    /// nobody ever held.
+    /// the transcript the writer held — the digest rejects a rebuild of a different one.
     #[tokio::test]
     async fn a_prefix_checkpoint_rebuilds_the_conversation_from_the_facts() {
         let (log, _storage) = journal().await;
@@ -3050,8 +3058,7 @@ mod tests {
         let second = Msg::assistant("first answer");
         state.context_mut().push(second.clone());
         state.set_summary("round-2");
-        let digest = state_digest(&state).unwrap();
-        let prefix = checkpoint_payload(&state, "run_completed", 0, false, digest).unwrap();
+        let prefix = checkpoint_payload(&state, "run_completed", 0, false).unwrap();
         assert!(
             !prefix.contains("\"context\""),
             "a prefix checkpoint must not repeat the conversation: {prefix}"
@@ -3087,6 +3094,95 @@ mod tests {
         assert_eq!(ids, vec![first.id.as_str(), second.id.as_str()]);
     }
 
+    /// A real session's state carries a populated `permission_context`, whose rule tables are
+    /// `std::collections::HashMap`s. Their iteration order differs between two instances, so a
+    /// digest over the whole state rejected a correct rebuild (the writer hashed its live map,
+    /// the reader a freshly parsed one). The digest must cover only the conversation.
+    #[tokio::test]
+    async fn a_prefix_checkpoint_digest_survives_a_populated_permission_context() {
+        use crate::permission::{
+            PermissionBehavior, PermissionContextBuilder, PermissionMode, PermissionRule,
+        };
+
+        let (log, _storage) = journal().await;
+        let state = crate::state::AgentState::builder()
+            .session_id("s1")
+            .permission_context(
+                PermissionContextBuilder::default()
+                    .mode(PermissionMode::AcceptEdits)
+                    .add_allow_rule(
+                        "todo_write",
+                        PermissionRule::new(
+                            "todo_write",
+                            None,
+                            PermissionBehavior::Allow,
+                            "accept_edits-default",
+                        ),
+                    )
+                    .add_allow_rule(
+                        "edit_file",
+                        PermissionRule::new(
+                            "edit_file",
+                            None,
+                            PermissionBehavior::Allow,
+                            "accept_edits-default",
+                        ),
+                    )
+                    .add_allow_rule(
+                        "compact_context",
+                        PermissionRule::new(
+                            "compact_context",
+                            None,
+                            PermissionBehavior::Allow,
+                            "accept_edits-default",
+                        ),
+                    )
+                    .add_allow_rule(
+                        "write_file",
+                        PermissionRule::new(
+                            "write_file",
+                            None,
+                            PermissionBehavior::Allow,
+                            "accept_edits-default",
+                        ),
+                    )
+                    .build(),
+            )
+            .add_message(Msg::user("first question"))
+            .add_message(Msg::assistant("first answer"))
+            .build();
+        let prefix = checkpoint_payload(&state, "run_completed", 0, false).unwrap();
+
+        seed(
+            &*log,
+            "run-0",
+            vec![
+                raw(
+                    1,
+                    "message/user",
+                    Some("run-0"),
+                    Some("t0"),
+                    &serde_json::json!({ "message": &state.context()[0] }).to_string(),
+                ),
+                raw(
+                    2,
+                    "message/assistant",
+                    Some("run-0"),
+                    Some("t0"),
+                    &serde_json::json!({ "message": &state.context()[1] }).to_string(),
+                ),
+                raw(3, "state/checkpoint", Some("run-0"), Some("t0"), &prefix),
+            ],
+        )
+        .await;
+
+        let projection = crate::journal::JournalProjection::read(&*log)
+            .await
+            .expect("a populated permission context must not break the digest");
+        let restored = projection.restore().unwrap().expect("state");
+        assert_eq!(restored.context().len(), 2);
+    }
+
     /// The next turn opens from a journal whose newest checkpoint is a prefix frame: the writer
     /// never stored the conversation inside it, so the opener has to rebuild it from the facts
     /// before it can resume.
@@ -3104,8 +3200,7 @@ mod tests {
         .to_string();
         let second = Msg::assistant("first answer");
         state.context_mut().push(second.clone());
-        let digest = state_digest(&state).unwrap();
-        let prefix = checkpoint_payload(&state, "run_completed", 0, false, digest).unwrap();
+        let prefix = checkpoint_payload(&state, "run_completed", 0, false).unwrap();
 
         seed(
             &*log,

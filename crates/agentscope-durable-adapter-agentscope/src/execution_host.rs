@@ -24,7 +24,7 @@ use agentscope_core::agent::{
 use agentscope_core::error::{Error, Result};
 use agentscope_core::journal::{
     committed_tool_results, journal_error, realign_tool_results, InvocationRecorder, JournalEvent,
-    JournalEventCodec, JournalEventCodecRegistry,
+    JournalEventCodec, JournalEventCodecRegistry, JournalProjection,
 };
 use agentscope_core::message::{ContentBlock, Msg, MsgRole, TextBlock};
 use agentscope_core::state::AgentState;
@@ -93,7 +93,17 @@ impl AgentScopeExecutionHost {
                     .checkpoint(&thread, committed)
                     .await
                     .map_err(convert)?;
-                let state = checkpoint::decode(&view.checkpoint, &view.metadata.state_version)?;
+                let (mut state, prefix) =
+                    checkpoint::decode_frame(&view.checkpoint, &view.metadata.state_version)?;
+                // A prefix frame left the conversation to the `message/*` facts: splice them
+                // back in through the projection instead of resuming with an empty context.
+                if prefix {
+                    let journal =
+                        crate::BackendThreadJournal::new(Arc::clone(&backend), thread.clone());
+                    if let Some(spliced) = JournalProjection::read(&journal).await?.restore()? {
+                        state = spliced;
+                    }
+                }
                 let iteration = state.cur_iter().max(0) as u32;
                 covered = view.journal_position;
                 (

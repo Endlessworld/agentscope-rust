@@ -57,6 +57,25 @@ pub(crate) fn decode(value: &Value, state_version: &str) -> Result<AgentState> {
     Ok(state)
 }
 
+/// Decodes a committed checkpoint and reports whether it is a prefix frame.
+///
+/// A prefix frame carries no conversation: the caller must splice the `message/*` facts back
+/// in (see `agentscope_core::journal::JournalProjection`). A full frame already carries it.
+pub(crate) fn decode_frame(value: &Value, state_version: &str) -> Result<(AgentState, bool)> {
+    let prefix = context_from_events(value);
+    let snapshot = if prefix {
+        let json = value
+            .get("stateJson")
+            .and_then(Value::as_str)
+            .ok_or_else(|| journal_error("Prefix checkpoint carries no state"))?;
+        serde_json::from_str(json)
+            .map_err(|error| journal_error(format!("Prefix checkpoint state: {error}")))?
+    } else {
+        value.clone()
+    };
+    Ok((decode(&snapshot, state_version)?, prefix))
+}
+
 /// The snapshot a journal batch commits, when the batch carries one.
 ///
 /// The last state-carrying entry wins: it is the newest native state in the batch.
@@ -72,9 +91,23 @@ pub(crate) fn from_batch(events: &[JournalEvent]) -> Result<Option<Value>> {
         let Some(json) = data.get("stateJson").and_then(Value::as_str) else {
             continue;
         };
+        // A prefix frame deliberately leaves `context` out and names the `message/*` facts that
+        // carry it. Keep the payload as written so the flag survives to recovery: decoding it
+        // into a state here would drop both the conversation and the flag.
+        if context_from_events(&data) {
+            snapshot = Some(data.clone());
+            continue;
+        }
         let state = AgentState::from_json_str(json)
             .map_err(|error| journal_error(format!("Cannot decode journaled state: {error}")))?;
         snapshot = Some(encode(&state)?);
     }
     Ok(snapshot)
+}
+
+/// Whether a state payload leaves the conversation to the `message/*` facts.
+fn context_from_events(data: &Value) -> bool {
+    data.get("contextFromEvents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
