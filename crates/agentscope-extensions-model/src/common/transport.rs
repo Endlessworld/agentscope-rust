@@ -49,7 +49,11 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(30),
-            read_timeout: Duration::from_secs(120),
+            // Generous on purpose: a reasoning model may legitimately emit no byte for minutes
+            // while it thinks. A tighter window turned a healthy request into a client-side abort
+            // (a gateway in front of the model logs it as 499 "client closed request") and cost
+            // a retry.
+            read_timeout: Duration::from_secs(300),
             tcp_keepalive: Duration::from_secs(30),
             max_retries: 2,
             initial_backoff: Duration::from_millis(500),

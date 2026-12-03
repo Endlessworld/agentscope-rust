@@ -71,6 +71,20 @@ impl CancelOutcome {
 /// callback is fired for that call. Mirrors Java `TaskRepository#SUPPRESS_COMPLETION_CALLBACK`.
 pub const SUPPRESS_COMPLETION_CALLBACK: &str = "harness.suppressTaskCompletionCallback";
 
+/// What a non-terminal task record says about whether any process is still working on it.
+///
+/// A workspace may be shared by several processes, so "this process holds no handle for it" is
+/// not evidence that the task died: the identity of the owner (and its liveness proof) is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskLiveness {
+    /// Some process — possibly another one — is still running it.
+    Owned,
+    /// No process can finish it any more: the owner is gone.
+    Stranded,
+    /// The repository cannot tell (no ownership metadata, or an unknown task).
+    Unknown,
+}
+
 /// Repository for managing background subagent tasks, scoped by session. All operations are
 /// scoped to a `session_id` so that tasks from different parent sessions are isolated.
 #[async_trait]
@@ -164,11 +178,35 @@ pub trait TaskRepository: Send + Sync {
         }
     }
 
+    /// What a non-terminal record says about its owner, when the repository can tell.
+    ///
+    /// A caller that may resume a task (a follow-up `agent_send` in a fresh process) must not
+    /// drive the same session twice, and a caller that waits must not wait for a task nobody runs.
+    async fn non_terminal_liveness(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        task_id: &str,
+    ) -> TaskLiveness {
+        let _ = (ctx, session_id, task_id);
+        TaskLiveness::Unknown
+    }
+
+    /// Settles the tasks of `session_id` that no live process will ever finish.
+    ///
+    /// A host calls this when it takes over a workspace (a `session/load` in a fresh process), so
+    /// a record left `Running` by a previous process becomes terminal and can be replayed and
+    /// delivered. Returns how many records were settled. The default settles nothing: a
+    /// repository that cannot tell an owner from a stranger must not guess.
+    async fn settle_stranded(&self, ctx: &RuntimeContext, session_id: &str) -> usize {
+        let _ = (ctx, session_id);
+        0
+    }
+
     // ---------------------------------------------------------------------
     // Phase B-3 — push delivery API. Defaults preserve pull-only semantics for
     // in-memory repositories.
     // ---------------------------------------------------------------------
-
     /// Returns terminal-state tasks whose completions have not yet been pushed back.
     async fn find_pending_deliveries(
         &self,

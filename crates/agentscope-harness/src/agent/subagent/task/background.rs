@@ -86,6 +86,16 @@ impl BackgroundTask {
         self.state.condvar.notify_all();
     }
 
+    /// Marks the task cancelled without aborting anything.
+    ///
+    /// Used when the cancellation is detected *while* the run is already unwinding (the remote
+    /// side reported `cancelled`, or the record was cancelled by another owner): the work is
+    /// over, so aborting the handle would only cancel the notification path itself.
+    pub fn mark_cancelled(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.state.condvar.notify_all();
+    }
+
     /// Creates a synthetic task already in a terminal state (reconstructed from a workspace record).
     pub fn from_result(
         task_id: impl Into<String>,

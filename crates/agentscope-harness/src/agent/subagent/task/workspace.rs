@@ -38,8 +38,8 @@ use super::protocol_client::{
 };
 use super::record::TaskRecord;
 use super::repository::{
-    CancelOutcome, TaskCompletion, TaskCompletionCallback, TaskRepository, CANCELLED_RESULT_PREFIX,
-    SUPPRESS_COMPLETION_CALLBACK,
+    CancelOutcome, TaskCompletion, TaskCompletionCallback, TaskLiveness, TaskRepository,
+    CANCELLED_RESULT_PREFIX, SUPPRESS_COMPLETION_CALLBACK,
 };
 use super::spec::TaskRunSpec;
 use super::status::TaskStatus;
@@ -60,6 +60,17 @@ pub const HEARTBEAT_INTERVAL_SECONDS: u64 = 30;
 pub const ORPHAN_TIMEOUT_MINUTES: u64 = 10;
 /// How often (in minutes) the orphan sweeper scans all workspace task records.
 pub const SWEEP_INTERVAL_MINUTES: u64 = 5;
+
+/// How long an instance's liveness file may go unrefreshed before its tasks count as stranded.
+///
+/// Two heartbeat periods plus a margin: a live process refreshes every
+/// [`HEARTBEAT_INTERVAL_SECONDS`], so this tolerates one missed beat without ever mistaking a
+/// healthy owner for a dead one.
+const INSTANCE_LEASE_MILLIS: u64 = (2 * HEARTBEAT_INTERVAL_SECONDS + 30) * 1000;
+
+/// Why a record is settled when its owning process is gone.
+const STRANDED_TASK_MESSAGE: &str =
+    "executor lost: the owning process stopped heartbeating (it exited while the task was running)";
 
 /// How many times one task-map write is retried after a filesystem sharing violation.
 const TASK_WRITE_ATTEMPTS: u32 = 6;
@@ -108,6 +119,14 @@ struct RepoState {
     /// re-hit the store. Purely an optimization: an empty set after a restart only costs one
     /// registry read per domain, never correctness.
     registered_scopes: std::sync::Mutex<BTreeSet<String>>,
+    /// Identity of *this* host process inside the workspace.
+    ///
+    /// A workspace may be shared by several processes, so a task record names the process
+    /// expected to run it; the liveness file of that instance is the only evidence that a
+    /// non-terminal record is stranded rather than simply owned somewhere else.
+    instance_id: String,
+    /// When this process started, in wall-clock milliseconds (carried by the liveness file).
+    instance_started_at: u64,
 }
 
 /// Workspace-backed `TaskRepository` that uses the `Filesystem` trait as the authoritative
@@ -143,6 +162,8 @@ impl WorkspaceTaskRepository {
                 local_contexts: std::sync::Mutex::new(BTreeMap::new()),
                 namespace_factory: None,
                 registered_scopes: std::sync::Mutex::new(BTreeSet::new()),
+                instance_id: uuid::Uuid::new_v4().to_string(),
+                instance_started_at: now_millis(),
             }),
             completion_callback: std::sync::RwLock::new(None),
             transport: Arc::new(AgentProtocolTransport::new()),
@@ -351,6 +372,11 @@ impl TaskRepository for WorkspaceTaskRepository {
             session_id,
         );
         record.status = TaskStatus::Pending;
+        // The record names the process expected to run it, so a later process (or the sweeper)
+        // can tell a task someone is still working on from one nobody owns any more. Announce the
+        // owner first: a record must never point at an instance whose liveness file is missing.
+        record.owner_instance_id = Some(self.state.instance_id.clone());
+        touch_instance(&self.state, &self.state.instance_id.clone()).await;
         // The wake policy travels with the record: a completion detected after a restart must
         // still honour what the caller asked for (#4530).
         record.wake_on_completion = spec.wake_on_completion();
@@ -511,10 +537,19 @@ impl TaskRepository for WorkspaceTaskRepository {
                     .await;
                     Some(Some(r.clone()))
                 }
-                // A cancelled task is already terminal in the workspace; there is nothing to
-                // report back to the parent. (A cancellation observed through the live handle
-                // is handled by the arm above.)
-                Err(e) if e.as_str() == CANCELLED_SENTINEL => None,
+                // A cancellation detected on the poll path (the remote endpoint reported
+                // `cancelled`, or the record was cancelled by another owner) is terminal for the
+                // parent too: staying silent left the parent waiting for a result that would
+                // never arrive, and made such a cancellation discoverable only by polling
+                // `task_output`. The live handle has to agree with the record, or `task_output`
+                // would report a `Failed` task whose error text is the internal sentinel.
+                Err(e) if e.as_str() == CANCELLED_SENTINEL => {
+                    bg2.mark_cancelled();
+                    Some(Some(format!(
+                        "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
+                         produced a result"
+                    )))
+                }
                 Err(e) => {
                     update_record_status(
                         state.fs.as_ref(),
@@ -716,6 +751,79 @@ impl TaskRepository for WorkspaceTaskRepository {
         }
     }
 
+    async fn non_terminal_liveness(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        task_id: &str,
+    ) -> TaskLiveness {
+        if local_task_is_running(&self.state, ctx, session_id, task_id) {
+            return TaskLiveness::Owned;
+        }
+        let path = self.tasks_path(session_id);
+        let map = read_records(self.state.fs.as_ref(), ctx, &path).await;
+        let Some(record) = map.get(task_id) else {
+            return TaskLiveness::Unknown;
+        };
+        if record.status.is_terminal() {
+            return TaskLiveness::Unknown;
+        }
+        match record.owner_instance_id.as_deref() {
+            // A record with no owner (written before ownership was stamped) proves nothing either
+            // way; guessing "stranded" would let a stale reader resume a task someone else runs.
+            None => TaskLiveness::Unknown,
+            Some(owner) => {
+                if instance_alive(&self.state, owner, now_millis()).await {
+                    TaskLiveness::Owned
+                } else {
+                    TaskLiveness::Stranded
+                }
+            }
+        }
+    }
+
+    async fn settle_stranded(&self, ctx: &RuntimeContext, session_id: &str) -> usize {
+        let path = self.tasks_path(session_id);
+        let map = read_records(self.state.fs.as_ref(), ctx, &path).await;
+        let now = now_millis();
+        let mut settled = 0;
+        for (task_id, record) in map {
+            if record.status.is_terminal() || record.is_agent_protocol_transport() {
+                continue;
+            }
+            // Only a record that names an owner with a dead liveness file is evidence of a run
+            // nobody will finish; a legacy record has no owner to judge.
+            let Some(owner) = record.owner_instance_id.clone() else {
+                continue;
+            };
+            if instance_alive(&self.state, &owner, now).await {
+                continue;
+            }
+            if local_task_is_running(&self.state, ctx, session_id, &task_id) {
+                continue;
+            }
+            tracing::warn!(
+                task = %task_id,
+                session = %session_id,
+                owner = %owner,
+                "task owner is gone, settling the record as FAILED"
+            );
+            update_record_status(
+                self.state.fs.as_ref(),
+                ctx,
+                &self.state.parent_agent_id,
+                session_id,
+                &task_id,
+                TaskStatus::Failed,
+                None,
+                Some(STRANDED_TASK_MESSAGE.to_string()),
+            )
+            .await;
+            settled += 1;
+        }
+        settled
+    }
+
     async fn find_pending_deliveries(
         &self,
         ctx: &RuntimeContext,
@@ -870,6 +978,71 @@ impl TaskRepository for WorkspaceTaskRepository {
 
 fn tasks_path(parent_agent_id: &str, session_id: &str) -> String {
     format!("agents/{parent_agent_id}/tasks/{session_id}.json")
+}
+
+// ---------------------------------------------------------------------
+//  Process liveness (owner instances)
+// ---------------------------------------------------------------------
+
+/// What a host process writes so the others can tell whether it still runs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct InstanceRecord {
+    pid: u32,
+    started_at: u64,
+    heartbeat_at: u64,
+}
+
+/// Workspace-relative path of an instance's liveness file.
+fn instance_path(parent_agent_id: &str, instance_id: &str) -> String {
+    format!("agents/{parent_agent_id}/instances/{instance_id}.json")
+}
+
+/// Publishes this instance's liveness and, on `create`, announces it eagerly.
+///
+/// Staged and renamed like the task maps: `Filesystem::write` refuses to overwrite, and a
+/// delete-then-write window would read as "owner gone" to a concurrent sweeper.
+async fn touch_instance(state: &RepoState, instance_id: &str) {
+    let record = InstanceRecord {
+        pid: std::process::id(),
+        started_at: state.instance_started_at,
+        heartbeat_at: now_millis(),
+    };
+    let Ok(json) = serde_json::to_string(&record) else {
+        return;
+    };
+    let ctx = RuntimeContext::default();
+    let path = instance_path(&state.parent_agent_id, instance_id);
+    let sequence = TASK_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = format!("{path}.{}.{sequence}.tmp", std::process::id());
+    if let Err(error) = state.fs.write(&ctx, &staging, &json).await {
+        tracing::debug!(path, %error, "could not stage this instance's liveness file");
+        return;
+    }
+    if let Err(error) = state.fs.move_path(&ctx, &staging, &path).await {
+        let _ = state.fs.delete(&ctx, &staging).await;
+        tracing::debug!(path, %error, "could not publish this instance's liveness file");
+    }
+}
+
+/// Whether `owner` is still running, judged by its liveness file.
+///
+/// A missing or unreadable file means gone: a process that just crashed leaves one behind, but a
+/// lease that stops being refreshed is the only signal the other processes get.
+async fn instance_alive(state: &RepoState, owner: &str, now: u64) -> bool {
+    if owner == state.instance_id {
+        // This process is alive by definition; skipping the read also keeps a task that is about
+        // to be heartbeated from being declared dead between two ticks.
+        return true;
+    }
+    let ctx = RuntimeContext::default();
+    let path = instance_path(&state.parent_agent_id, owner);
+    let Ok(data) = state.fs.read(&ctx, &path, 0, 0).await else {
+        return false;
+    };
+    match serde_json::from_str::<InstanceRecord>(&data.content) {
+        Ok(record) => now.saturating_sub(record.heartbeat_at) <= INSTANCE_LEASE_MILLIS,
+        Err(_) => false,
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1391,6 +1564,18 @@ async fn update_record_status(
 impl Drop for WorkspaceTaskRepository {
     fn drop(&mut self) {
         self.abort_maintenance();
+        // A clean exit must not leave a liveness file behind: another process would count this
+        // instance as alive until the lease expired and refuse to take over its tasks. Best
+        // effort only — a crashed process leaves the file, which is precisely what the lease
+        // exists to detect.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let filesystem = Arc::clone(&self.state.fs);
+        let path = instance_path(&self.state.parent_agent_id, &self.state.instance_id);
+        handle.spawn(async move {
+            let _ = filesystem.delete(&RuntimeContext::default(), &path).await;
+        });
     }
 }
 
@@ -1556,6 +1741,25 @@ async fn poll_remote_until_done(
     }
 }
 
+/// Whether this process currently drives a non-terminal future for the task.
+///
+/// Only an in-memory handle is evidence of *this* process working on it; a record's owner field
+/// says who was expected to, and the owner's liveness file says whether it still can.
+fn local_task_is_running(
+    state: &RepoState,
+    ctx: &RuntimeContext,
+    session_id: &str,
+    task_id: &str,
+) -> bool {
+    let key = local_key(state, ctx, session_id, task_id);
+    state
+        .local_tasks
+        .lock()
+        .unwrap()
+        .get(&key)
+        .is_some_and(|task| !task.is_completed())
+}
+
 /// Whether the workspace record has been flagged for cancellation by `cancel_task`.
 async fn task_cancelled(
     state: &RepoState,
@@ -1617,6 +1821,9 @@ fn pending_confirms_unchanged(
 
 /// Refreshes `last_updated_at` for every live local task that is still running.
 async fn heartbeat_once(state: &RepoState) {
+    // Refresh the liveness file on the same cadence as the tasks it vouches for: other processes
+    // read it to decide whether this one still owns a record.
+    touch_instance(state, &state.instance_id.clone()).await;
     let live: Vec<(String, RuntimeContext, String)> = {
         let tasks = state.local_tasks.lock().unwrap();
         let contexts = state.local_contexts.lock().unwrap();
@@ -1769,6 +1976,114 @@ mod tests {
         map.insert("t1".to_string(), rec);
         write_records(fs.as_ref(), ctx, &path, &map).await;
         path
+    }
+
+    /// Seeds a record that names `owner` as the process expected to run it.
+    async fn seed_owned(
+        fs: &Arc<dyn Filesystem>,
+        ctx: &RuntimeContext,
+        owner: Option<&str>,
+        status: TaskStatus,
+    ) {
+        let path = tasks_path("parent", "sess");
+        let mut rec = TaskRecord::new("t1", "sub1", "parent", "sess");
+        rec.status = status;
+        rec.owner_instance_id = owner.map(str::to_string);
+        let mut map = BTreeMap::new();
+        map.insert("t1".to_string(), rec);
+        write_records(fs.as_ref(), ctx, &path, &map).await;
+    }
+
+    /// Writes the liveness file of an instance last seen at `heartbeat_at`.
+    async fn seed_instance(fs: &Arc<dyn Filesystem>, id: &str, heartbeat_at: u64) {
+        let record = InstanceRecord {
+            pid: 1,
+            started_at: heartbeat_at,
+            heartbeat_at,
+        };
+        fs.write(
+            &RuntimeContext::default(),
+            &instance_path("parent", id),
+            &serde_json::to_string(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_whose_owner_is_gone_is_settled_and_delivered() {
+        let (dir, fs) = temp_fs("stranded_owner");
+        let ctx = RuntimeContext::default();
+        // Fresh record, well inside the old 10-minute heartbeat window, whose owner never wrote a
+        // liveness file: the process that ran it is gone, so waiting cannot help.
+        seed_owned(&fs, &ctx, Some("dead-process"), TaskStatus::Running).await;
+        let repo = WorkspaceTaskRepository::new(Arc::clone(&fs), "parent");
+
+        assert_eq!(repo.settle_stranded(&ctx, "sess").await, 1);
+
+        let map = read_records(fs.as_ref(), &ctx, &tasks_path("parent", "sess")).await;
+        let record = &map["t1"];
+        assert_eq!(record.status, TaskStatus::Failed);
+        assert!(record
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("executor lost"));
+        // Settling only matters if the parent is then told: the delivery feed must carry it.
+        let deliveries = repo.find_pending_deliveries(&ctx, "sess").await;
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].task_id, "t1");
+        assert_eq!(deliveries[0].status, TaskStatus::Failed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_record_owned_by_a_live_process_is_left_alone() {
+        let (dir, fs) = temp_fs("live_owner");
+        let ctx = RuntimeContext::default();
+        seed_instance(&fs, "peer", now_millis()).await;
+        seed_owned(&fs, &ctx, Some("peer"), TaskStatus::Running).await;
+        let repo = WorkspaceTaskRepository::new(Arc::clone(&fs), "parent");
+
+        assert_eq!(
+            repo.non_terminal_liveness(&ctx, "sess", "t1").await,
+            TaskLiveness::Owned
+        );
+        assert_eq!(repo.settle_stranded(&ctx, "sess").await, 0);
+        let map = read_records(fs.as_ref(), &ctx, &tasks_path("parent", "sess")).await;
+        assert_eq!(map["t1"].status, TaskStatus::Running);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_owner_is_stranded_once_its_lease_expires() {
+        let (dir, fs) = temp_fs("quiet_owner");
+        let ctx = RuntimeContext::default();
+        let stale = now_millis().saturating_sub(INSTANCE_LEASE_MILLIS + 60_000);
+        seed_instance(&fs, "peer", stale).await;
+        seed_owned(&fs, &ctx, Some("peer"), TaskStatus::Running).await;
+        let repo = WorkspaceTaskRepository::new(Arc::clone(&fs), "parent");
+
+        assert_eq!(
+            repo.non_terminal_liveness(&ctx, "sess", "t1").await,
+            TaskLiveness::Stranded
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_record_without_an_owner_is_never_settled_by_liveness() {
+        let (dir, fs) = temp_fs("legacy_owner");
+        let ctx = RuntimeContext::default();
+        seed_owned(&fs, &ctx, None, TaskStatus::Running).await;
+        let repo = WorkspaceTaskRepository::new(Arc::clone(&fs), "parent");
+
+        assert_eq!(
+            repo.non_terminal_liveness(&ctx, "sess", "t1").await,
+            TaskLiveness::Unknown
+        );
+        assert_eq!(repo.settle_stranded(&ctx, "sess").await, 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2550,6 +2865,44 @@ mod tests {
         assert_eq!(rec.status, TaskStatus::Cancelled);
         assert!(rec.cancel_requested);
         assert_eq!(transport.cancelled.lock().unwrap().as_slice(), ["t-cancel"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_remote_cancellation_reaches_the_parent_without_a_local_cancel() {
+        // The remote endpoint reported `cancelled`, so nothing here ever requested a cancel: the
+        // live handle never flags one, and the poll path used to answer `None` — no callback, no
+        // delivery, and a parent that kept waiting for a result that could not arrive.
+        let (dir, fs) = temp_fs("remote_self_cancel");
+        let ctx = RuntimeContext::default();
+        let transport = FakeTransport::new(vec![
+            RemoteTaskStatus::new("running", None),
+            RemoteTaskStatus::new("cancelled", None),
+        ]);
+        let repo =
+            WorkspaceTaskRepository::new(fs.clone(), "parent").with_transport(transport.clone());
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        repo.set_completion_callback(Arc::new(move |done| {
+            seen2.lock().unwrap().push(done);
+        }));
+
+        let bg = repo
+            .put_task(&ctx, "t-remote-cancel", "sub1", "sess", remote_spec())
+            .await;
+        assert!(wait_done(&bg, 10_000).await);
+
+        let completions = seen.lock().unwrap();
+        assert_eq!(completions.len(), 1, "{completions:?}");
+        let result = completions[0].result.clone().unwrap_or_default();
+        assert!(result.starts_with(CANCELLED_RESULT_PREFIX), "{result}");
+        drop(completions);
+        // The handle has to agree with the record: reporting `Failed` with the internal sentinel
+        // as the error text is what made a cancellation look like a crash.
+        assert_eq!(bg.get_task_status(), TaskStatus::Cancelled);
+        let rec = read_records(fs.as_ref(), &ctx, &tasks_path("parent", "sess")).await;
+        assert_eq!(rec["t-remote-cancel"].status, TaskStatus::Cancelled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

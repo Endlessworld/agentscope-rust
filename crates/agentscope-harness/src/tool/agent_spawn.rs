@@ -26,7 +26,9 @@ use crate::agent::subagent::manager::DefaultAgentManager;
 use crate::agent::subagent::task::background::BackgroundTask;
 use crate::agent::subagent::task::repository::TaskRepository;
 use crate::agent::subagent::task::spec::TaskRunSpec;
-use crate::agent::subagent::task::{task_session_key_from_runtime, RemoteSubmitContext};
+use crate::agent::subagent::task::{
+    task_session_key_from_runtime, RemoteSubmitContext, TaskLiveness,
+};
 use crate::agent::subagent::{
     SharedModelSlot, SubagentDeclaration, SubagentSessionRepair, ToolkitProviderSlot,
 };
@@ -504,14 +506,43 @@ impl AgentSpawnTool {
         let uuid = uuid::Uuid::new_v4();
         let key = format!("agent:{agent_id}:{uuid}");
         let session_id = format!("sub-{uuid}");
+        self.register_live_at(
+            key.clone(),
+            session_id.clone(),
+            agent_id,
+            label,
+            agent,
+            repair,
+            pins_parent_model,
+        );
+        (key, session_id)
+    }
+
+    /// Registers an agent under an existing `(agent_key, child_session)` pair.
+    ///
+    /// Used by `agent_send` when it revives a subagent whose entry died with the previous
+    /// process: the transcript still carries the original key, so the rebuilt child must take
+    /// that key over instead of minting a new one. A new key would orphan the handle the model
+    /// already copied and fork the subagent's card into two.
+    #[allow(clippy::too_many_arguments)]
+    fn register_live_at(
+        &self,
+        key: String,
+        session_id: String,
+        agent_id: &str,
+        label: Option<&str>,
+        agent: Arc<dyn CallableAgent>,
+        repair: Option<Arc<dyn SubagentSessionRepair>>,
+        pins_parent_model: bool,
+    ) {
         self.live
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
-                key.clone(),
+                key,
                 SpawnedAgent {
                     agent_id: agent_id.to_string(),
-                    session_id: session_id.clone(),
+                    session_id,
                     label: label.map(str::to_string),
                     agent,
                     repair,
@@ -520,7 +551,6 @@ impl AgentSpawnTool {
                     last_used: 0,
                 },
             );
-        (key, session_id)
     }
 
     /// Resolves an `agent_key` from either the explicit key or a `label`.
@@ -591,6 +621,113 @@ impl AgentSpawnTool {
         // eviction may drop.
         live.touch(key);
         Some(out)
+    }
+
+    /// Rebuilds a subagent whose live entry died with a previous process.
+    ///
+    /// The in-memory registry only holds the agents *this* process spawned, so after a restart
+    /// every `agent_key` still present in the transcript resolved to nothing: `agent_send`
+    /// answered "Unknown or expired agent_key" and a cancelled (or otherwise finished) subagent
+    /// was unreachable even though its task record and its own persisted session were intact.
+    ///
+    /// The task record is the surviving source of truth: the child is re-materialised from its
+    /// declaration and registered under the **same** key and child session id, so the card does
+    /// not fork and the child continues the conversation it already had (its session id is
+    /// derived from the declaration + parent session, not minted per spawn).
+    async fn revive(
+        &self,
+        key: &str,
+        ctx: &ToolExecutionContext,
+    ) -> std::result::Result<
+        (
+            String,
+            String,
+            Arc<dyn CallableAgent>,
+            Option<Arc<dyn SubagentSessionRepair>>,
+            bool,
+        ),
+        String,
+    > {
+        let unknown = || {
+            format!(
+                "Error: Unknown or expired agent_key: {key}. Use agent_list to see active \
+                 subagents."
+            )
+        };
+        let Some((key_agent_id, child_session)) = parse_agent_key(key) else {
+            return Err(unknown());
+        };
+        let Some(repo) = self.tasks.clone() else {
+            return Err(unknown());
+        };
+        let session = task_session_key_from_runtime(&ctx.runtime);
+        let lookup = RuntimeContext::default().with_session_id(&session);
+        let Some(record) = repo
+            .list_tasks(&lookup, &session, None)
+            .await
+            .into_iter()
+            .find(|task| task.sub_session_id().as_deref() == Some(child_session.as_str()))
+        else {
+            return Err(unknown());
+        };
+        // The record's role is authoritative: the key only carries what the transcript kept.
+        let agent_id = record.agent_id().to_string();
+        if agent_id != key_agent_id {
+            return Err(format!(
+                "Error: agent_key {key} names '{key_agent_id}' but the recorded task ran \
+                 '{agent_id}'; refusing to revive it under a different role."
+            ));
+        }
+        // Never drive a child session another live process is already running: two processes
+        // writing one transcript would interleave their turns. A record left behind by a process
+        // that died is fair game, which is what makes resuming after a crash work.
+        if !record.get_task_status().is_terminal() {
+            let liveness = repo
+                .non_terminal_liveness(&lookup, &session, record.task_id())
+                .await;
+            if liveness == TaskLiveness::Owned {
+                return Err(format!(
+                    "Error: subagent '{agent_id}' (agent_key {key}) is still running; wait for it \
+                     to finish or cancel it before sending another message."
+                ));
+            }
+        }
+        let declaration = self.manager.get_declaration(&agent_id);
+        let pins_parent_model = declaration
+            .as_ref()
+            .map(|decl| {
+                decl.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .is_none()
+            })
+            .unwrap_or(true);
+        let Some((agent, repair)) = self
+            .manager
+            .create_agent_with_repair_if_present(&agent_id, &ctx_runtime(ctx))
+        else {
+            return Err(format!(
+                "Error: subagent '{agent_id}' (agent_key {key}) has a recorded task but is not \
+                 registered in this process, so it cannot be revived."
+            ));
+        };
+        self.register_live_at(
+            key.to_string(),
+            child_session.clone(),
+            &agent_id,
+            None,
+            Arc::clone(&agent),
+            repair.clone(),
+            pins_parent_model,
+        );
+        // The host must know the child id again: permission prompts and nested progress are
+        // routed by child session, and the previous process' routing died with it.
+        if let Some(hook) = &self.subagent_hook {
+            let parent = self.host_session();
+            hook.on_child_ready(parent.as_deref(), &child_session, &agent);
+        }
+        Ok((agent_id, child_session, agent, repair, pins_parent_model))
     }
 
     /// Marks a child's last run finished, releasing it from the registry's eviction budget.
@@ -1276,13 +1413,50 @@ fn remote_spec(decl: &SubagentDeclaration, agent_id: &str, input: &str) -> TaskR
     }
 }
 
-/// Rebuilds a lightweight RuntimeContext carrying only what tools may see.
+/// Splits an `agent_key` (`agent:<agent_id>:<uuid>`) into its agent id and child session id.
+///
+/// `None` for anything that is not the exact shape [`AgentSpawnTool::register_live`] mints: a
+/// key that cannot be attributed to a child session cannot be revived from its task record.
+fn parse_agent_key(key: &str) -> Option<(&str, String)> {
+    let rest = key.trim().strip_prefix("agent:")?;
+    let (agent_id, uuid) = rest.rsplit_once(':')?;
+    if agent_id.is_empty() {
+        return None;
+    }
+    // The child session id is built from the uuid, so a malformed one names a session that
+    // can never exist: reject it instead of scanning the task list for it.
+    let uuid = uuid::Uuid::parse_str(uuid).ok()?;
+    Some((agent_id, format!("sub-{uuid}")))
+}
+
+/// Rebuilds the RuntimeContext a child factory is materialised under.
+///
+/// The identity fields are lifted out of the runtime map, not just copied along with it:
+/// `RuntimeContext::session_id` reads its own field, and `derive_child_session_id` builds the
+/// child's session id from it. Copying only the map left that derivation falling back to the
+/// bare declaration name, so every child of one declaration shared a single session — a
+/// follow-up turn could then read (and write) another child's transcript.
 fn ctx_runtime(ctx: &ToolExecutionContext) -> agentscope_core::agent::RuntimeContext {
     let mut rt = agentscope_core::agent::RuntimeContext::default();
     for (k, v) in &ctx.runtime {
         rt.metadata.insert(k.clone(), v.clone());
     }
+    if let Some(session_id) = runtime_str(&ctx.runtime, "sessionId") {
+        rt.session_id = Some(session_id.to_string());
+    }
+    if let Some(user_id) = runtime_str(&ctx.runtime, "userId") {
+        rt.user_id = Some(user_id.to_string());
+    }
     rt
+}
+
+/// A non-blank string entry of the tool runtime map.
+fn runtime_str<'a>(runtime: &'a JsonMap, key: &str) -> Option<&'a str> {
+    runtime
+        .get(key)
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 /// Sends a follow-up message to a subagent previously spawned by [`AgentSpawnTool`].
@@ -1341,12 +1515,16 @@ impl Tool for AgentSendTool {
             Ok(k) => k,
             Err(e) => return Ok(ToolResultBlock::error(e)),
         };
-        let Some((agent_id, child_session, agent, repair, pins_parent_model)) =
-            self.spawn.live_agent(&key)
-        else {
-            return Ok(ToolResultBlock::error(format!(
-                "Error: Unknown or expired agent_key: {key}. Use agent_list to see active subagents."
-            )));
+        // A key this process never minted may still be a real subagent: its entry died with the
+        // previous process (or was evicted), while the task record and the child's own persisted
+        // session survived. Rebuild it instead of answering "Unknown or expired agent_key".
+        let resolved = match self.spawn.live_agent(&key) {
+            Some(found) => Ok(found),
+            None => self.spawn.revive(&key, &ctx).await,
+        };
+        let (agent_id, child_session, agent, repair, pins_parent_model) = match resolved {
+            Ok(found) => found,
+            Err(error) => return Ok(ToolResultBlock::error(error)),
         };
         let Some(repo) = self.spawn.task_repository() else {
             return Ok(ToolResultBlock::error(
@@ -2799,6 +2977,206 @@ mod tests {
             text.contains("sub-11111111-2222-3333-4444-555555555555"),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_child_runtime_carries_the_parent_session_and_user_ids() {
+        // Regression: only the JSON map was copied, so `RuntimeContext::session_id()` stayed
+        // `None` and `derive_child_session_id` fell back to the bare declaration name — every
+        // child of one declaration then shared a single session.
+        let mut ctx = ToolExecutionContext::default();
+        ctx.runtime
+            .insert("sessionId".to_string(), serde_json::json!("sess-1"));
+        ctx.runtime
+            .insert("userId".to_string(), serde_json::json!("alice"));
+        let rt = ctx_runtime(&ctx);
+        assert_eq!(rt.session_id(), Some("sess-1"));
+        assert_eq!(rt.user_id(), Some("alice"));
+        // A blank id is "absent", not an empty namespace segment.
+        let mut blank = ToolExecutionContext::default();
+        blank
+            .runtime
+            .insert("sessionId".to_string(), serde_json::json!("  "));
+        assert_eq!(ctx_runtime(&blank).session_id(), None);
+    }
+
+    #[test]
+    fn an_agent_key_is_split_into_its_agent_id_and_child_session() {
+        let key = "agent:general-purpose:8c153eaf-ed6c-4511-ba9e-bc2ede9624da";
+        assert_eq!(
+            parse_agent_key(key),
+            Some((
+                "general-purpose",
+                "sub-8c153eaf-ed6c-4511-ba9e-bc2ede9624da".to_string()
+            ))
+        );
+        // Anything that cannot name a child session must not be looked up at all.
+        assert_eq!(parse_agent_key("general-purpose"), None);
+        assert_eq!(parse_agent_key("agent:general-purpose:not-a-uuid"), None);
+        assert_eq!(
+            parse_agent_key("agent::8c153eaf-ed6c-4511-ba9e-bc2ede9624da"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_send_revives_a_subagent_recorded_by_a_previous_process() {
+        // Regression: the in-memory registry is empty after a restart, so `agent_send` answered
+        // "Unknown or expired agent_key" for every key the transcript still carried — a
+        // cancelled subagent could never be woken again, even though its task record and its
+        // own persisted session were intact.
+        let dir = std::env::temp_dir().join(format!("asr_revive_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs: Arc<dyn crate::filesystem::Filesystem> =
+            Arc::new(crate::filesystem::LocalFilesystem::sandboxed(&dir));
+        let repo = Arc::new(crate::agent::subagent::task::WorkspaceTaskRepository::new(
+            Arc::clone(&fs),
+            "parent",
+        ));
+        const UUID: &str = "8c153eaf-ed6c-4511-ba9e-bc2ede9624da";
+        const CHILD: &str = "sub-8c153eaf-ed6c-4511-ba9e-bc2ede9624da";
+        // What a crashed process leaves behind: a record naming an owner whose liveness file is
+        // gone, and no future in this process driving it. `put_task` would model the wrong thing
+        // (an owner that is alive right here).
+        let mut record =
+            crate::agent::subagent::task::TaskRecord::new("task-1", "researcher", "parent", "sess");
+        record.status = crate::agent::subagent::task::TaskStatus::Running;
+        record.sub_session_id = Some(CHILD.to_string());
+        record.owner_instance_id = Some("crashed-instance".to_string());
+        let mut records = std::collections::BTreeMap::new();
+        records.insert("task-1".to_string(), record);
+        fs.write(
+            &RuntimeContext::default(),
+            "agents/parent/tasks/sess.json",
+            &serde_json::to_string(&records).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let spawn = Arc::new(
+            AgentSpawnTool::new(Arc::new(DefaultAgentManager::new(&[echo_entry()])))
+                .with_task_repository(Arc::clone(&repo) as Arc<dyn TaskRepository>),
+        );
+        assert!(
+            spawn.live_agents().is_empty(),
+            "the fresh process must not know the child yet"
+        );
+        let tool = AgentSendTool::new(Arc::clone(&spawn));
+        let mut tool_ctx = ToolExecutionContext::default();
+        tool_ctx
+            .runtime
+            .insert("sessionId".to_string(), serde_json::json!("sess"));
+        let mut args = JsonMap::new();
+        args.insert(
+            "agent_key".to_string(),
+            serde_json::json!(format!("agent:researcher:{UUID}")),
+        );
+        args.insert("message".to_string(), serde_json::json!("继续"));
+        let text = tool
+            .call(args, tool_ctx)
+            .await
+            .expect("agent_send")
+            .text_content();
+        assert!(text.contains("status: delivered"), "{text}");
+
+        // The rebuilt child took the recorded key over: a new key would orphan the handle the
+        // model already copied and fork the card into two.
+        let live = spawn.live_agents();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_eq!(live[0].0, format!("agent:researcher:{UUID}"));
+        assert_eq!(live[0].2, CHILD);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_send_still_rejects_a_key_no_process_ever_recorded() {
+        let dir = std::env::temp_dir().join(format!("asr_unknown_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs: Arc<dyn crate::filesystem::Filesystem> =
+            Arc::new(crate::filesystem::LocalFilesystem::sandboxed(&dir));
+        let repo: Arc<dyn TaskRepository> = Arc::new(
+            crate::agent::subagent::task::WorkspaceTaskRepository::new(fs, "parent"),
+        );
+        let spawn = Arc::new(
+            AgentSpawnTool::new(Arc::new(DefaultAgentManager::new(&[echo_entry()])))
+                .with_task_repository(repo),
+        );
+        let tool = AgentSendTool::new(spawn);
+        let mut tool_ctx = ToolExecutionContext::default();
+        tool_ctx
+            .runtime
+            .insert("sessionId".to_string(), serde_json::json!("sess"));
+        let mut args = JsonMap::new();
+        args.insert(
+            "agent_key".to_string(),
+            serde_json::json!("agent:researcher:11111111-2222-3333-4444-555555555555"),
+        );
+        args.insert("message".to_string(), serde_json::json!("hi"));
+        let text = tool
+            .call(args, tool_ctx)
+            .await
+            .expect("agent_send")
+            .text_content();
+        assert!(text.contains("Unknown or expired agent_key"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_send_refuses_while_a_live_run_still_owns_the_task() {
+        // Two processes (or two runs) must never drive one child transcript: a non-terminal
+        // record whose owner is alive has to be refused instead of revived underneath it.
+        let dir = std::env::temp_dir().join(format!("asr_live_owner_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs: Arc<dyn crate::filesystem::Filesystem> =
+            Arc::new(crate::filesystem::LocalFilesystem::sandboxed(&dir));
+        let ctx = RuntimeContext::default().with_session_id("sess");
+        let repo = Arc::new(crate::agent::subagent::task::WorkspaceTaskRepository::new(
+            fs, "parent",
+        ));
+        const UUID: &str = "8c153eaf-ed6c-4511-ba9e-bc2ede9624da";
+        const CHILD: &str = "sub-8c153eaf-ed6c-4511-ba9e-bc2ede9624da";
+        let child = tokio::spawn(async {
+            std::future::pending::<()>().await;
+            Ok("never".to_string())
+        });
+        repo.put_task(
+            &ctx,
+            "task-1",
+            "researcher",
+            "sess",
+            TaskRunSpec::Adopted {
+                future: child,
+                child_session: Some(CHILD.to_string()),
+                wake_on_completion: None,
+            },
+        )
+        .await;
+
+        let spawn = Arc::new(
+            AgentSpawnTool::new(Arc::new(DefaultAgentManager::new(&[echo_entry()])))
+                .with_task_repository(Arc::clone(&repo) as Arc<dyn TaskRepository>),
+        );
+        let tool = AgentSendTool::new(spawn);
+        let mut tool_ctx = ToolExecutionContext::default();
+        tool_ctx
+            .runtime
+            .insert("sessionId".to_string(), serde_json::json!("sess"));
+        let mut args = JsonMap::new();
+        args.insert(
+            "agent_key".to_string(),
+            serde_json::json!(format!("agent:researcher:{UUID}")),
+        );
+        args.insert("message".to_string(), serde_json::json!("继续"));
+        let text = tool
+            .call(args, tool_ctx)
+            .await
+            .expect("agent_send")
+            .text_content();
+        assert!(text.contains("still running"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

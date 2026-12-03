@@ -48,6 +48,13 @@ pub struct TaskRecord {
     /// behaviour; the flag travels with the record so a completion detected after a restart
     /// still honours it.
     pub wake_on_completion: Option<bool>,
+    /// Identity of the host process expected to run this task.
+    ///
+    /// A workspace may be shared by several processes, so "this process holds no handle for it"
+    /// proves nothing about whether the task is still alive. The instance id names the owner; its
+    /// liveness file (see the workspace repository) decides whether a non-terminal record is
+    /// stranded. `None` on records written before ownership was stamped.
+    pub owner_instance_id: Option<String>,
 }
 
 impl Default for TaskRecord {
@@ -76,6 +83,7 @@ impl Default for TaskRecord {
             remote_headers: None,
             version: 0,
             wake_on_completion: None,
+            owner_instance_id: None,
         }
     }
 }

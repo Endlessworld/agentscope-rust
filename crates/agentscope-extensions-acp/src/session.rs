@@ -4919,6 +4919,11 @@ impl AcpAgentSession {
 
         let ctx = self.session_context();
         let repo = self.agent.task_repository();
+        // A `session/load` in a fresh process is the moment records left `Running` by a process
+        // that died become actionable: until they are terminal they are neither replayed as
+        // finished nor delivered, so the host would show a subagent that can never report.
+        let session_id: &str = &self.session_id.0;
+        repo.settle_stranded(&ctx, session_id).await;
         let mut notifications = Vec::new();
         let mut owners = vec![self.session_id.to_string()];
         for _ in 0..MAX_REPLAY_DEPTH {

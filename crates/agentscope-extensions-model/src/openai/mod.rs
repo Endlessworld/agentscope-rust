@@ -62,7 +62,10 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Idle timeout for streaming responses: if no bytes arrive for this long the
 /// connection is treated as dead (e.g. the Wi-Fi dropped) so the call errors
 /// out and is retried instead of hanging the agent forever.
-const STREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+///
+/// Five minutes on purpose: a reasoning model can stay silent for a long time before its first
+/// token, and aborting it early only buys a retry (and a 499 in front of a gateway).
+const STREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// TCP keepalive probe interval, so half-open connections are detected.
 const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 

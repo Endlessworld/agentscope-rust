@@ -12,7 +12,8 @@ use agentscope_core::tool::{Tool, ToolExecutionContext, Toolkit};
 use async_trait::async_trait;
 
 use crate::agent::subagent::task::{
-    task_session_key_from_runtime, BackgroundTask, CancelOutcome, TaskRepository, TaskStatus,
+    task_session_key_from_runtime, BackgroundTask, CancelOutcome, TaskLiveness, TaskRepository,
+    TaskStatus,
 };
 
 /// Reply status for "the task is terminal already; nothing changed".
@@ -240,6 +241,22 @@ impl Tool for TaskOutputTool {
         if should_block && !bg.is_completed() {
             let st = bg.get_task_status();
             if st == TaskStatus::Pending || st == TaskStatus::Running {
+                // Waiting only makes sense while some process can still finish the task. A record
+                // whose owner died would otherwise park this call for the whole timeout and then
+                // report a status the caller cannot act on.
+                let liveness = self
+                    .tool
+                    .repo
+                    .non_terminal_liveness(&rc, &session, &task_id)
+                    .await;
+                if liveness == TaskLiveness::Stranded {
+                    return Ok(ToolResultBlock::text(format!(
+                        "{}\n\nNo process is running this task any more: its owner exited \
+                         without finishing it. Use agent_send with the agent_key to resume the \
+                         subagent from its recorded context.",
+                        format_task_detail(&bg)
+                    )));
+                }
                 // `wait_for_completion` parks the calling thread on a condvar; run it on the
                 // blocking pool so this async tool does not starve a runtime worker (and, on a
                 // current-thread runtime, does not deadlock against the task it is waiting for).

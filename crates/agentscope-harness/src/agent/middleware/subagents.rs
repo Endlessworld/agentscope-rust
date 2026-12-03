@@ -185,15 +185,28 @@ impl Middleware for SubagentsMiddleware {
     ) -> agentscope_core::middleware::EventStream {
         let exposed = take_subagent_exposed_events(&self.exposure_sink);
         let entries = self.entries.lock().unwrap().clone();
-        if entries.is_empty() {
-            return prepend_events(exposed, next(input));
-        }
         let session = task_session_key(ctx);
         let repo = Arc::clone(&self.task_repository);
         let rc = ctx.clone();
         let sid = session;
         let fut = async move {
             let pending = repo.find_pending_deliveries(&rc, &sid).await;
+            if entries.is_empty() {
+                // No registered subagents, but a terminal background task may still be waiting
+                // (a run left over by a previous process, a remote task, ...). Returning early
+                // here skipped the delivery entirely, so the parent never learned the result it
+                // was owed — including a cancellation it has to be able to react to.
+                if pending.is_empty() {
+                    return prepend_events(exposed, next(input));
+                }
+                let mut rebuilt = input.messages;
+                rebuilt.push(build_delivery_reminder(&pending));
+                let downstream = next(ReasoningInput::new(rebuilt, input.tools, input.options));
+                return prepend_events(
+                    exposed,
+                    deliver_after_completion(downstream, repo, rc, sid, pending),
+                );
+            }
             let delivery_msg = if pending.is_empty() {
                 None
             } else {

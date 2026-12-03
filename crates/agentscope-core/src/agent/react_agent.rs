@@ -1047,6 +1047,11 @@ impl ReActAgent {
         // without this the shutdown drain sees zero active requests, exits immediately, and
         // leaves a writer lease and an open turn behind.
         let shutdown_guard = ExecutionGuard::acquire().ok();
+        // A NUL anywhere in the conversation refuses the whole durable commit (the record format
+        // cannot store it) and the journal makes that failure sticky, so one pasted byte would end
+        // the session. Tool results are cleaned where they are bound; input text arrives from
+        // clients, so it is cleaned here, before it can become a fact.
+        let messages = sanitize_nul_in_messages(messages);
         let input = AgentInput::new(messages);
         let mut ctx = self.new_context(&input);
         // Layer the per-run services on top of the build-time ones: assigning would silently
@@ -5453,6 +5458,20 @@ fn confirm_call_with_decision(call: &ToolUseBlock, decision: &PermissionDecision
 /// agent state would always observe `RUNNING` (Java #2745).
 fn bind_result(call: &ToolUseBlock, rb: ToolResultBlock) -> ToolResultBlock {
     let state = rb.final_state();
+    let mut rb = rb;
+    let replaced = strip_nul_from_result(&mut rb);
+    if replaced > 0 {
+        // A tool result is where arbitrary bytes enter the conversation: `read_file` past the
+        // binary sniff, a sandboxed command printing a NUL, an MCP server echoing a payload. The
+        // durable record format refuses `U+0000` and the journal makes that failure sticky, so a
+        // single byte would stall the whole session. Replace it here, once, for every tool.
+        tracing::warn!(
+            tool = %call.name,
+            call = %call.id,
+            replaced,
+            "tool result contained U+0000; replaced it so the session record stays storable"
+        );
+    }
     ToolResultBlock {
         id: Some(call.id.clone()),
         name: Some(call.name.clone()),
@@ -5460,6 +5479,99 @@ fn bind_result(call: &ToolUseBlock, rb: ToolResultBlock) -> ToolResultBlock {
         metadata: rb.metadata,
         state,
     }
+}
+
+/// Replaces `U+0000` in the persistence-visible fields of a tool result.
+///
+/// Mirrors what `shell_execute_tool` already does for command output: the durable record format
+/// cannot store a NUL (PostgreSQL `jsonb` refuses it), and a record that one store accepts and
+/// another refuses would turn the choice of store into data loss. The store keeps refusing — this
+/// only stops a result from producing one in the first place. Returns how many bytes were
+/// replaced so the caller can log it.
+fn strip_nul_from_result(result: &mut ToolResultBlock) -> usize {
+    let mut replaced = 0;
+    for block in &mut result.output {
+        replaced += strip_nul_from_block(block);
+    }
+    for value in result.metadata.values_mut() {
+        replaced += strip_nul_from_json(value);
+    }
+    replaced
+}
+
+/// Replaces `U+0000` in the text of every input message.
+///
+/// Input text is the other way a NUL can enter the conversation (a client echoing a binary
+/// payload, a replayed transcript). The durable record format refuses it and a refused commit is
+/// sticky, so it is cleaned at run entry, before it can become a fact.
+fn sanitize_nul_in_messages(mut messages: Vec<Msg>) -> Vec<Msg> {
+    let mut replaced = 0;
+    for message in &mut messages {
+        for block in message.content_mut() {
+            replaced += strip_nul_from_block(block);
+        }
+    }
+    if replaced > 0 {
+        tracing::warn!(
+            replaced,
+            "input text contained U+0000; replaced it so the session record stays storable"
+        );
+    }
+    messages
+}
+
+fn strip_nul_from_block(block: &mut ContentBlock) -> usize {
+    match block {
+        ContentBlock::Text(b) => strip_nul_in(&mut b.text),
+        ContentBlock::Thinking(b) => strip_nul_in(&mut b.thinking),
+        ContentBlock::Hint(b) => {
+            let hint = b.hint.as_mut().map(strip_nul_in).unwrap_or(0);
+            hint + b.source.as_mut().map(strip_nul_in).unwrap_or(0)
+        }
+        ContentBlock::ToolUse(b) => {
+            let mut replaced = 0;
+            for value in b.input.values_mut() {
+                replaced += strip_nul_from_json(value);
+            }
+            for value in b.metadata.values_mut() {
+                replaced += strip_nul_from_json(value);
+            }
+            if let Some(content) = b.content.as_mut() {
+                replaced += strip_nul_in(content);
+            }
+            replaced
+        }
+        // A nested result cannot normally appear in an output, but the same rule has to hold if
+        // one does.
+        ContentBlock::ToolResult(b) => strip_nul_from_result(b),
+        ContentBlock::Data(b) => b.name.as_mut().map(strip_nul_in).unwrap_or(0),
+        ContentBlock::Document(b) => {
+            let name = b.name.as_mut().map(strip_nul_in).unwrap_or(0);
+            name + b.mime_type.as_mut().map(strip_nul_in).unwrap_or(0)
+        }
+        // Image/audio/video payloads are base64 or URLs: no NUL can be stored there, and
+        // rewriting them would corrupt the bytes.
+        ContentBlock::Image(_) | ContentBlock::Audio(_) | ContentBlock::Video(_) => 0,
+    }
+}
+
+fn strip_nul_from_json(value: &mut serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => strip_nul_in(text),
+        serde_json::Value::Array(items) => items.iter_mut().map(strip_nul_from_json).sum(),
+        serde_json::Value::Object(fields) => fields.values_mut().map(strip_nul_from_json).sum(),
+        _ => 0,
+    }
+}
+
+/// Replaces `U+0000` with `U+FFFD`, reporting how many bytes changed.
+fn strip_nul_in(text: &mut String) -> usize {
+    if !text.contains('\0') {
+        return 0;
+    }
+    let replaced = text.matches('\0').count();
+    *text = text.replace('\0', "\u{FFFD}");
+    replaced
 }
 
 /// Drops metadata that exists only for the event stream before a result is archived.
@@ -12490,6 +12602,36 @@ mod tests {
         fn model_name(&self) -> &str {
             "always-empty"
         }
+    }
+
+    #[test]
+    fn a_tool_result_with_a_nul_byte_is_made_storable() {
+        // A NUL can arrive from a file read past the binary sniff, a sandboxed command, or an MCP
+        // payload. The durable format refuses it and the journal makes that failure sticky, so the
+        // refusal used to end the session: the result is the place it stops.
+        let call = ToolUseBlock::new("c1", "read_file", crate::message::JsonMap::new());
+        let mut block = ToolResultBlock::text("bin\0ary\0");
+        block.metadata.insert(
+            "nested".to_string(),
+            serde_json::json!({"items": ["a\u{0}b"]}),
+        );
+
+        let bound = bind_result(&call, block);
+
+        let text = bound
+            .output
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .expect("a text block");
+        assert_eq!(text, "bin\u{FFFD}ary\u{FFFD}");
+        let persisted = serde_json::to_string(&bound).unwrap();
+        assert!(
+            !persisted.contains('\0'),
+            "nothing may reach the record with a NUL: {persisted}"
+        );
     }
 
     #[tokio::test]
