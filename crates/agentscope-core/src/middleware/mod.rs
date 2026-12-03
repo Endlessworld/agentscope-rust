@@ -24,6 +24,7 @@ use crate::message::{JsonMap, Msg, MsgRole};
 pub mod active_points;
 pub mod final_answer_filter;
 pub mod input;
+pub mod input_dedup;
 pub mod middleware;
 pub mod repeated_failure_guard;
 pub mod task_context_projection;
@@ -34,6 +35,7 @@ pub use input::{
     ActingInput, ActingResultsHandle, ActingResultsSnapshot, AgentInput, EventStream,
     ModelCallInput, ReasoningInput,
 };
+pub use input_dedup::{dedup_input, InputDedupMiddleware, INPUT_DEDUP_ORDER};
 pub use middleware::{ExtensionPoint, Middleware, MiddlewareChain, Next, PointParticipants};
 pub use repeated_failure_guard::{RepeatedFailureGuard, METADATA_REMINDER_KIND, REMINDER_KIND};
 pub use task_context_projection::{

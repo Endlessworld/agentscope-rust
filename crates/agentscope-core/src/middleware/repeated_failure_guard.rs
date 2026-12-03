@@ -212,7 +212,7 @@ impl Middleware for RepeatedFailureGuard {
         &self,
         ctx: &RuntimeContext,
         _state: &mut crate::state::AgentState,
-        _input_messages: &[Msg],
+        _input_messages: &mut Vec<Msg>,
     ) {
         // A new user turn resets the reminders and the pending count, but keeps the position
         // watermarks: the failures still in the history were already counted (and reported) by
@@ -481,7 +481,11 @@ mod tests {
 
         // The next user turn starts from the same history: those failures were already
         // reported, so the guard must not count (or remind about) them again.
-        guard.on_agent_state_ready(&ctx, &mut crate::state::AgentState::default(), &[]);
+        guard.on_agent_state_ready(
+            &ctx,
+            &mut crate::state::AgentState::default(),
+            &mut Vec::new(),
+        );
         messages.push(Msg::user("continue"));
         assert_eq!(
             observe_with(&guard, &ctx, messages.clone()).len(),

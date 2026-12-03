@@ -7,7 +7,7 @@ use super::usage::ChatUsage;
 use super::JsonMap;
 
 /// The role of a message participant in agent conversations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MsgRole {
     User,
     Assistant,

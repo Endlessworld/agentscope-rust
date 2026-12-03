@@ -2073,7 +2073,7 @@ async fn run_agent_loop(
     // persisted (session bootstrapping, state-driven decisions, per-session audit).
     // Mirrors Java `ReActAgent.beforeAgentExecution`.
     core.middleware_chain
-        .notify_agent_state_ready(ctx, &mut state, &messages);
+        .notify_agent_state_ready(ctx, &mut state, &mut messages);
 
     // Mirrors Java `doCallInner`: when the previous turn left unresolved tool calls,
     // decide how to proceed *before* appending the new input. Three of Java's four
@@ -8069,7 +8069,7 @@ mod tests {
             &self,
             _ctx: &crate::agent::RuntimeContext,
             state: &mut crate::state::AgentState,
-            input_messages: &[Msg],
+            input_messages: &mut Vec<Msg>,
         ) {
             let session = state.session_id().to_string();
             self.calls.lock().unwrap().push((
@@ -8101,7 +8101,7 @@ mod tests {
             &self,
             ctx: &crate::agent::RuntimeContext,
             _state: &mut crate::state::AgentState,
-            _input_messages: &[Msg],
+            _input_messages: &mut Vec<Msg>,
         ) {
             self.seen
                 .lock()

@@ -134,13 +134,16 @@ pub trait Middleware: Send + Sync {
     /// session bootstrapping, state-driven decisions and per-session auditing.
     ///
     /// A pure notification (no `next` delegation): it may mutate `state`, but a
-    /// panic/exception propagates to the caller unchanged. Mirrors Java
+    /// panic/exception propagates to the caller unchanged. It may also rewrite the
+    /// call's input in place — the messages handed to the agent for this call only;
+    /// the frozen system prompt and the restored history are not in this list (see
+    /// [`super::input_dedup::InputDedupMiddleware`]). Mirrors Java
     /// `MiddlewareBase.onAgentStateReady`; the default is a no-op.
     fn on_agent_state_ready(
         &self,
         _ctx: &RuntimeContext,
         _state: &mut crate::state::AgentState,
-        _input_messages: &[crate::message::Msg],
+        _input_messages: &mut Vec<crate::message::Msg>,
     ) {
     }
 
@@ -312,11 +315,14 @@ impl MiddlewareChain {
     /// A middleware's panic propagates unchanged and the remaining participants are
     /// not invoked (Java: "a consumer exception propagates ... and the remaining
     /// consumers are not invoked").
+    ///
+    /// `input_messages` is the call's input only; a middleware may replace its
+    /// contents in place so the later participants and the agent observe the rewrite.
     pub fn notify_agent_state_ready(
         &self,
         ctx: &RuntimeContext,
         state: &mut crate::state::AgentState,
-        input_messages: &[crate::message::Msg],
+        input_messages: &mut Vec<crate::message::Msg>,
     ) {
         for mw in self.participants(ExtensionPoint::OnAgentStateReady) {
             mw.on_agent_state_ready(ctx, state, input_messages);

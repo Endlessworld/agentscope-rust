@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agentscope_core::agent::Extensions;
+use agentscope_core::middleware::dedup_input;
 use agentscope_core::tool::{ToolMergeMode, ToolRequestConfig, TOOL_REQUEST_CONFIG_CONTEXT_KEY};
 use agentscope_core::{Agent, AgentEvent, EventCategory, Msg, RuntimeContext, StreamOptions};
 use futures::stream::{self, StreamExt};
@@ -245,13 +246,19 @@ impl AguiAgentAdapter {
 
         // 1. Convert messages (including official resume entries).
         let interrupts = resume_interrupts(&effective_runtime_context);
-        let msgs = match self
+        let mut msgs = match self
             .message_converter
             .to_input_msg_list_with_interrupts(input, &interrupts)
         {
             Ok(msgs) => msgs,
             Err(error) => return self.failed_run(input, &error.to_string(), true),
         };
+        // A front end resends the whole conversation on every run, so hand the agent only the
+        // part its own conversation does not hold yet (mirrors the Java
+        // `InputMessageDeduplicationMiddleware`, which the host registers on the agent builder).
+        // The agent's conversation is read-only here; an agent that keeps no conversation has
+        // none and the input is left alone.
+        dedup_input(&mut msgs, self.agent.agent_state().context());
 
         // 2. Build the run-scoped tool view. It travels as a runtime-context extension, so the
         // shared toolkit is never mutated and concurrent runs each keep their own tool visibility.
