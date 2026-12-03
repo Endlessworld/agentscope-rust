@@ -284,6 +284,51 @@ impl ContextPipeline {
         options: GenerateOptions,
         task_state: Option<&TaskContextState>,
     ) -> crate::Result<PrepareOutcome> {
+        self.compile(model, request, messages, tools, options, task_state, true)
+            .await
+    }
+
+    /// Compiles a request that already went through overflow compaction, without judging it
+    /// against the local budget again.
+    ///
+    /// The window is a preset, not a measurement: an unknown model keeps the default window,
+    /// so a compacted conversation that still estimates above it is sent anyway and the
+    /// provider decides. A genuine overflow comes back as a context-length rejection, which
+    /// the model-call path already turns into one forced compaction and retry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_best_effort(
+        &self,
+        model: Arc<dyn Model>,
+        request: ContextRequest,
+        messages: Vec<Msg>,
+        tools: Vec<ToolSchema>,
+        options: GenerateOptions,
+        task_state: Option<&TaskContextState>,
+    ) -> crate::Result<PreparedRequest> {
+        match self
+            .compile(model, request, messages, tools, options, task_state, false)
+            .await?
+        {
+            PrepareOutcome::Prepared(prepared) => Ok(prepared),
+            // `enforce_budget == false` never refuses a reasoning request.
+            PrepareOutcome::BudgetExceeded(overflow) => Err(overflow.into_error()),
+        }
+    }
+
+    /// The single compiler body. `enforce_budget` decides whether an over-budget reasoning
+    /// request is refused or compiled best effort (the compiled request is what the caller
+    /// then sends, after compaction already ran).
+    #[allow(clippy::too_many_arguments)]
+    async fn compile(
+        &self,
+        model: Arc<dyn Model>,
+        request: ContextRequest,
+        messages: Vec<Msg>,
+        tools: Vec<ToolSchema>,
+        options: GenerateOptions,
+        task_state: Option<&TaskContextState>,
+        enforce_budget: bool,
+    ) -> crate::Result<PrepareOutcome> {
         agentscope_core::diag::mark("context:enter");
         let purpose = request.purpose;
         let task_revision = task_state.map(|state| state.revision()).unwrap_or(0);
@@ -470,7 +515,7 @@ impl ContextPipeline {
             return Err(crate::Error::Agent(error));
         }
         if estimate.tokens > limit {
-            if purpose == ContextPurpose::Reasoning {
+            if purpose == ContextPurpose::Reasoning && enforce_budget {
                 validation = "budget_exceeded".to_string();
                 let manifest = self.manifest(
                     &request,
@@ -518,16 +563,31 @@ impl ContextPipeline {
                     "model input exceeds the local budget; conversation compaction is required"
                 );
                 return Ok(PrepareOutcome::BudgetExceeded(overflow));
+            } else if purpose == ContextPurpose::Reasoning {
+                // Best effort after compaction. The window is a preset (an unknown model keeps
+                // the default window), so a compacted conversation that still estimates above
+                // it is sent anyway and the provider decides: a real overflow comes back as a
+                // context-length rejection, which already triggers one forced compaction and
+                // one retry. Refusing here would turn a guess into a terminal agent error.
+                validation = "budget_exceeded_best_effort".to_string();
+                tracing::warn!(
+                    model = %model.model_name(),
+                    estimated = estimate.tokens,
+                    local_estimated = local_estimate.tokens,
+                    limit,
+                    "sending a compacted request above the local budget; the provider decides"
+                );
+            } else {
+                // A summary call has no conversation to compact. Send the best-effort,
+                // truncated request rather than failing the compaction it is serving.
+                validation = "budget_exceeded_truncated".to_string();
+                tracing::warn!(
+                    model = %model.model_name(),
+                    estimated = estimate.tokens,
+                    limit,
+                    "auxiliary request remains above the local budget after truncation; sending best effort"
+                );
             }
-            // A summary call has no conversation to compact. Send the best-effort,
-            // truncated request rather than failing the compaction it is serving.
-            validation = "budget_exceeded_truncated".to_string();
-            tracing::warn!(
-                model = %model.model_name(),
-                estimated = estimate.tokens,
-                limit,
-                "auxiliary request remains above the local budget after truncation; sending best effort"
-            );
         }
 
         let manifest = self.manifest(

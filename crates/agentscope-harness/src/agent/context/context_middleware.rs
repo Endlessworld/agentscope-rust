@@ -478,6 +478,10 @@ impl Middleware for ContextMiddleware {
             };
 
             let mut last_info = overflow_info;
+            // The most recent successfully compacted conversation. If even the shortest form
+            // still exceeds the preset window, it is sent best effort instead of failing the
+            // turn: the preset may be narrower than the provider's real limit.
+            let mut last_compacted: Option<Vec<Msg>> = None;
             // Compact until the request fits, the strategy declines, or a pass stops shrinking
             // the conversation. A single pass keeps the configured tail, so a history whose tail
             // is still oversized needs another pass over the shortened history; repeating a pass
@@ -523,6 +527,7 @@ impl Middleware for ContextMiddleware {
                 };
                 let retry_call_id = retry_request.call_id.clone();
                 let retried = compacted.messages.clone();
+                last_compacted = Some(retried.clone());
                 match pipeline
                     .prepare_with_task_outcome(
                         Arc::clone(&model),
@@ -582,6 +587,67 @@ impl Middleware for ContextMiddleware {
                     summary_only = true;
                 }
                 planned = compacted.messages;
+            }
+
+            // Compaction ran and produced a shorter conversation, but the preset window still
+            // says it does not fit. The preset is a guess (an unknown model keeps the default
+            // window), so the compacted request is sent best effort and the provider decides.
+            // A genuine overflow returns as a context-length rejection, which already triggers
+            // one forced compaction and one retry.
+            if let Some(compacted) = last_compacted {
+                tracing::warn!(
+                    agent = %agent_id,
+                    session = %session_id,
+                    estimated = last_info.estimated,
+                    limit = last_info.limit,
+                    "sending the compacted conversation above the preset budget; the provider decides"
+                );
+                let retry_request = ContextRequest {
+                    call_id: uuid::Uuid::new_v4().to_string(),
+                    ..request.clone()
+                };
+                let retry_call_id = retry_request.call_id.clone();
+                return match pipeline
+                    .prepare_best_effort(
+                        Arc::clone(&model),
+                        retry_request,
+                        compacted,
+                        tools,
+                        options,
+                        task_state.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(prepared) => {
+                        // `status` stays the two-valued build outcome; the manifest carries
+                        // why the request was sent anyway (`budget_exceeded_best_effort`).
+                        emit(build_event(
+                            &agent_id,
+                            &retry_call_id,
+                            request.purpose,
+                            "passed",
+                            Some(&prepared.manifest),
+                            None,
+                        ));
+                        next(ModelCallInput::new(
+                            prepared.messages,
+                            prepared.tools,
+                            prepared.options,
+                            with_context_length_retry(model, retry.as_ref()),
+                        ))
+                    }
+                    Err(error) => {
+                        emit(build_event(
+                            &agent_id,
+                            &retry_call_id,
+                            request.purpose,
+                            "failed",
+                            None,
+                            Some("ContextError"),
+                        ));
+                        Box::pin(futures::stream::once(async move { Err(error) })) as EventStream
+                    }
+                };
             }
 
             tracing::warn!(
@@ -1434,5 +1500,61 @@ mod tests {
             }
         }
         assert_eq!(compactions, 1, "one forced compaction, announced once");
+    }
+
+    #[tokio::test]
+    async fn a_compacted_conversation_above_the_preset_window_is_sent_anyway() {
+        // The window is a preset, not a measurement: this one (10 tokens) cannot even hold the
+        // compaction summary. Compaction still runs, and when even the shortest form does not
+        // fit the compacted request is sent best effort instead of failing the turn: the
+        // provider decides, and a real overflow comes back as a context-length rejection.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let model: Arc<dyn Model> = Arc::new(StubModel {
+            window: 10,
+            seen: Arc::clone(&seen),
+        });
+        let history = vec![
+            Msg::user(format!("turn 0: {}", "x".repeat(400))),
+            Msg::user(format!("turn 1: {}", "x".repeat(400))),
+        ];
+        let (delta_tx, mut delta_rx) = futures::channel::mpsc::unbounded();
+        let ctx = RuntimeContext {
+            delta_tx: Some(delta_tx),
+            ..RuntimeContext::new()
+                .with_user_id("alice")
+                .with_session_id("s1")
+                .with_agent_id("agent")
+        };
+
+        let middleware = ContextMiddleware::new(pipeline(false)).with_overflow_compaction(
+            Arc::new(ConversationCompactor::new(None)),
+            CompactionConfig::builder().keep_messages(0).build(),
+        );
+        let events = run_with_ctx(middleware, model, history, ctx).await;
+        assert!(events.iter().all(|event| event.is_ok()), "{events:?}");
+
+        // The model was called with the compacted history, not the oversized original.
+        let rendered = seen.lock().unwrap().join("\n");
+        assert!(rendered.contains("summary unavailable"), "{rendered}");
+        assert!(!rendered.contains("turn 0:"), "{rendered}");
+
+        let mut validations = Vec::new();
+        while let Ok(Some(item)) = delta_rx.try_next() {
+            let event = item.expect("ok event");
+            let fields = &event.data().fields;
+            if fields.get("kind").and_then(|v| v.as_str()) == Some(BUILD_EVENT_NAME) {
+                validations.push(
+                    fields["context_manifest"]["validation"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+        }
+        assert_eq!(
+            validations.last().map(String::as_str),
+            Some("budget_exceeded_best_effort"),
+            "{validations:?}"
+        );
     }
 }
