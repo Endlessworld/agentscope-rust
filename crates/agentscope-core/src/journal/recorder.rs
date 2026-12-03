@@ -440,7 +440,13 @@ struct RecorderState {
     previous_state: Option<u64>,
     previous_sections: CheckpointFields,
     previous_messages: Vec<MessageFingerprint>,
-    recorded_messages: HashSet<String>,
+    /// Committed message facts by id, with the fingerprint of the content that was committed.
+    ///
+    /// Keyed by id alone, a message rewritten under the same id (a turn end stamps the reply's
+    /// generate reason, a middleware finalises its text) looked "already recorded" and kept its
+    /// stale fact — while the next prefix checkpoint hashed the *live* conversation, which the
+    /// journal could then no longer rebuild.
+    recorded_messages: HashMap<String, MessageFingerprint>,
     input_messages: HashSet<String>,
 }
 
@@ -951,15 +957,14 @@ impl InvocationRecorder {
                     Some(state) => message_json(state)?,
                     None => Vec::new(),
                 };
-                let recorded_messages: HashSet<String> = restored
-                    .map(|state| {
-                        state
-                            .context
-                            .iter()
-                            .map(|message| message.id.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let recorded_messages: HashMap<String, MessageFingerprint> = match &restored {
+                    Some(state) => message_json(state)?
+                        .into_iter()
+                        .zip(state.context.iter())
+                        .map(|(fingerprint, message)| (message.id.clone(), fingerprint))
+                        .collect(),
+                    None => HashMap::new(),
+                };
                 return Ok((
                     initial,
                     durable_seq,
@@ -1041,9 +1046,10 @@ impl InvocationRecorder {
                 Some(state) => message_json(&state)?,
                 None => Vec::new(),
             };
-            let mut recorded_messages = HashSet::new();
+            let mut recorded_messages = HashMap::new();
             for message in transcript.messages {
-                recorded_messages.insert(message.id);
+                let fingerprint = message_fingerprint(&message)?;
+                recorded_messages.insert(message.id, fingerprint);
             }
             replay_ms = started.elapsed().as_millis() as u64;
             tracing::info!(
@@ -1215,7 +1221,7 @@ impl InvocationRecorder {
 
     /// Message ids already present in the committed transcript.
     pub fn accepted_message_ids(&self) -> HashSet<String> {
-        self.lock().recorded_messages.clone()
+        self.lock().recorded_messages.keys().cloned().collect()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RecorderState> {
@@ -1757,7 +1763,10 @@ impl InvocationRecorder {
                 && state
                     .context
                     .iter()
-                    .all(|message| guard.recorded_messages.contains(&message.id));
+                    .zip(messages.iter())
+                    .all(|(message, fingerprint)| {
+                        guard.recorded_messages.get(&message.id) == Some(fingerprint)
+                    });
             // An unchanged state still needs a checkpoint when one is due: a capture that
             // updated `previous_state` while deferring the checkpoint left the durable one
             // stale, so skipping here would keep the stale one forever.
@@ -1778,7 +1787,14 @@ impl InvocationRecorder {
             let durable_seq = guard.durable_seq;
             let mut fresh = Vec::new();
             for (index, message) in state.context.iter().enumerate() {
-                if guard.recorded_messages.insert(message.id.clone()) {
+                // Compare fingerprints, not ids: a message rewritten under the same id has to
+                // re-commit its fact, or the transcript keeps the old content.
+                let fingerprint = messages[index];
+                if guard
+                    .recorded_messages
+                    .insert(message.id.clone(), fingerprint)
+                    != Some(fingerprint)
+                {
                     let applied = guard.input_messages.contains(&message.id);
                     // Record the index, not a clone: a tool result can be tens of kilobytes, and
                     // `state` is borrowed for the whole capture, so the message can be read after
@@ -2300,15 +2316,14 @@ fn pending_tool_use_ids(state: &AgentState) -> BTreeSet<String> {
 }
 
 fn message_json(state: &AgentState) -> crate::error::Result<Vec<MessageFingerprint>> {
-    state
-        .context
-        .iter()
-        .map(|message| {
-            let mut sink = HashingSink::default();
-            serde_json::to_writer(&mut sink, message).map_err(crate::error::Error::from)?;
-            Ok(sink.finish())
-        })
-        .collect()
+    state.context.iter().map(message_fingerprint).collect()
+}
+
+/// Fingerprint of one message, for "is this still the same message?" comparisons.
+fn message_fingerprint(message: &Msg) -> crate::error::Result<MessageFingerprint> {
+    let mut sink = HashingSink::default();
+    serde_json::to_writer(&mut sink, message).map_err(crate::error::Error::from)?;
+    Ok(sink.finish())
 }
 
 /// The hash a checkpoint records for its state.
@@ -3450,6 +3465,53 @@ mod tests {
         // The fold through the journal must reach the same state, escaped payload and all.
         let projection = JournalProjection::read(&*log).await.unwrap();
         assert_eq!(projection.restore().unwrap().expect("restored"), state);
+        recorder.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_prefix_checkpoint_survives_a_message_rewritten_under_the_same_id() {
+        // Regression: "already recorded" was decided by message id alone, so a reply rewritten
+        // under the same id (a turn end stamps its generate reason) kept its stale fact. The
+        // next prefix checkpoint then hashed the *live* conversation, which the journal could
+        // no longer rebuild — every later open failed with
+        // "checkpoint state digest ... does not match the state rebuilt from the journal".
+        let (log, _storage) = journal().await;
+        let recorder = InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+            .await
+            .unwrap();
+        let user = Msg::user("question");
+        let reply = Msg::assistant("draft");
+        let reply_id = reply.id.clone();
+        let mut state = crate::state::AgentState::builder()
+            .session_id("s1")
+            .add_message(user.clone())
+            .add_message(reply)
+            .build();
+        recorder.capture_state(&state, "run_completed").unwrap();
+        recorder.flush().await.unwrap();
+
+        // Same id, new content: exactly what a turn end does to the final reply.
+        let mut rewritten = Msg::assistant("final");
+        rewritten.id = reply_id;
+        state.context = vec![user, rewritten].into();
+        recorder.capture_state(&state, "run_completed").unwrap();
+        recorder.flush().await.unwrap();
+
+        let types = event_types(&*log).await;
+        assert_eq!(
+            types.iter().filter(|t| *t == "message/assistant").count(),
+            2,
+            "a rewritten message must re-commit its fact: {types:?}"
+        );
+
+        let projection = JournalProjection::read(&*log)
+            .await
+            .expect("a rewritten message must not break the checkpoint digest");
+        let restored = projection.restore().unwrap().expect("state");
+        assert_eq!(
+            restored.context().last().map(Msg::text_content).as_deref(),
+            Some("final")
+        );
         recorder.close().await;
     }
 

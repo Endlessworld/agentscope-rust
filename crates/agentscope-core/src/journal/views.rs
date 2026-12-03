@@ -498,10 +498,20 @@ pub(crate) struct ProjectionFold {
     state_digest: Option<String>,
 }
 
-/// Appends a message unless its id is already in the transcript.
+/// Appends a message, or replaces an already projected one when the same id is re-committed.
 fn push_message(messages: &mut Vec<Msg>, ids: &mut HashSet<String>, message: Msg) {
     if ids.insert(message.id.clone()) {
         messages.push(message);
+        return;
+    }
+    // The same id can be committed again when its content changed under it (a turn end stamps
+    // the reply's generate reason). The newest fact wins and keeps the original position: the
+    // transcript order has to stay the order the checked-out state's context had.
+    if let Some(slot) = messages
+        .iter_mut()
+        .find(|existing| existing.id == message.id)
+    {
+        *slot = message;
     }
 }
 

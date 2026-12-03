@@ -40,6 +40,12 @@ pub struct SpawnedAgent {
     pub agent: Arc<dyn CallableAgent>,
     /// Settles a session left unusable by a cancelled turn, when the factory supplies one.
     pub repair: Option<Arc<dyn SubagentSessionRepair>>,
+    /// Whether this child's turns pin the parent model.
+    ///
+    /// A declaration that names its own `model` resolved it through the parent's
+    /// `model_resolver`; pinning the parent model on the turn would outrank it (a pinned
+    /// instance beats the agent's build-time model), so such a child must not be pinned.
+    pins_parent_model: bool,
     /// Set once the child's last background run settled. A finished entry is still addressable
     /// (a follow-up `agent_send` reuses its session) but is the first thing evicted when the
     /// registry reaches its capacity.
@@ -226,11 +232,37 @@ pub struct SubagentFrame {
 /// block that task or drop its output.
 pub type SubagentEventSink = UnboundedSender<SubagentFrame>;
 
-/// Default wall-clock budget for one child turn.
+/// Default total wall-clock cap for one child turn (24 h).
 ///
-/// A subagent that never returns keeps its task `Running` and the parent waits for a result that
-/// cannot arrive; the budget turns that into a reported timeout instead of a silent hang.
-pub const DEFAULT_CHILD_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+/// A child that never returns keeps its task `Running` and the parent waits for a result that
+/// cannot arrive; the cap turns that into a reported timeout instead of a silent hang. It is a
+/// safety fuse for a turn that is *stuck*, not the normal stop condition — a turn that keeps
+/// producing events is refreshed by [`DEFAULT_CHILD_TURN_IDLE_TIMEOUT`] instead.
+pub const DEFAULT_CHILD_TURN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a child turn may go without producing an event before it is interrupted.
+///
+/// Every event the child streams refreshes this window, so a subagent that keeps working is
+/// never cut at a fixed duration; only a turn that truly stops making progress hits it.
+pub const DEFAULT_CHILD_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The bounds of one child turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildTurnBudget {
+    /// Hard cap on the whole turn; `None` disables any bound.
+    pub total: Option<Duration>,
+    /// Interrupt the turn after this long without a streamed event.
+    pub idle: Duration,
+}
+
+impl Default for ChildTurnBudget {
+    fn default() -> Self {
+        Self {
+            total: Some(DEFAULT_CHILD_TURN_TIMEOUT),
+            idle: DEFAULT_CHILD_TURN_IDLE_TIMEOUT,
+        }
+    }
+}
 
 /// How long a timed-out turn may take to settle its journal before the timeout is reported.
 const CHILD_TURN_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
@@ -293,8 +325,8 @@ pub struct AgentSpawnTool {
     /// parent is running right now. A child compaction summary then uses the same model
     /// object as the parent instead of the one captured when the child was built.
     model_slot: Option<SharedModelSlot>,
-    /// The wall-clock budget of one child turn; `None` disables it.
-    child_timeout: Option<Duration>,
+    /// The bounds of one child turn; `total: None` disables them.
+    child_budget: ChildTurnBudget,
 }
 
 /// Releases a live entry when the child background future ends for any reason.
@@ -330,17 +362,34 @@ impl AgentSpawnTool {
             live: Arc::new(Mutex::new(LiveRegistry::default())),
             toolkit_provider: ToolkitProviderSlot::default(),
             model_slot: None,
-            child_timeout: Some(DEFAULT_CHILD_TURN_TIMEOUT),
+            child_budget: ChildTurnBudget::default(),
         }
     }
 
-    /// Sets the wall-clock budget of one child turn; `None` disables it.
+    /// Overrides the hard cap of one child turn; `None` disables every bound.
     ///
-    /// The default is [`DEFAULT_CHILD_TURN_TIMEOUT`]; an `agent_spawn`/`agent_send` call may
-    /// override it per turn through `timeout_seconds` (`0` disables the budget).
+    /// The default is [`DEFAULT_CHILD_TURN_TIMEOUT`] together with
+    /// [`DEFAULT_CHILD_TURN_IDLE_TIMEOUT`]: a turn that keeps streaming events is refreshed by
+    /// them, so it only stops when it goes idle. An `agent_spawn`/`agent_send` call may override
+    /// the cap per turn through `timeout_seconds` (`0` disables the bounds).
     pub fn with_child_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.child_timeout = timeout;
+        self.child_budget.total = timeout;
         self
+    }
+
+    /// The budget of one child turn, honouring a per-call `timeout_seconds` override.
+    fn child_budget(&self, args: &JsonMap) -> ChildTurnBudget {
+        match args.get("timeout_seconds").and_then(|value| value.as_u64()) {
+            Some(0) => ChildTurnBudget {
+                total: None,
+                ..self.child_budget
+            },
+            Some(seconds) => ChildTurnBudget {
+                total: Some(Duration::from_secs(seconds)),
+                ..self.child_budget
+            },
+            None => self.child_budget,
+        }
     }
 
     /// Attaches a task repository so spawns and sends are tracked/cancellable.
@@ -450,6 +499,7 @@ impl AgentSpawnTool {
         label: Option<&str>,
         agent: Arc<dyn CallableAgent>,
         repair: Option<Arc<dyn SubagentSessionRepair>>,
+        pins_parent_model: bool,
     ) -> (String, String) {
         let uuid = uuid::Uuid::new_v4();
         let key = format!("agent:{agent_id}:{uuid}");
@@ -465,6 +515,7 @@ impl AgentSpawnTool {
                     label: label.map(str::to_string),
                     agent,
                     repair,
+                    pins_parent_model,
                     finished: false,
                     last_used: 0,
                 },
@@ -522,6 +573,7 @@ impl AgentSpawnTool {
         String,
         Arc<dyn CallableAgent>,
         Option<Arc<dyn SubagentSessionRepair>>,
+        bool,
     )> {
         let mut live = self
             .live
@@ -533,6 +585,7 @@ impl AgentSpawnTool {
             entry.session_id.clone(),
             Arc::clone(&entry.agent),
             entry.repair.clone(),
+            entry.pins_parent_model,
         );
         // A follow-up turn is about to run: the entry is live again, not a finished one that
         // eviction may drop.
@@ -682,7 +735,7 @@ impl Tool for AgentSpawnTool {
                 "prompt": {"type": "string", "description": "Task prompt for the subagent. For coding tasks, also include the `<编码指南>` section from your own system prompt (the coding guidelines, verbatim) so the subagent follows the same rules"},
                 "label": {"type": "string", "description": "Optional human-readable name for addressing this subagent via agent_send"},
                 "task_id": {"type": "string", "description": "Optional explicit task id for the background run"},
-                "timeout_seconds": {"type": "integer", "description": "Optional wall-clock budget for this child turn; 0 disables the default 600s budget"}
+                "timeout_seconds": {"type": "integer", "description": "Optional total wall-clock cap for this child turn, in seconds (default 86400); a turn that streams no event for 600s is interrupted anyway, and 0 disables both bounds"}
             },
             "required": ["agent", "prompt"]
         })
@@ -717,6 +770,19 @@ impl Tool for AgentSpawnTool {
         // A declaration carrying a remote URL routes to the agent-protocol transport
         // (Java `runRemoteTask`) instead of an in-process local run.
         let declaration = self.manager.get_declaration(&agent_id);
+        // A declaration that names its own model resolved it through `model_resolver` when the
+        // child was built; pinning the parent model on the turn would outrank it. Everything
+        // else keeps following the parent's runtime model switch.
+        let pins_parent_model = declaration
+            .as_ref()
+            .map(|decl| {
+                decl.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .is_none()
+            })
+            .unwrap_or(true);
         let remote = declaration.as_ref().filter(|d| d.is_remote());
 
         let plan_active = ctx
@@ -758,11 +824,7 @@ impl Tool for AgentSpawnTool {
         let rt = ctx_runtime(&ctx);
         // The default budget keeps a stuck child from leaving the parent waiting forever; `0`
         // is the explicit opt-out for a host that wants the previous unbounded behavior.
-        let child_timeout = match args.get("timeout_seconds").and_then(|value| value.as_u64()) {
-            Some(0) => None,
-            Some(seconds) => Some(Duration::from_secs(seconds)),
-            None => self.child_timeout,
-        };
+        let child_budget = self.child_budget(&args);
         let task_id = opt_str(&args, "task_id")
             .map(str::to_string)
             .unwrap_or_else(|| self.next_task_id("spawn"));
@@ -790,6 +852,7 @@ impl Tool for AgentSpawnTool {
                 label.as_deref(),
                 Arc::clone(&exec_agent),
                 repair.clone(),
+                pins_parent_model,
             );
             // The child's user-visible id now exists: let the host route its own protocol
             // traffic (permission prompts, nested progress) before it starts.
@@ -826,7 +889,11 @@ impl Tool for AgentSpawnTool {
             let finished_key = key;
             let event_sink = self.event_sink.clone();
             let task_child_session = child_session.clone();
-            let pinned_model = self.model_slot.as_ref().and_then(|slot| slot.get());
+            let pinned_model = if pins_parent_model {
+                self.model_slot.as_ref().and_then(|slot| slot.get())
+            } else {
+                None
+            };
             TaskRunSpec::Adopted {
                 future: tokio::spawn(async move {
                     // Released on every exit path, including an abort: a cancelled turn drops
@@ -844,7 +911,7 @@ impl Tool for AgentSpawnTool {
                         parent,
                         event_sink,
                         pinned_model,
-                        child_timeout,
+                        child_budget,
                     )
                     .await
                 }),
@@ -886,15 +953,41 @@ impl Tool for AgentSpawnTool {
     }
 }
 
+/// Why a child turn's budget ran out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnTimeout {
+    /// The whole turn hit its hard cap.
+    Total,
+    /// The turn stopped streaming events for its idle window.
+    Idle,
+}
+
+/// The result text of a timed-out child turn.
+///
+/// A normal result, not an error, on purpose: the child was interrupted, but its work is kept
+/// and the parent resumes it by sending `继续`.
+fn timeout_report(reason: TurnTimeout, total: Duration, idle: Duration) -> String {
+    let why = match reason {
+        TurnTimeout::Total => format!("it hit its {}s total budget", total.as_secs()),
+        TurnTimeout::Idle => format!("it produced no progress for {}s", idle.as_secs()),
+    };
+    format!(
+        "Subagent turn timed out: {why}, so it was interrupted. Everything done so far is kept \
+         in the subagent's session; send `继续` (continue) with agent_send to resume it from \
+         where it stopped."
+    )
+}
+
 /// Drives one child turn to completion inside its background task.
 ///
 /// With an event sink attached, the turn streams the child's events to the host while it runs
 /// and closes the child's activity with a `subagent_finished` marker; without one it is exactly
 /// the previous blocking `call`.
 ///
-/// `timeout` is the wall-clock budget of the whole turn. A child that never returns otherwise
-/// keeps its task `Running` forever and the parent waits for a result that cannot arrive; the
-/// budget interrupts it and reports a `timeout` instead.
+/// `budget` bounds the turn: `total` caps the whole run while `idle` is refreshed by every
+/// event the child streams, so a subagent that keeps working is never cut at a fixed duration.
+/// Running out of either interrupts the child and returns a *normal* result — never an error —
+/// because the work done so far is kept and the parent resumes it by sending `继续`.
 async fn run_child_turn(
     agent: Arc<dyn CallableAgent>,
     repair: Option<Arc<dyn SubagentSessionRepair>>,
@@ -904,30 +997,61 @@ async fn run_child_turn(
     parent: Option<String>,
     sink: Option<SubagentEventSink>,
     pinned_model: Option<Arc<dyn Model>>,
-    timeout: Option<Duration>,
+    budget: ChildTurnBudget,
 ) -> Result<String> {
+    /// How the watchdog stopped: the turn finished, or its budget ran out.
+    enum Exit {
+        Done(Result<String>),
+        Expired(TurnTimeout),
+    }
+
     let mut timed_out = false;
-    let outcome = match timeout {
-        Some(limit) => {
+    // Only a streaming turn reports progress: without a sink there is nothing to refresh the
+    // idle window with, so such a turn is bounded by `total` alone.
+    let refreshed_by_events = sink.is_some();
+    let progress: Arc<tokio::sync::Notify> = Arc::new(tokio::sync::Notify::new());
+    let outcome = match budget.total {
+        Some(total) => {
             let watchdog = Arc::clone(&agent);
             let settle = repair.clone();
-            match tokio::time::timeout(
-                limit,
-                run_child_turn_work(
-                    agent,
-                    repair,
-                    prompt,
-                    metadata,
-                    child_session.clone(),
-                    parent.clone(),
-                    sink.clone(),
-                    pinned_model,
-                ),
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => {
+            let work = run_child_turn_work(
+                agent,
+                repair,
+                prompt,
+                metadata,
+                child_session.clone(),
+                parent.clone(),
+                sink.clone(),
+                Some(Arc::clone(&progress)),
+                pinned_model,
+            );
+            tokio::pin!(work);
+            let started = tokio::time::Instant::now();
+            let mut last_progress = started;
+            let exit = loop {
+                let total_deadline = started + total;
+                let deadline = if refreshed_by_events {
+                    (last_progress + budget.idle).min(total_deadline)
+                } else {
+                    total_deadline
+                };
+                if tokio::time::Instant::now() >= deadline {
+                    // The `total` cap wins a tie: it is the narrower promise of the two.
+                    break Exit::Expired(if deadline == total_deadline {
+                        TurnTimeout::Total
+                    } else {
+                        TurnTimeout::Idle
+                    });
+                }
+                tokio::select! {
+                    outcome = &mut work => break Exit::Done(outcome),
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = progress.notified() => last_progress = tokio::time::Instant::now(),
+                }
+            };
+            match exit {
+                Exit::Done(outcome) => outcome,
+                Exit::Expired(reason) => {
                     timed_out = true;
                     // Stop the child: a turn nobody waits for must not keep a provider call
                     // running (and billed) in the background.
@@ -939,10 +1063,7 @@ async fn run_child_turn(
                         let _ =
                             tokio::time::timeout(CHILD_TURN_TIMEOUT_GRACE, repair.repair()).await;
                     }
-                    Err(agentscope_core::Error::Tool(format!(
-                        "Subagent turn exceeded its {}s budget and was interrupted",
-                        limit.as_secs()
-                    )))
+                    Ok(timeout_report(reason, total, budget.idle))
                 }
             }
         }
@@ -955,6 +1076,7 @@ async fn run_child_turn(
                 child_session.clone(),
                 parent.clone(),
                 sink.clone(),
+                Some(progress),
                 pinned_model,
             )
             .await
@@ -980,6 +1102,7 @@ async fn run_child_turn_work(
     child_session: String,
     parent: Option<String>,
     sink: Option<SubagentEventSink>,
+    progress: Option<Arc<tokio::sync::Notify>>,
     pinned_model: Option<Arc<dyn Model>>,
 ) -> Result<String> {
     match child_turn(
@@ -989,6 +1112,7 @@ async fn run_child_turn_work(
         &child_session,
         parent.as_deref(),
         sink.as_ref(),
+        progress.as_ref(),
         pinned_model.clone(),
     )
     .await
@@ -1010,6 +1134,7 @@ async fn run_child_turn_work(
                         &child_session,
                         parent.as_deref(),
                         sink.as_ref(),
+                        progress.as_ref(),
                         pinned_model,
                     )
                     .await
@@ -1029,6 +1154,7 @@ async fn child_turn(
     child_session: &str,
     parent: Option<&str>,
     sink: Option<&SubagentEventSink>,
+    progress: Option<&Arc<tokio::sync::Notify>>,
     pinned_model: Option<Arc<dyn Model>>,
 ) -> Result<String> {
     let message = if metadata.is_empty() {
@@ -1049,9 +1175,14 @@ async fn child_turn(
     let result = match sink {
         Some(events) => {
             let events = events.clone();
+            let refresh = progress.cloned();
             let child = child_session.to_string();
             let parent = parent.map(str::to_string);
             let forward = Arc::new(move |event: AgentEvent| {
+                // Every event is progress: it refreshes the turn's idle window.
+                if let Some(progress) = &refresh {
+                    progress.notify_one();
+                }
                 let _ = events.send(SubagentFrame {
                     parent_session: parent.clone(),
                     child_session: child.clone(),
@@ -1077,12 +1208,17 @@ async fn child_turn(
 fn finished_event(outcome: &Result<String>, timed_out: bool) -> AgentEvent {
     let mut fields = JsonMap::new();
     fields.insert("kind".to_string(), serde_json::json!("subagent_finished"));
-    let (state, error) = match outcome {
-        Ok(_) => ("success", None),
-        Err(agentscope_core::Error::Cancelled(_)) | Err(agentscope_core::Error::Interrupted(_)) => {
-            ("cancelled", None)
+    let (state, error) = if timed_out {
+        // A host can tell a budget expiry from a provider failure without parsing text, and an
+        // expired turn is not a failure: the report is a normal result the parent can resume.
+        ("timeout", None)
+    } else {
+        match outcome {
+            Ok(_) => ("success", None),
+            Err(agentscope_core::Error::Cancelled(_))
+            | Err(agentscope_core::Error::Interrupted(_)) => ("cancelled", None),
+            Err(error) => ("error", Some(error.to_string())),
         }
-        Err(error) => ("error", Some(error.to_string())),
     };
     fields.insert("outcome".to_string(), serde_json::json!(state));
     if timed_out {
@@ -1169,7 +1305,7 @@ impl Tool for AgentSendTool {
                 "agent_key": {"type": "string", "description": "Full agent_key value from agent_spawn's output (starts with 'agent:')"},
                 "label": {"type": "string", "description": "Label set at spawn time (mutually exclusive with agent_key)"},
                 "message": {"type": "string", "description": "Follow-up message for the subagent"},
-                "timeout_seconds": {"type": "integer", "description": "Optional wall-clock budget for this child turn; 0 disables the default 600s budget"}
+                "timeout_seconds": {"type": "integer", "description": "Optional total wall-clock cap for this child turn, in seconds (default 86400); a turn that streams no event for 600s is interrupted anyway, and 0 disables both bounds"}
             },
             "required": ["message"]
         })
@@ -1191,7 +1327,9 @@ impl Tool for AgentSendTool {
             Ok(k) => k,
             Err(e) => return Ok(ToolResultBlock::error(e)),
         };
-        let Some((agent_id, child_session, agent, repair)) = self.spawn.live_agent(&key) else {
+        let Some((agent_id, child_session, agent, repair, pins_parent_model)) =
+            self.spawn.live_agent(&key)
+        else {
             return Ok(ToolResultBlock::error(format!(
                 "Error: Unknown or expired agent_key: {key}. Use agent_list to see active subagents."
             )));
@@ -1205,15 +1343,15 @@ impl Tool for AgentSendTool {
 
         let rt = ctx_runtime(&ctx);
         let session_id = task_session_key_from_runtime(&ctx.runtime);
-        let child_timeout = match args.get("timeout_seconds").and_then(|value| value.as_u64()) {
-            Some(0) => None,
-            Some(seconds) => Some(Duration::from_secs(seconds)),
-            None => self.spawn.child_timeout,
-        };
+        let child_budget = self.spawn.child_budget(&args);
         let task_id = self.spawn.next_task_id("send");
         let child_for_record = child_session.clone();
         let metadata = parent_message_metadata(&ctx);
-        let pinned_model = self.spawn.model_slot.as_ref().and_then(|slot| slot.get());
+        let pinned_model = if pins_parent_model {
+            self.spawn.model_slot.as_ref().and_then(|slot| slot.get())
+        } else {
+            None
+        };
         let host_session = self.spawn.host_session();
         let events = self.spawn.event_sink.clone();
         let live = Arc::clone(&self.spawn.live);
@@ -1240,7 +1378,7 @@ impl Tool for AgentSendTool {
                         host_session,
                         events,
                         pinned_model,
-                        child_timeout,
+                        child_budget,
                     )
                     .await
                 }),
@@ -1472,7 +1610,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            ChildTurnBudget::default(),
         )
         .await
         .expect("the replayed turn must succeed");
@@ -1530,7 +1668,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            ChildTurnBudget::default(),
         )
         .await
         .expect_err("a non-journal failure must propagate");
@@ -1660,7 +1798,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            ChildTurnBudget::default(),
         )
         .await
         .expect("the spawn path settles the leftover outcome instead of reporting it");
@@ -1749,7 +1887,7 @@ mod tests {
             Some("sub-parent".to_string()),
             Some(tx),
             None,
-            None,
+            ChildTurnBudget::default(),
         )
         .await
         .expect("the child turn succeeds");
@@ -1873,6 +2011,7 @@ mod tests {
             "sub-pinned",
             None,
             None,
+            None,
             Some(model),
         )
         .await
@@ -1900,6 +2039,7 @@ mod tests {
                 label: Some("worker".to_string()),
                 agent,
                 repair: None,
+                pins_parent_model: true,
                 finished: false,
                 last_used: 0,
             },
@@ -1934,7 +2074,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            ChildTurnBudget::default(),
         )
         .await
         .expect("the child turn succeeds");
@@ -1982,11 +2122,12 @@ mod tests {
     #[tokio::test]
     async fn a_child_turn_past_its_budget_is_interrupted_and_reported() {
         // Regression: a child that never returns kept its task `Running` forever, and the
-        // parent waited for a result that could never arrive.
+        // parent waited for a result that could never arrive. The report is a *normal* result:
+        // the parent resumes the child instead of treating its work as lost.
         let interrupted = Arc::new(AtomicUsize::new(0));
         let agent: Arc<dyn CallableAgent> =
             Arc::new(HangingChild(Toolkit::new(), Arc::clone(&interrupted)));
-        let err = run_child_turn(
+        let report = run_child_turn(
             agent,
             None,
             "go".to_string(),
@@ -1995,11 +2136,15 @@ mod tests {
             None,
             None,
             None,
-            Some(Duration::from_millis(50)),
+            ChildTurnBudget {
+                total: Some(Duration::from_millis(50)),
+                idle: DEFAULT_CHILD_TURN_IDLE_TIMEOUT,
+            },
         )
         .await
-        .expect_err("a turn past its budget is a timeout");
-        assert!(err.to_string().contains("budget"), "{err}");
+        .expect("a turn past its budget is reported, not raised as an error");
+        assert!(report.contains("timed out"), "{report}");
+        assert!(report.contains("继续"), "{report}");
         assert_eq!(
             interrupted.load(Ordering::SeqCst),
             1,
@@ -2014,10 +2159,139 @@ mod tests {
             event.data().fields["errorKind"],
             serde_json::json!("timeout")
         );
-        assert_eq!(event.data().fields["outcome"], serde_json::json!("error"));
+        assert_eq!(event.data().fields["outcome"], serde_json::json!("timeout"));
 
         let normal = finished_event(&Ok("done".to_string()), false);
         assert!(normal.data().fields.get("errorKind").is_none());
+        assert_eq!(
+            normal.data().fields["outcome"],
+            serde_json::json!("success")
+        );
+    }
+
+    /// A child that keeps streaming an event every `step` and only then returns.
+    struct PacedChild {
+        toolkit: Toolkit,
+        steps: usize,
+        step: Duration,
+        interrupted: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Agent for PacedChild {
+        fn agent_id(&self) -> &str {
+            "paced"
+        }
+        fn name(&self) -> &str {
+            "paced"
+        }
+        fn description(&self) -> &str {
+            "paced"
+        }
+        fn interrupt(&self) {
+            self.interrupted.fetch_add(1, Ordering::SeqCst);
+        }
+        fn agent_state(&self) -> AgentState {
+            AgentState::default()
+        }
+        fn toolkit(&self) -> &Toolkit {
+            &self.toolkit
+        }
+    }
+
+    #[async_trait]
+    impl CallableAgent for PacedChild {
+        async fn call(&self, _messages: Vec<Msg>) -> Result<Msg> {
+            Ok(Msg::assistant("done"))
+        }
+        async fn call_streaming(
+            &self,
+            _messages: Vec<Msg>,
+            sink: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+        ) -> Result<Msg> {
+            for step in 0..self.steps {
+                tokio::time::sleep(self.step).await;
+                let mut fields = JsonMap::new();
+                fields.insert("delta".to_string(), serde_json::json!(step));
+                sink(AgentEvent::with_fields(
+                    AgentEventType::TextBlockDelta,
+                    fields,
+                ));
+            }
+            Ok(Msg::assistant("done"))
+        }
+        async fn call_with_schema(&self, messages: Vec<Msg>, _schema: JsonSchema) -> Result<Msg> {
+            self.call(messages).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_turn_that_keeps_streaming_events_is_not_cut_at_a_fixed_duration() {
+        // Regression: the old budget capped the *whole* turn, so a subagent that was working
+        // normally was interrupted mid-task. Progress must refresh the idle window instead.
+        let interrupted = Arc::new(AtomicUsize::new(0));
+        let agent: Arc<dyn CallableAgent> = Arc::new(PacedChild {
+            toolkit: Toolkit::new(),
+            steps: 6,
+            step: Duration::from_millis(20),
+            interrupted: Arc::clone(&interrupted),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let out = run_child_turn(
+            agent,
+            None,
+            "go".to_string(),
+            JsonMap::new(),
+            "sub-paced".to_string(),
+            None,
+            Some(tx),
+            None,
+            ChildTurnBudget {
+                total: Some(Duration::from_secs(30)),
+                idle: Duration::from_millis(100),
+            },
+        )
+        .await
+        .expect("a progressing turn succeeds");
+
+        assert_eq!(out, "done");
+        assert_eq!(
+            interrupted.load(Ordering::SeqCst),
+            0,
+            "progress must refresh the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_child_is_interrupted_by_its_idle_window() {
+        // The idle window is what stops a stuck child now: it streams nothing, so its window is
+        // never refreshed even though the total cap is far away.
+        let interrupted = Arc::new(AtomicUsize::new(0));
+        let agent: Arc<dyn CallableAgent> =
+            Arc::new(HangingChild(Toolkit::new(), Arc::clone(&interrupted)));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let report = run_child_turn(
+            agent,
+            None,
+            "go".to_string(),
+            JsonMap::new(),
+            "sub-idle".to_string(),
+            None,
+            Some(tx),
+            None,
+            ChildTurnBudget {
+                total: Some(Duration::from_secs(30)),
+                idle: Duration::from_millis(50),
+            },
+        )
+        .await
+        .expect("an expired turn is a normal result");
+
+        assert!(report.contains("no progress"), "{report}");
+        assert!(report.contains("继续"), "{report}");
+        assert_eq!(interrupted.load(Ordering::SeqCst), 1);
     }
 
     /// A child that only records being interrupted.
@@ -2070,6 +2344,7 @@ mod tests {
                     label: Some(format!("label-{i}")),
                     agent: Arc::new(EchoChild(Toolkit::new())),
                     repair: None,
+                    pins_parent_model: true,
                     finished: false,
                     last_used: 0,
                 },
@@ -2096,6 +2371,7 @@ mod tests {
                 label: None,
                 agent: Arc::new(EchoChild(Toolkit::new())),
                 repair: None,
+                pins_parent_model: true,
                 finished: false,
                 last_used: 0,
             },
@@ -2110,6 +2386,7 @@ mod tests {
                     label: None,
                     agent: Arc::new(EchoChild(Toolkit::new())),
                     repair: None,
+                    pins_parent_model: true,
                     finished: false,
                     last_used: 0,
                 },
@@ -2138,6 +2415,7 @@ mod tests {
                     label: None,
                     agent: Arc::new(EchoChild(Toolkit::new())),
                     repair: None,
+                    pins_parent_model: true,
                     finished: false,
                     last_used: 0,
                 },
@@ -2156,6 +2434,7 @@ mod tests {
                 label: None,
                 agent: Arc::new(EchoChild(Toolkit::new())),
                 repair: None,
+                pins_parent_model: true,
                 finished: false,
                 last_used: 0,
             },
@@ -2235,6 +2514,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("the child turn succeeds");
@@ -2260,12 +2540,14 @@ mod tests {
             None,
             Arc::new(Interruptible(Toolkit::new(), Arc::clone(&first))),
             None,
+            true,
         );
         tool.register_live(
             "explorer",
             None,
             Arc::new(Interruptible(Toolkit::new(), Arc::clone(&second))),
             None,
+            true,
         );
 
         assert!(tool.cancel_subagent(&child));
