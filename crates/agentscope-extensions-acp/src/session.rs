@@ -4884,7 +4884,20 @@ impl AcpAgentSession {
                                 .raw_input(serde_json::Value::Object(tool.input.clone())),
                         ))
                     }
-                    // Thinking and tool results are not replayed: the transcript view owns the
+                    // #4402: a loaded session must come back with the reasoning it streamed
+                    // live; dropping thinking here made the replayed conversation differ from
+                    // the one that produced it.
+                    (MsgRole::Assistant, CoreBlock::Thinking(thinking)) => {
+                        (!thinking.thinking.is_empty()).then(|| {
+                            SessionUpdate::AgentThoughtChunk(
+                                ContentChunk::new(ContentBlock::Text(TextContent::new(
+                                    thinking.thinking.clone(),
+                                )))
+                                .message_id(message_id.clone()),
+                            )
+                        })
+                    }
+                    // Tool results are not replayed: the transcript view owns the
                     // message order, and the tool call above already carries its arguments.
                     _ => None,
                 };
