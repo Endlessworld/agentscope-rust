@@ -372,7 +372,12 @@ pub(crate) fn image_support(models: &[ModelChoice]) -> bool {
 fn choice_modalities(choice: &ModelChoice) -> Option<ModalitySet> {
     resolve_choice(choice)
         .map(|descriptor| descriptor.input_modalities.clone())
-        .or_else(|| ModelCatalog::global().input_modalities_by_model_id(&choice.id))
+        // An unloaded table answers "unknown", which the gate treats as "may accept"; a
+        // capability query must not be what parses the ~15 MB table.
+        .or_else(|| {
+            ModelCatalog::global_if_loaded()
+                .and_then(|catalog| catalog.input_modalities_by_model_id(&choice.id))
+        })
 }
 
 /// Media the catalog reports for `model_id` on this agent's model list.
@@ -381,7 +386,8 @@ fn choice_modalities(choice: &ModelChoice) -> Option<ModalitySet> {
 pub(crate) fn input_modalities_for(models: &[ModelChoice], model_id: &str) -> Option<ModalitySet> {
     match models.iter().find(|choice| choice.id == model_id) {
         Some(choice) => choice_modalities(choice),
-        None => ModelCatalog::global().input_modalities_by_model_id(model_id),
+        None => ModelCatalog::global_if_loaded()
+            .and_then(|catalog| catalog.input_modalities_by_model_id(model_id)),
     }
 }
 

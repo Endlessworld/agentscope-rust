@@ -388,7 +388,12 @@ pub fn release_catalog_if_unused(sessions: &Mutex<HashMap<String, AcpAgentSessio
     if !bound {
         return;
     }
-    if agentscope_core::model::catalog::ModelCatalog::global().release_snapshot() {
+    // A release must not be what builds the table: `global()` parses the on-disk snapshot, and a
+    // host with nothing loaded has nothing to hand back.
+    let Some(catalog) = agentscope_core::model::catalog::ModelCatalog::global_if_loaded() else {
+        return;
+    };
+    if catalog.release_snapshot() {
         tracing::debug!("model catalog released: every session has bound its model");
         // Freed blocks are still committed heap pages until the idle trim compacts them.
         crate::mem::schedule_idle_trim();

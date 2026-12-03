@@ -63,7 +63,12 @@ async fn releasing_neither_loads_the_catalog_nor_needs_a_session() {
     release_catalog_if_unused(&Mutex::new(registry));
     // No sessions at all is the same situation: nothing may be parsed just to release it.
     release_catalog_if_unused(&Mutex::new(HashMap::<String, AcpAgentSession>::new()));
-    assert!(!ModelCatalog::global().is_loaded());
+    // `global()` would build the table this line is asserting about; `global_if_loaded()` keeps
+    // the assertion side-effect free. Never loaded at all is also a pass: nothing was parsed.
+    assert!(
+        ModelCatalog::global_if_loaded().is_none_or(|catalog| !catalog.is_loaded()),
+        "releasing must not have parsed the table"
+    );
 }
 
 #[test]

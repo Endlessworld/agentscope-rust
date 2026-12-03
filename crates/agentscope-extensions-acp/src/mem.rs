@@ -22,8 +22,11 @@
 //! | `AGENTSCOPE_ACP_MEM_TRIM_IDLE` | `3` | seconds of quiet before the working set is dropped; `=0` disables |
 //!
 //! Build with `--features alloc-stats` to install a counting allocator: the `[mem]` lines then also
-//! report live heap bytes, which is what tells real data apart from pages the allocator kept after
-//! freeing them.
+//! report live heap bytes -- on `serving`/`init` and on every `turn` line, which is what tells real
+//! data apart from pages the allocator kept after freeing them.
+//!
+//! A `turn` line then reads `... peak_commit 55.4MB | live 36.3MB peak_live 45.0MB blocks 346922`;
+//! without the feature the `live` suffix is absent, so hosts keep grepping the same prefix.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -406,9 +409,17 @@ fn format_turn(
         Some(bytes) => format!(" state={:.1}MB", mb(bytes)),
         None => String::new(),
     };
+    let live = match live_heap() {
+        Some((live, peak, blocks)) => format!(
+            " | live {:.1}MB peak_live {:.1}MB blocks {blocks}",
+            mb(live),
+            mb(peak)
+        ),
+        None => String::new(),
+    };
     format!(
         "[mem] turn stop={stop}{messages}{state} \
-         | rss {:.1}->{:.1}MB commit {:.1}->{:.1}MB peak_rss {:.1}MB peak_commit {:.1}MB",
+         | rss {:.1}->{:.1}MB commit {:.1}->{:.1}MB peak_rss {:.1}MB peak_commit {:.1}MB{live}",
         mb(before.rss),
         mb(after.rss),
         mb(before.commit),
@@ -421,6 +432,12 @@ fn format_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything up to the optional live-heap suffix: the prefix hosts grep for must not move
+    /// when the counting allocator appends `| live ...` (see `--features alloc-stats`).
+    fn turn_head(line: &str) -> &str {
+        line.split(" | live ").next().unwrap_or(line)
+    }
 
     /// The FFI declarations must resolve and report a live process footprint; a bad signature
     /// (wrong argument count, wrong `bool` ABI, wrong struct size) would show up as a zero here.
@@ -472,9 +489,26 @@ mod tests {
             after,
         );
         assert_eq!(
-            line,
+            turn_head(&line),
             "[mem] turn stop=StopReason::EndTurn messages=118 state=3.0MB | rss 480.0->96.0MB \
              commit 950.0->950.0MB peak_rss 600.0MB peak_commit 1100.0MB"
+        );
+    }
+
+    /// With the counting allocator the line also carries live heap bytes, the live block count and
+    /// the peak -- the numbers that separate real data from pages the allocator kept after `free`.
+    #[cfg(feature = "alloc-stats")]
+    #[test]
+    fn the_turn_line_carries_live_heap_with_the_counting_allocator() {
+        let usage = Usage::default();
+        let line = format_turn("StopReason::EndTurn", Some(1), None, usage, usage);
+        assert!(line.contains(" | live "), "line: {line}");
+        assert!(line.contains(" peak_live "), "line: {line}");
+        assert!(line.contains(" blocks "), "line: {line}");
+        // The prefix hosts grep for must not move when the suffix is present.
+        assert!(
+            turn_head(&line).ends_with("peak_commit 0.0MB"),
+            "line: {line}"
         );
     }
 
@@ -489,7 +523,7 @@ mod tests {
         };
         let line = format_turn("StopReason::EndTurn", Some(118), None, before, before);
         assert_eq!(
-            line,
+            turn_head(&line),
             "[mem] turn stop=StopReason::EndTurn messages=118 | rss 143.0->143.0MB \
              commit 228.0->228.0MB peak_rss 143.0MB peak_commit 228.0MB"
         );
@@ -507,7 +541,7 @@ mod tests {
         };
         let line = format_turn("StopReason::EndTurn", None, None, usage, usage);
         assert_eq!(
-            line,
+            turn_head(&line),
             "[mem] turn stop=StopReason::EndTurn | rss 143.0->143.0MB \
              commit 228.0->228.0MB peak_rss 143.0MB peak_commit 228.0MB"
         );

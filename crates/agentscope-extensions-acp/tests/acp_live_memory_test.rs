@@ -124,11 +124,17 @@ fn footprint(label: &str, model: &EchoModel) {
         };
         #[cfg(not(feature = "durable-sqlite"))]
         let (txns, writes, sbytes) = (ws.transactions, ws.scope_writes, ws.scope_bytes);
+        // SQLite allocates through the C heap: the Rust counters above cannot see its page cache
+        // or prepared statements, so the store's own number is printed next to them.
+        #[cfg(feature = "durable-sqlite")]
+        let sqlite_kb = agentscope_durable_sqlite::memory_used() / 1024;
+        #[cfg(not(feature = "durable-sqlite"))]
+        let sqlite_kb = 0;
         let call_live = model.at_call_peak.load(Ordering::SeqCst);
         let call_kb = model.at_call_bytes.load(Ordering::SeqCst) / 1024;
         eprintln!(
-            "{label:<28} msgs={msgs:<4} live={:7.2}MB peak_live={:7.2}MB | @call_live={:7.2}MB @call_kb={}KB | commit={:7.2}MB peak_commit={:7.2}MB | parses={} picks={} jreads={} jentries={} | txns={} writes={} sbytes={}",
-            mb(live), mb(peak), mb(call_live), call_kb, mb(u.commit), mb(u.peak_commit), rs.scope_parses, rs.scope_picks, rs.journal_reads, rs.journal_entries, txns, writes, sbytes
+            "{label:<28} msgs={msgs:<4} live={:7.2}MB peak_live={:7.2}MB | @call_live={:7.2}MB @call_kb={}KB | commit={:7.2}MB peak_commit={:7.2}MB | parses={} picks={} jreads={} jentries={} | txns={} writes={} sbytes={} sqlite={}KB",
+            mb(live), mb(peak), mb(call_live), call_kb, mb(u.commit), mb(u.peak_commit), rs.scope_parses, rs.scope_picks, rs.journal_reads, rs.journal_entries, txns, writes, sbytes, sqlite_kb
         );
     }
     #[cfg(not(feature = "alloc-stats"))]
@@ -136,6 +142,88 @@ fn footprint(label: &str, model: &EchoModel) {
         "{label:<28} msgs={msgs:<4} commit={:7.2}MB peak_commit={:7.2}MB (no live heap: build with alloc-stats)",
         mb(u.commit), mb(u.peak_commit)
     );
+}
+
+/// Measures the real catalog file and a real `session/new` that carries a model list.
+///
+/// Two questions in one run:
+/// 1. `read_snapshot` peak with the file body kept alive through `rebuild_indices` (old shape)
+///    versus dropped first (what `read_snapshot` now does);
+/// 2. whether `session/new` with a non-empty model list still parses the table (it must: the
+///    lookup asks the catalog), and what that costs.
+#[test]
+#[ignore = "offline diagnostic: measures the real catalog file"]
+fn catalog_real_file_and_session_new() {
+    use agentscope_core::model::catalog::{CatalogConfig, CatalogSnapshot, CatalogStorage};
+    use agentscope_extensions_acp::config::ModelChoice;
+
+    let config = CatalogConfig::from_env();
+    let storage = CatalogStorage::new(config.cache_dir.clone());
+    let path = storage.snapshot_path();
+    let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "[catalog] file={file_bytes} bytes ({:.2}MB)",
+        mb(file_bytes as usize)
+    );
+
+    // A. Old shape: the file body stays alive while the indices are built.
+    let base = mem::live_bytes();
+    let mut models: Vec<ModelChoice> = Vec::new();
+    {
+        let bytes = std::fs::read(&path).expect("snapshot");
+        let mut snapshot: CatalogSnapshot = serde_json::from_slice(&bytes).expect("parse");
+        let parsed = mem::live_bytes();
+        snapshot.rebuild_indices();
+        let indexed = mem::live_bytes();
+        eprintln!(
+            "[old] parse=+{}KB index=+{}KB (file body resident throughout)",
+            (parsed - base) / 1024,
+            (indexed - base) / 1024
+        );
+        eprintln!("[catalog] entries={}", snapshot.entries.len());
+        models = snapshot
+            .entries
+            .values()
+            .take(50)
+            .map(|descriptor| ModelChoice {
+                id: descriptor.id.clone(),
+                name: descriptor.name.clone(),
+                provider: Some(descriptor.provider.clone()),
+                catalog_key: Some(descriptor.key.clone()),
+                base_url: None,
+            })
+            .collect();
+    }
+
+    // B. New shape: drop the body before indexing.
+    let base = mem::live_bytes();
+    {
+        let bytes = std::fs::read(&path).expect("snapshot");
+        let mut snapshot: CatalogSnapshot = serde_json::from_slice(&bytes).expect("parse");
+        drop(bytes);
+        snapshot.rebuild_indices();
+        eprintln!(
+            "[new] live=+{}KB (file body dropped first)",
+            (mem::live_bytes() - base) / 1024
+        );
+    }
+
+    // C. Real `session/new` with a non-empty model list.
+    let dir = unique_workspace("real-new");
+    let model = EchoModel::new(1024);
+    let agent = HarnessAgent::builder()
+        .name("acp-real-new")
+        .model(Arc::clone(&model) as Arc<dyn Model>)
+        .cwd(dir.clone())
+        .workspace(dir.join("ws"))
+        .build();
+    let base = mem::live_bytes();
+    let session = AcpAgentSession::new(SessionId::new("s-real-new"), dir, agent, models, vec![]);
+    eprintln!(
+        "[session/new] live=+{}KB (non-empty model list)",
+        (mem::live_bytes() - base) / 1024
+    );
+    drop(session);
 }
 
 /// The core question: drive the real session for many growing turns and watch whether the live
@@ -179,6 +267,21 @@ async fn real_acp_session_live_heap_across_growing_turns() {
         vec![],
         vec![],
     );
+    // A real host releases the catalog table as soon as every session has bound its model
+    // (`release_catalog_if_unused` runs after `session/new` in `AcpCodingAgent`). A bare
+    // `AcpAgentSession` keeps the table alive only because nothing registered it, so mirror the
+    // host here: the footprint below then measures a real process instead of a table the test
+    // alone holds.
+    {
+        let registry: std::sync::Mutex<std::collections::HashMap<String, AcpAgentSession>> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        registry
+            .lock()
+            .unwrap()
+            .insert("s-live-diag".to_string(), session);
+        agentscope_extensions_acp::release_catalog_if_unused(&registry);
+        session = registry.lock().unwrap().remove("s-live-diag").unwrap();
+    }
 
     eprintln!("\n=== real ACP session, {turns} growing turns (user {user_bytes}B + reply {reply_bytes}B each) ===");
     footprint("before turn 0", &model);
