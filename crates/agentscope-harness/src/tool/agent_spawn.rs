@@ -1371,30 +1371,30 @@ impl Tool for AgentSendTool {
         let live = Arc::clone(&self.spawn.live);
         let finished_key = key.clone();
         let spec = TaskRunSpec::Adopted {
-                future: tokio::spawn(async move {
-                    // A follow-up turn reuses the entry (so `touch` cleared `finished`); release
-                    // it again when this turn ends, including when it is aborted.
-                    let _release = FinishedOnDrop {
-                        live,
-                        key: finished_key,
-                    };
-                    run_child_turn(
-                        agent,
-                        repair,
-                        message,
-                        metadata,
-                        child_session,
-                        host_session,
-                        events,
-                        pinned_model,
-                        child_budget,
-                    )
-                    .await
-                }),
-                child_session: Some(child_for_record),
-                wake_on_completion: None,
-            }
-            .with_wake_on_completion(wake_on_completion(&args));
+            future: tokio::spawn(async move {
+                // A follow-up turn reuses the entry (so `touch` cleared `finished`); release
+                // it again when this turn ends, including when it is aborted.
+                let _release = FinishedOnDrop {
+                    live,
+                    key: finished_key,
+                };
+                run_child_turn(
+                    agent,
+                    repair,
+                    message,
+                    metadata,
+                    child_session,
+                    host_session,
+                    events,
+                    pinned_model,
+                    child_budget,
+                )
+                .await
+            }),
+            child_session: Some(child_for_record),
+            wake_on_completion: None,
+        }
+        .with_wake_on_completion(wake_on_completion(&args));
         repo.put_task(&rt, &task_id, &agent_id, &session_id, spec)
             .await;
 

@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use crate::filesystem::Filesystem;
 
-use super::message_bus::{BusEntry, MessageBus};
+use super::message_bus::{BusEntry, MessageBus, COMPLETIONS_KEY_PREFIX};
 
 /// Poll interval for the degraded pub/sub mode (mirrors the Java 3-second tick).
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
@@ -256,6 +256,26 @@ impl MessageBus for WorkspaceMessageBus {
         self.queue_peek_with_context(&ctx, key).await
     }
 
+    async fn background_completions(
+        &self,
+        session_id: &str,
+        max_count: usize,
+    ) -> Result<Vec<BusEntry>> {
+        let ctx = self.ctx_for_trait();
+        self.background_completions_with_context(&ctx, session_id, max_count)
+            .await
+    }
+
+    async fn acknowledge_background_completion(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<()> {
+        let ctx = self.ctx_for_trait();
+        self.acknowledge_background_completion_with_context(&ctx, session_id, entry_id)
+            .await
+    }
+
     // ---- Mode C: replay log ----
 
     async fn log_append(&self, key: &str, payload: Value, max_len: i32) -> Result<String> {
@@ -417,6 +437,59 @@ impl WorkspaceMessageBus {
             .list_queue_entries(ctx, &self.queue_dir(key))
             .await?
             .is_empty())
+    }
+
+    /// Reads a session's unconfirmed completions without consuming them (#4530).
+    ///
+    /// Read-only on purpose: the entry is removed by
+    /// [`Self::acknowledge_background_completion_with_context`] once the parent has recorded
+    /// it, so a crash between reading and recording does not lose the result.
+    pub async fn background_completions_with_context(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        max_count: usize,
+    ) -> Result<Vec<BusEntry>> {
+        let dir = self.queue_dir(&format!("{COMPLETIONS_KEY_PREFIX}{session_id}"));
+        let mut out: Vec<BusEntry> = Vec::new();
+        for path in self.list_queue_entries(ctx, &dir).await? {
+            if out.len() >= max_count {
+                break;
+            }
+            let entry_id = Self::extract_entry_id(&path);
+            // A published entry is listed twice (`.ready` plus the legacy `.json` payload).
+            if out.iter().any(|entry| entry.id == entry_id) {
+                continue;
+            }
+            let Some(content) = self.read_queue_entry_content(ctx, &path).await else {
+                continue;
+            };
+            match serde_json::from_str::<Value>(&content) {
+                Ok(payload) => out.push(BusEntry::new(entry_id, payload)),
+                Err(e) => tracing::warn!(
+                    "background_completions: corrupt JSON in entry {path} ({e}), leaving it"
+                ),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drops one unconfirmed completion (#4530). Idempotent: a missing entry is already
+    /// acknowledged.
+    pub async fn acknowledge_background_completion_with_context(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<()> {
+        let dir = self.queue_dir(&format!("{COMPLETIONS_KEY_PREFIX}{session_id}"));
+        for suffix in [".claim", ".ready", ".json", ".payload"] {
+            let path = format!("{dir}/{entry_id}{suffix}");
+            if let Err(e) = self.fs.delete(ctx, &path).await {
+                tracing::debug!("acknowledge_background_completion: {path} not removed ({e})");
+            }
+        }
+        Ok(())
     }
 
     /// Appends `payload` to the replay log at `key`, under `ctx`.

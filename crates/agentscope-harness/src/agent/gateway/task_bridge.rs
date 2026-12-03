@@ -16,7 +16,9 @@ use crate::agent::bus::MessageBus;
 use crate::agent::subagent::DefaultAgentManager;
 
 use super::harness_gateway::{GatewayAgent, GatewayTurnContext, SubagentMaterializer};
-use crate::agent::subagent::task::{TaskCompletion, TaskCompletionCallback, WorkspaceTaskRepository};
+use crate::agent::subagent::task::{
+    TaskCompletion, TaskCompletionCallback, WorkspaceTaskRepository,
+};
 
 // ---------------------------------------------------------------------------
 // DefaultSubagentMaterializer
@@ -107,10 +109,10 @@ impl TaskCompletionBridge {
         Arc::new(move |done: TaskCompletion| {
             let TaskCompletion {
                 task_id,
+                sub_agent_id,
                 session_id,
                 result,
                 wake,
-                ..
             } = done;
             let bus = bus.clone();
             tokio::spawn(async move {
@@ -138,6 +140,9 @@ impl TaskCompletionBridge {
                     "id": new_hex(),
                     "hint": hint,
                     "source": "subagent_task",
+                    // The task id lets the inbox acknowledge the matching ledger entry once the
+                    // hint is in the context (#4530).
+                    "taskId": task_id,
                     // The full result is delivered by `SubagentsMiddleware` on the next
                     // reasoning step and the undelivered task record is what survives a
                     // restart. Persisting this pointer in the conversation made every
@@ -147,6 +152,22 @@ impl TaskCompletionBridge {
                 });
                 if let Err(e) = bus.inbox_push(&session_id, payload).await {
                     tracing::warn!(task = %task_id, %e, "task completion hint was not pushed");
+                }
+                // The ledger entry is what makes "not yet confirmed" durable: the hint above
+                // is one-shot, this survives until the parent records the result (#4530).
+                if let Err(e) = bus
+                    .push_background_completion(
+                        &session_id,
+                        serde_json::json!({
+                            "taskId": task_id,
+                            "subAgentId": sub_agent_id,
+                            "hasResult": result.is_some(),
+                            "wake": wake,
+                        }),
+                    )
+                    .await
+                {
+                    tracing::warn!(task = %task_id, %e, "task completion was not recorded");
                 }
                 // #4530: a run that asked not to wake still delivers its result; it only
                 // avoids starting a turn. `None` keeps the previous always-wake behaviour.

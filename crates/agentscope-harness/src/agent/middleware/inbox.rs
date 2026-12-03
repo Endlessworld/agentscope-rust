@@ -140,6 +140,7 @@ impl Middleware for InboxMiddleware {
         let stale_ttl = self.stale_ttl;
         let agent_name = ctx.agent_name.clone().unwrap_or_default();
         let state = ctx.state.clone();
+        let has_state = state.is_some();
 
         let fut = async move {
             let mut input = input;
@@ -161,6 +162,9 @@ impl Middleware for InboxMiddleware {
             // delivered through another channel (the subagent task result): injecting it into
             // `state.context` would replay the same completion note on every later request.
             let mut hints: Vec<(HintBlock, bool)> = Vec::new();
+            // Task ids of one-shot completion hints: their durable ledger entry is confirmed
+            // once the notification is in the context (#4530).
+            let mut completion_acks: Vec<String> = Vec::new();
             for entry in entries {
                 if let Some(h) = deserialize_hint_block(&entry.payload) {
                     let persist = entry
@@ -168,6 +172,11 @@ impl Middleware for InboxMiddleware {
                         .get("persist")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
+                    if !persist {
+                        if let Some(task_id) = entry.payload.get("taskId").and_then(Value::as_str) {
+                            completion_acks.push(task_id.to_string());
+                        }
+                    }
                     hints.push((h, persist));
                 }
             }
@@ -344,6 +353,43 @@ impl Middleware for InboxMiddleware {
             input
                 .messages
                 .extend(notifications.into_iter().map(|(message, _)| message));
+
+            // #4530: a completion that reached the context (now, or on an earlier step — the
+            // dedup above) is confirmed. The ledger is the wakeup truth source, so leaving it
+            // unconfirmed would keep waking the session for an empty turn. Without agent state
+            // the notification is not durable, so the entry stays.
+            if has_state && !completion_acks.is_empty() {
+                match message_bus.background_completions(&session_id, 100).await {
+                    Ok(unconfirmed) => {
+                        for entry in unconfirmed {
+                            let known = entry
+                                .payload
+                                .get("taskId")
+                                .and_then(Value::as_str)
+                                .map(|task_id| completion_acks.iter().any(|a| a == task_id))
+                                .unwrap_or(false);
+                            if !known {
+                                continue;
+                            }
+                            if let Err(e) = message_bus
+                                .acknowledge_background_completion(&session_id, &entry.id)
+                                .await
+                            {
+                                tracing::warn!(
+                                    session_id = %session_id,
+                                    error = %e,
+                                    "failed to acknowledge a background completion"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        session_id = %session_id,
+                        error = %e,
+                        "failed to read unconfirmed background completions"
+                    ),
+                }
+            }
 
             let chain = futures::stream::iter(events).chain(next(input));
             Box::pin(chain)

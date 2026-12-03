@@ -38,8 +38,7 @@ use super::protocol_client::{
 };
 use super::record::TaskRecord;
 use super::repository::{
-    CancelOutcome, TaskCompletion, TaskCompletionCallback, TaskRepository,
-    CANCELLED_RESULT_PREFIX,
+    CancelOutcome, TaskCompletion, TaskCompletionCallback, TaskRepository, CANCELLED_RESULT_PREFIX,
     SUPPRESS_COMPLETION_CALLBACK,
 };
 use super::spec::TaskRunSpec;

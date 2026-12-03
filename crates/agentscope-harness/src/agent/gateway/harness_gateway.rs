@@ -589,7 +589,7 @@ impl super::wakeup_dispatcher::WakeupTarget for HarnessGateway {
         let Some(bus) = &self.message_bus else {
             return true;
         };
-        bus.inbox_has_messages(session_id).await.unwrap_or(true)
+        bus.has_background_wakeup(session_id).await.unwrap_or(true)
     }
 
     async fn run_wakeup(

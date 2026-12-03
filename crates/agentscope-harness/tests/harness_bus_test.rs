@@ -535,3 +535,53 @@ async fn async_tool_registry_updates_unknown_id_is_noop() {
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+// ---- Unconfirmed completions (#4530) ----
+
+#[tokio::test]
+async fn a_completion_stays_unconfirmed_until_it_is_acknowledged() {
+    let dir = temp_dir("completions").await;
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(&dir));
+    let bus = WorkspaceMessageBus::new(fs, "/bus");
+
+    bus.push_background_completion("s1", json!({"taskId": "t1", "hasResult": true}))
+        .await
+        .unwrap();
+    assert!(bus.has_background_wakeup("s1").await.unwrap());
+
+    // Reading is non-destructive: the same entry comes back twice.
+    let first = bus.background_completions("s1", 10).await.unwrap();
+    let second = bus.background_completions("s1", 10).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1, "a read must not consume the ledger entry");
+    assert_eq!(first[0].payload["taskId"], "t1");
+
+    bus.acknowledge_background_completion("s1", &first[0].id)
+        .await
+        .unwrap();
+    assert!(bus
+        .background_completions("s1", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!bus.has_background_wakeup("s1").await.unwrap());
+    // Acknowledging twice is not an error.
+    bus.acknowledge_background_completion("s1", &first[0].id)
+        .await
+        .unwrap();
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn an_inbox_hint_alone_still_counts_as_pending_work() {
+    let dir = temp_dir("completions_inbox").await;
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(&dir));
+    let bus = WorkspaceMessageBus::new(fs, "/bus");
+
+    assert!(!bus.has_background_wakeup("s1").await.unwrap());
+    bus.inbox_push("s1", json!({"type": "hint"})).await.unwrap();
+    assert!(bus.has_background_wakeup("s1").await.unwrap());
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

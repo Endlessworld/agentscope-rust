@@ -38,6 +38,8 @@ pub const INBOX_KEY_PREFIX: &str = "agentscope:inbox:";
 pub const WAKEUPS_KEY: &str = "agentscope:wakeups";
 /// Shared broadcast channel signalling "drain the wakeup queue now".
 pub const WAKEUP_SIGNAL_KEY: &str = "agentscope:wakeup_signal";
+/// Fixed key prefix for the per-session unconfirmed completion ledger (#4530).
+pub const COMPLETIONS_KEY_PREFIX: &str = "agentscope:completions:";
 /// Fixed key prefix for per-session event replay logs.
 pub const SESSION_EVENTS_KEY_PREFIX: &str = "agentscope:session:events:";
 /// Cap for session event replay logs (oldest entries trimmed beyond this).
@@ -132,6 +134,48 @@ pub trait MessageBus: Send + Sync {
     /// the wakeup queue now").
     fn subscribe_wakeup(&self) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
         self.subscribe(WAKEUP_SIGNAL_KEY)
+    }
+
+    // ---- Domain helpers: unconfirmed completions (#4530) ----
+
+    /// Records a completion until the parent confirms it saw the result.
+    ///
+    /// Separate from the inbox hint: the hint is one-shot (drained and deleted), while this
+    /// entry survives until [`Self::acknowledge_background_completion`], so a reader that
+    /// crashed between reading and recording a result does not lose it.
+    async fn push_background_completion(&self, session_id: &str, completion: Value) -> Result<()> {
+        self.queue_push(&format!("{COMPLETIONS_KEY_PREFIX}{session_id}"), completion)
+            .await
+            .map(|_| ())
+    }
+
+    /// Completions the parent has not confirmed yet, oldest first. Read-only.
+    ///
+    /// Defaults to an empty list for buses that keep no confirmation ledger.
+    async fn background_completions(
+        &self,
+        _session_id: &str,
+        _max_count: usize,
+    ) -> Result<Vec<BusEntry>> {
+        Ok(Vec::new())
+    }
+
+    /// Drops one unconfirmed completion by its entry id. Idempotent.
+    async fn acknowledge_background_completion(
+        &self,
+        _session_id: &str,
+        _entry_id: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether a session still has something worth waking for: an unconfirmed completion or a
+    /// queued inbox hint. Waking a session with neither only produces an empty turn.
+    async fn has_background_wakeup(&self, session_id: &str) -> Result<bool> {
+        if !self.background_completions(session_id, 1).await?.is_empty() {
+            return Ok(true);
+        }
+        self.inbox_has_messages(session_id).await
     }
 
     // ---- Domain helpers: Session events ----
