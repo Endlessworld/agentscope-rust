@@ -137,6 +137,16 @@ pub fn write_stats() -> WriteStats {
     }
 }
 
+/// Bytes SQLite currently holds in its own allocator (page cache, prepared statements, WAL
+/// index).
+///
+/// Diagnostic only: the engine allocates through the C heap, so none of it shows up in the Rust
+/// allocation counters. This is the only way to tell what the store costs the process.
+pub fn memory_used() -> i64 {
+    // SAFETY: `sqlite3_memory_used` reads the engine's global counters and touches nothing else.
+    unsafe { rusqlite::ffi::sqlite3_memory_used() }
+}
+
 /// Zeroes the counters; a measurement takes one before and one after the turn it costs.
 pub fn reset_write_stats() {
     TRANSACTIONS.store(0, Ordering::Relaxed);

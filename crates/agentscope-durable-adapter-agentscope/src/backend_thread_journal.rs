@@ -52,6 +52,25 @@ pub struct BackendThreadJournal {
     tool_facts: bool,
     /// Where a tool call's executor/binding comes from; absent means every call is `"local"`.
     catalog: Option<Arc<dyn agentscope_durable::ToolCatalog>>,
+    /// What this bridge's last commit left behind (see [`Committed`]).
+    committed: Mutex<Option<Committed>>,
+}
+
+/// The position and turn revision this bridge's last commit produced.
+///
+/// A bridge writes under one lease and commits batch after batch at the position its previous
+/// commit produced. There the thread document only has to be read to learn the turn and its
+/// revision -- both of which this bridge just wrote: a successful commit leaves exactly
+/// `expected_revision + 1` behind (`backend::commit` bumps it once, after checking the one it was
+/// given).
+#[derive(Clone)]
+struct Committed {
+    /// Journal position after the commit (the next batch's `expected_seq`).
+    seq: u64,
+    /// Turn revision after the commit (the one the next commit expects).
+    revision: u64,
+    /// Turn the commit was applied to.
+    turn_id: String,
 }
 
 impl BackendThreadJournal {
@@ -68,6 +87,7 @@ impl BackendThreadJournal {
             lease: Mutex::new(None),
             tool_facts: true,
             catalog: None,
+            committed: Mutex::new(None),
         }
     }
 
@@ -113,6 +133,17 @@ impl BackendThreadJournal {
 
     pub fn thread(&self) -> &ThreadKey {
         &self.thread
+    }
+
+    /// Forgets what this bridge's last commit left behind.
+    ///
+    /// The remembered position and revision only hold while this bridge is the writer: a fenced
+    /// lease, a released lease or a refused commit all mean another writer may have moved the
+    /// thread, so the next commit has to read it again.
+    fn forget_committed(&self) {
+        if let Ok(mut committed) = self.committed.lock() {
+            *committed = None;
+        }
     }
 
     /// The lease this bridge writes under, for a host that must share the same writer.
@@ -231,6 +262,8 @@ impl ThreadJournal for BackendThreadJournal {
     }
 
     async fn acquire(&self, owner: &str, lease: Duration) -> CoreResult<Writer> {
+        // A new tenure: anything remembered from the previous one may have been overtaken.
+        self.forget_committed();
         // A borrowed lease is already held by the caller (a durable tick): adopt it instead of
         // claiming, because claiming would be refused by our own writer slot.
         if let Some(borrowed) = self.borrowed() {
@@ -275,6 +308,7 @@ impl ThreadJournal for BackendThreadJournal {
             .await
             .map_err(convert);
         if result.is_ok() {
+            self.forget_committed();
             if let Ok(mut guard) = self.lease.lock() {
                 *guard = None;
             }
@@ -293,94 +327,156 @@ impl ThreadJournal for BackendThreadJournal {
             return Err(journal_error("Empty journal batch"));
         }
         let lease = self.lease_for(writer)?;
-        let mut entries = Vec::with_capacity(events.len());
-        for (index, event) in events.iter().enumerate() {
-            let expected = expected_seq + 1 + index as u64;
-            if event.seq != expected {
-                return Err(journal_error("Non-contiguous event sequence"));
-            }
-            entries.push(
-                serde_json::to_value(event).map_err(|error| {
-                    journal_error(format!("Cannot encode journal event: {error}"))
-                })?,
-            );
-        }
-        agentscope_core::diag::mark("djournal:encode");
-        // Idempotency is decided here, not by the durable receipt: a retry reads a new turn
-        // revision, so the same batch would otherwise look like changed content.
+        // A bridge writes under one lease and commits batch after batch at the position its own
+        // previous commit produced. There the turn and its revision are already known -- a
+        // successful commit leaves exactly `expected_revision + 1` behind -- so the thread
+        // document does not have to be parsed again: it holds every entry and every checkpoint,
+        // and reading it on every commit was the largest allocation of a commit.
         //
-        // The check runs only after the commit is refused (`replay_head`). A batch at its
-        // expected position is accepted outright; reading the journal back to prove what the
-        // position already established cost a scan of the scope document in every commit.
-        agentscope_core::diag::mark("djournal:read");
-        let state = self
-            .backend
-            .thread_state(&self.thread)
-            .await
-            .map_err(convert)?;
-        if state.journal_position != expected_seq {
-            // A retry of a batch whose receipt was lost finds its own events already written;
-            // that batch is acknowledged by the head it produced. Anything else is a conflict.
-            if let Some(head) = self.replay_head(expected_seq, events).await? {
-                return Ok(head);
+        // Anything else (the first commit of a tenure, a re-based batch, another turn) takes the
+        // read path. So does a batch the backend refuses while running on what was remembered: a
+        // control fact (a cancel, a settle) bumps the turn revision without moving the journal
+        // position, which a remembered revision cannot see -- the second attempt reads it.
+        let mut allow_cache = true;
+        loop {
+            let mut entries = Vec::with_capacity(events.len());
+            for (index, event) in events.iter().enumerate() {
+                let expected = expected_seq + 1 + index as u64;
+                if event.seq != expected {
+                    return Err(journal_error("Non-contiguous event sequence"));
+                }
+                entries.push(serde_json::to_value(event).map_err(|error| {
+                    journal_error(format!("Cannot encode journal event: {error}"))
+                })?);
             }
-            return Err(journal_error("Journal position changed"));
-        }
-        let turn_id = state
-            .current_turn_id
-            .clone()
-            .ok_or_else(|| journal_error("No turn to commit into"))?;
-        let turn = self
-            .backend
-            .turn(&self.thread, &turn_id)
-            .await
-            .map_err(convert)?;
-        if turn.status.terminal() {
-            return Err(journal_error("Turn is already settled"));
-        }
-        let mut commit = Commit::new(batch_id, turn.revision, TurnStatus::Running);
-        // The batch's tool facts land in the same transaction as the entries that imply them.
-        let facts = if self.tool_facts {
-            tool_facts::from_batch(&turn_id, events, self.catalog.as_deref())?
-        } else {
-            tool_facts::ToolFacts::default()
-        };
-        commit.tools = facts.intents;
-        commit.dispatches = facts.dispatches;
-        commit.results = facts.results;
-        // Model facts ride the same transaction as the journal entries that imply them, so a
-        // real provider call costs no extra commit (and a tick that writes no model fact writes
-        // no model record).
-        commit.model_calls = model_facts::from_batch(events)?;
-        commit.journal = Some(JournalAppend {
-            expected_position: expected_seq,
-            entries,
-        });
-        // The batch's native state becomes the thread's checkpoint. A batch without one leaves
-        // the committed checkpoint where it is: sending it again made every journal fact
-        // re-encode and re-hash the whole conversation. `null` means "keep the current state"
-        // to the backend.
-        commit.checkpoint = checkpoint::from_batch(events)?.unwrap_or(Value::Null);
-        agentscope_core::diag::mark("djournal:facts");
-        if let Err(error) = self.backend.commit(&lease, commit).await {
-            // The position was taken between the read and the commit: the writer may have been
-            // this very batch, whose receipt was lost, or another batch entirely.
-            if let Some(head) = self.replay_head(expected_seq, events).await? {
-                return Ok(head);
+            agentscope_core::diag::mark("djournal:encode");
+            let remembered = if allow_cache {
+                self.committed
+                    .lock()
+                    .ok()
+                    .and_then(|committed| committed.clone())
+                    .filter(|committed| {
+                        committed.seq == expected_seq && committed.turn_id == lease.turn_id
+                    })
+            } else {
+                None
+            };
+            let used_cache = remembered.is_some();
+            let (turn_id, revision, epoch, owner, lease_until) = match remembered {
+                Some(committed) => (
+                    committed.turn_id,
+                    committed.revision,
+                    lease.epoch,
+                    Some(lease.owner.clone()),
+                    lease.expires_at,
+                ),
+                None => {
+                    // Idempotency is decided here, not by the durable receipt: a retry reads a
+                    // new turn revision, so the same batch would otherwise look like changed
+                    // content.
+                    //
+                    // The check runs only after the commit is refused (`replay_head`). A batch at
+                    // its expected position is accepted outright; reading the journal back to
+                    // prove what the position already established cost a scan of the scope
+                    // document in every commit.
+                    agentscope_core::diag::mark("djournal:read");
+                    let state = self
+                        .backend
+                        .thread_state(&self.thread)
+                        .await
+                        .map_err(convert)?;
+                    if state.journal_position != expected_seq {
+                        // A retry of a batch whose receipt was lost finds its own events already
+                        // written; that batch is acknowledged by the head it produced. Anything
+                        // else is a conflict.
+                        if let Some(head) = self.replay_head(expected_seq, events).await? {
+                            return Ok(head);
+                        }
+                        return Err(journal_error("Journal position changed"));
+                    }
+                    let turn_id = state
+                        .current_turn_id
+                        .clone()
+                        .ok_or_else(|| journal_error("No turn to commit into"))?;
+                    let turn = self
+                        .backend
+                        .turn(&self.thread, &turn_id)
+                        .await
+                        .map_err(convert)?;
+                    if turn.status.terminal() {
+                        return Err(journal_error("Turn is already settled"));
+                    }
+                    (
+                        turn_id,
+                        turn.revision,
+                        state.epoch,
+                        state.owner,
+                        state.lease_until,
+                    )
+                }
+            };
+            let mut commit = Commit::new(batch_id, revision, TurnStatus::Running);
+            // The batch's tool facts land in the same transaction as the entries that imply them.
+            let facts = if self.tool_facts {
+                tool_facts::from_batch(&turn_id, events, self.catalog.as_deref())?
+            } else {
+                tool_facts::ToolFacts::default()
+            };
+            commit.tools = facts.intents;
+            commit.dispatches = facts.dispatches;
+            commit.results = facts.results;
+            // Model facts ride the same transaction as the journal entries that imply them, so a
+            // real provider call costs no extra commit (and a tick that writes no model fact
+            // writes no model record).
+            commit.model_calls = model_facts::from_batch(events)?;
+            commit.journal = Some(JournalAppend {
+                expected_position: expected_seq,
+                entries,
+            });
+            // The batch's native state becomes the thread's checkpoint. A batch without one
+            // leaves the committed checkpoint where it is: sending it again made every journal
+            // fact re-encode and re-hash the whole conversation. `null` means "keep the current
+            // state" to the backend.
+            commit.checkpoint = checkpoint::from_batch(events)?.unwrap_or(Value::Null);
+            agentscope_core::diag::mark("djournal:facts");
+            if let Err(error) = self.backend.commit(&lease, commit).await {
+                // Whatever the thread looked like when it was last seen, it is not that any more.
+                self.forget_committed();
+                if used_cache {
+                    allow_cache = false;
+                    continue;
+                }
+                // The position was taken between the read and the commit: the writer may have
+                // been this very batch, whose receipt was lost, or another batch entirely.
+                if let Some(head) = self.replay_head(expected_seq, events).await? {
+                    return Ok(head);
+                }
+                return Err(convert(error));
             }
-            return Err(convert(error));
+            agentscope_core::diag::mark("djournal:stored");
+            // The append is atomic and applies exactly this batch (`apply_journal` refuses a stale
+            // position and bumps it once per entry), so the new head is known here. Reading the
+            // thread document again would parse it a second time in every commit.
+            let seq = expected_seq + events.len() as u64;
+            {
+                let mut committed = self
+                    .committed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *committed = Some(Committed {
+                    seq,
+                    revision: revision + 1,
+                    turn_id,
+                });
+            }
+            return Ok(Head {
+                seq,
+                epoch,
+                owner,
+                lease_until,
+                commit_id: None,
+            });
         }
-        agentscope_core::diag::mark("djournal:stored");
-        // The append is atomic and applies exactly this batch (`apply_journal` refuses a stale
-        // position and bumps it once per entry), so the new head is known here. Reading the
-        // thread document again would parse it a second time in every commit.
-        Ok(Head {
-            seq: expected_seq + events.len() as u64,
-            epoch: state.epoch,
-            owner: state.owner,
-            lease_until: state.lease_until,
-            commit_id: None,
-        })
     }
 
     async fn read_after(&self, after: u64, limit: usize) -> CoreResult<Vec<JournalEvent>> {
