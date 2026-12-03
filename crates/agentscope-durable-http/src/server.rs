@@ -24,7 +24,7 @@ use agentscope_durable::{
     SessionKey, SessionSpec, SessionView, Snapshot, StepPage, ThreadKey, ThreadPage, ThreadSpec,
     ThreadStateView, ThreadView, ToolExecution, TurnControl, TurnPage, TurnReceipt, TurnView,
 };
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
@@ -33,6 +33,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
+use crate::hands::{HandsCommand, HandsEvent, HandsHub, HandsReceipt};
 use crate::wire::{self, CONTENT_TYPE_SSE, HEADER_LAST_EVENT_ID};
 
 /// A backend plus the route prefix it is mounted under.
@@ -40,6 +41,7 @@ use crate::wire::{self, CONTENT_TYPE_SSE, HEADER_LAST_EVENT_ID};
 pub struct DurableService {
     backend: Arc<dyn SessionBackend>,
     prefix: String,
+    hands: Option<Arc<HandsHub>>,
 }
 
 impl DurableService {
@@ -51,11 +53,27 @@ impl DurableService {
         Self {
             backend,
             prefix: prefix.into(),
+            hands: None,
         }
+    }
+
+    /// Mounts the broker-free Hands channel (commands, receipts, events).
+    ///
+    /// A service without a hub answers `UNAVAILABLE` on those routes: a host that does not run
+    /// Hands must not pretend it does.
+    pub fn with_hands(mut self, hub: Arc<HandsHub>) -> Self {
+        self.hands = Some(hub);
+        self
     }
 
     pub fn backend(&self) -> &Arc<dyn SessionBackend> {
         &self.backend
+    }
+
+    fn hands(&self) -> Result<&Arc<HandsHub>, DurableError> {
+        self.hands.as_ref().ok_or_else(|| {
+            DurableError::unavailable("this service does not mount the Hands channel")
+        })
     }
 
     /// The router, state already attached; mount it wherever the host serves HTTP.
@@ -889,10 +907,126 @@ fn stream_response(
         .map_err(|error| HttpFailure::from(DurableError::unavailable(error.to_string())))
 }
 
+// ---------------------------------------------------------------- hands
+
+#[derive(Debug, Deserialize)]
+struct HandsQuery {
+    after: Option<u64>,
+    limit: Option<usize>,
+    interval_ms: Option<u64>,
+}
+
+/// What Hands has not acknowledged yet.
+async fn hands_commands(
+    State(service): State<DurableService>,
+    Query(query): Query<HandsQuery>,
+) -> Api<Vec<HandsCommand>> {
+    let hub = service.hands()?;
+    let limit = query.limit.unwrap_or(64);
+    wire::page_limit(limit)?;
+    Ok(Json(hub.mailbox.commands(query.after.unwrap_or(0), limit)?))
+}
+
+/// The long-lived command stream Hands drains; `Last-Event-ID` resumes it.
+async fn hands_command_stream(
+    State(service): State<DurableService>,
+    headers: HeaderMap,
+    Query(query): Query<HandsQuery>,
+) -> Result<Response, HttpFailure> {
+    let hub = service.hands()?.clone();
+    let limit = query.limit.unwrap_or(64);
+    wire::page_limit(limit)?;
+    let interval = Duration::from_millis(query.interval_ms.unwrap_or(250).max(1));
+    let after = headers
+        .get(HEADER_LAST_EVENT_ID)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .or(query.after)
+        .unwrap_or(0);
+    let stream = command_stream(hub.mailbox.clone(), after, limit, interval);
+    Response::builder()
+        .header(CONTENT_TYPE, CONTENT_TYPE_SSE)
+        .header(CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .map_err(|error| HttpFailure::from(DurableError::unavailable(error.to_string())))
+}
+
+/// Hands took responsibility for a command: stop delivering it.
+async fn hands_receipt(
+    State(service): State<DurableService>,
+    Json(receipt): Json<HandsReceipt>,
+) -> Api<bool> {
+    let hub = service.hands()?;
+    if receipt.accepted {
+        hub.mailbox.acknowledge(&receipt.request_id)?;
+    }
+    Ok(Json(receipt.accepted))
+}
+
+/// Hands reports a terminal result: the ledger, not the stream, is the authority.
+async fn hands_event(
+    State(service): State<DurableService>,
+    Json(event): Json<HandsEvent>,
+) -> Api<bool> {
+    event.validate()?;
+    let hub = service.hands()?;
+    if hub.ledger.get(&event.execution_id)?.is_none() {
+        // A late event for an execution the ledger has already pruned must not resurrect it.
+        return Ok(Json(false));
+    }
+    hub.ledger.finish(&event.execution_id, &event.result)?;
+    Ok(Json(true))
+}
+
+/// Polls the mailbox and forwards new commands with their sequence as the SSE id.
+fn command_stream(
+    mailbox: Arc<dyn crate::hands::CommandMailbox>,
+    after: u64,
+    limit: usize,
+    interval: Duration,
+) -> impl futures::Stream<Item = Result<Bytes, std::convert::Infallible>> {
+    futures::stream::unfold(
+        (mailbox, after, false),
+        move |(mailbox, after, first)| async move {
+            if !first {
+                tokio::time::sleep(interval).await;
+            }
+            match mailbox.commands(after, limit) {
+                Ok(commands) if commands.is_empty() => Some((
+                    Ok(Bytes::from_static(b": heartbeat\n\n")),
+                    (mailbox, after, true),
+                )),
+                Ok(commands) => {
+                    let mut frames = String::new();
+                    let mut cursor = after;
+                    for command in &commands {
+                        if let Ok(body) = serde_json::to_string(command) {
+                            frames.push_str(&format!(
+                                "id: {}\nevent: command\ndata: {body}\n\n",
+                                command.sequence
+                            ));
+                            cursor = command.sequence;
+                        }
+                    }
+                    Some((Ok(Bytes::from(frames)), (mailbox, cursor, true)))
+                }
+                Err(error) => {
+                    let body = format!("event: error\ndata: {}\n\n", error.message());
+                    Some((Ok(Bytes::from(body)), (mailbox, after, true)))
+                }
+            }
+        },
+    )
+}
+
 // ---------------------------------------------------------------- routes
 
 fn routes() -> Router<DurableService> {
     Router::new()
+        .route("/hands/commands", get(hands_commands))
+        .route("/hands/commands/stream", get(hands_command_stream))
+        .route("/hands/receipts", post(hands_receipt))
+        .route("/hands/events", post(hands_event))
         .route("/sessions", post(create))
         .route("/sessions/:ns/:sid", get(session))
         .route("/sessions/:ns/:sid/close", post(close_session))

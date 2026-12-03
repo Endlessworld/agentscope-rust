@@ -23,6 +23,13 @@ use serde::de::DeserializeOwned;
 mod client;
 mod wire;
 
+pub mod hands;
+
+pub use hands::{
+    claim_command, Acknowledged, CommandKind, CommandMailbox, HandsCommand, HandsEvent, HandsHub,
+    HandsReceipt, MemoryCommandMailbox, RecordStoreCommandMailbox, SseHandsExecutor,
+};
+
 pub use client::{
     claim_request, commit_request, events_request, events_request_with, frame_request,
     receipt_request, HttpBackend, HttpSessionBackend,

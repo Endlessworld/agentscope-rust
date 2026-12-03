@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::brain::{Brain, BrainView};
 use crate::hands::Hands;
 use crate::intent::{Intent, IntentKind};
+use crate::previews::{PreviewFeed, DEFAULT_CAPACITY};
 
 /// The signal key an effect result is written back under.
 ///
@@ -67,6 +68,17 @@ impl Worker {
             hands,
             preview: Mutex::new(None),
         }
+    }
+
+    /// Installs a bounded feed and returns it, so a host can render live frames from `step`.
+    ///
+    /// This is the host entry point the preview paths were missing: without it the sink stays
+    /// uninstalled and every frame is dropped before it is produced. Calling it again replaces
+    /// the feed; the previous one simply stops receiving frames.
+    pub fn take_previews(&self) -> PreviewFeed {
+        let feed = PreviewFeed::new(DEFAULT_CAPACITY);
+        self.set_preview_sink(feed.sink());
+        feed
     }
 
     /// Installs the sink every subsequent [`step`](Self::step) forwards previews to.

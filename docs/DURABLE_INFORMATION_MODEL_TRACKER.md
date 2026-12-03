@@ -318,3 +318,6 @@ cargo fmt --all -- --check
 | 2026-11-20 | **L37（长会话写放大修复）**：ceiling 分支不再无条件 trim（要求 256KB 净增长），SQLite `VACUUM` 增加 freelist 阈值（≥2MB 且 ≥1/4 文件）；修复「scope 常驻 >12MB 的长会话每次提交全库重写」的 90–180MB/s 写入。 |
 | 2026-11-20 | **L38（恢复路径内存峰值）**：`finish_transcript` 消费式构建、删掉 `replay_notifications` 里多余的 projection fold、通知改流式；修复 `session/load` 后 25MB → 50MB 的内存翻倍。 |
 | 2026-11-20 | **第 5–7 项探针证伪**：`djournal:stored` 的这三类载荷由 recorder 层写入，`apply_journal` 置空探针后 `sbytes`/`djournal:stored` 逐字节不变；去重需改 wire（`PROTOCOL_VERSION`）或 store 层还原（X19 同源），收益仅 −555KB 磁盘/内存 0 → 优先级降到暂不做。 |
+| 2026-12-04 | **Hands 三段式账本（`#4574` 步骤 4）**：`execution_store.rs` 由 `put/get/pending/settle` 二态改为 `admit`（幂等受理）→ `claim`/`begin`（发布租约，`Dispatched`）→ `finish`/`mark_unknown`（确认）；`DispatchRecord` 加 `lease_until`（默认 30s），过期租约统一转 `Unknown` 且不重发；`put_batch`/`finish_batch` 在 `RecordStore` 实现里为单事务。`QueuedExecutor`（新增 `start_batch`）与 RocketMQ `worker` 已适配。 |
+| 2026-12-04 | **无 broker Hands（`#4573`）**：`durable-http` 新增 `hands` 模块——`CommandMailbox`（内存/`RecordStore` 持久）、`SseHandsExecutor`（Brain 侧投命令 + 读账本）、`claim_command`（Hands 侧领租约），以及 `/hands/commands`、`/hands/commands/stream`（SSE）、`/hands/receipts`、`/hands/events` 四个端点；需 `DurableService::with_hands` 显式开启，未开启时返回 `UNAVAILABLE`。 |
+| 2026-12-04 | **预览通道有主（`#4574` 步骤 2）**：新增 `Worker::take_previews()`（建立有界 `PreviewFeed` 并安装 sink）；未调用时行为与改动前一致，预览仍不入账本、不入 journal。 |

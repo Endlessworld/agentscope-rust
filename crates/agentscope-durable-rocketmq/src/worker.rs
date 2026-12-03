@@ -2,9 +2,10 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agentscope_durable::execution_store::{DispatchRecord, DispatchState, ExecutionStore};
+use agentscope_durable::execution_store::{
+    DispatchRecord, DispatchState, ExecutionStore, DEFAULT_PUBLICATION_LEASE_MILLIS,
+};
 use agentscope_durable::executor::Executor;
-use agentscope_durable::now_millis;
 
 use crate::broker::Broker;
 use crate::cursor::Cursor;
@@ -78,20 +79,32 @@ impl<B: Broker, E: Executor> RocketMqWorker<B, E> {
         let Some(request) = &envelope.request else {
             return Ok(false);
         };
+        // At-least-once delivery: only an admitted-but-unsent record is runnable. A record that
+        // was already published, settled or declared unknown is never run a second time.
         if let Some(record) = self.ledger_get(&envelope.execution_id)? {
             if record.state != DispatchState::Pending {
                 return Ok(false);
             }
         }
-        let record = DispatchRecord {
-            execution_id: envelope.execution_id.clone(),
-            request: request.clone(),
-            state: DispatchState::Dispatched,
-            attempts: envelope.attempt.max(1),
-            dispatched_at: now_millis(),
-            result: None,
+        // Segment 1: admit, so an intent that dies before publishing is still known.
+        self.store
+            .admit(std::slice::from_ref(request))
+            .map_err(|error| {
+                BrokerError::invalid(format!("ledger admit `{}`: {error}", envelope.execution_id))
+            })?;
+        // Segment 2: claim the publication lease.
+        let record = self
+            .store
+            .begin(&envelope.execution_id, DEFAULT_PUBLICATION_LEASE_MILLIS)
+            .map_err(|error| {
+                BrokerError::invalid(format!("ledger claim `{}`: {error}", envelope.execution_id))
+            })?;
+        let Some(record) = record else {
+            return Ok(false);
         };
-        self.ledger_put(&record)?;
+        if record.state != DispatchState::Dispatched {
+            return Ok(false);
+        }
         match self.local.start(request).await {
             Ok(result) => {
                 if result.state == agentscope_durable::types::ExecutionState::Pending {
@@ -103,9 +116,14 @@ impl<B: Broker, E: Executor> RocketMqWorker<B, E> {
             }
             Err(_) => {
                 // It may already have run: record the doubt, never a retryable `Pending`.
-                let mut unknown = record;
-                unknown.state = DispatchState::Unknown;
-                self.ledger_put(&unknown)?;
+                self.store
+                    .mark_unknown(&envelope.execution_id, "the hands executor failed")
+                    .map_err(|error| {
+                        BrokerError::invalid(format!(
+                            "ledger unknown `{}`: {error}",
+                            envelope.execution_id
+                        ))
+                    })?;
             }
         }
         Ok(true)
@@ -133,12 +151,6 @@ impl<B: Broker, E: Executor> RocketMqWorker<B, E> {
         self.store
             .get(execution_id)
             .map_err(|error| BrokerError::invalid(format!("ledger read: {error}")))
-    }
-
-    fn ledger_put(&self, record: &DispatchRecord) -> Result<(), BrokerError> {
-        self.store
-            .put(record)
-            .map_err(|error| BrokerError::invalid(format!("ledger write: {error}")))
     }
 
     fn ledger_settle(

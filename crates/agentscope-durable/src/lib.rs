@@ -34,7 +34,8 @@ pub use delegation::{child_thread_id, fork_thread, DelegationExecutor};
 pub use error::{DurableError, ErrorCode, Result};
 pub use event_filter::{is_terminal_event, DeltaFilter, EventStreamOptions};
 pub use execution_store::{
-    DispatchRecord, DispatchState, ExecutionStore, MemoryExecutionStore, RecordStoreExecutionStore,
+    Admission, DispatchRecord, DispatchState, ExecutionStore, MemoryExecutionStore, Publication,
+    RecordStoreExecutionStore, DEFAULT_PUBLICATION_LEASE_MILLIS,
 };
 pub use executor::{Executor, ExecutorCapabilities, ExecutorRegistry, DEFAULT_EXECUTOR};
 pub use harness_adapter::{AdapterCapabilities, EventSink, HarnessAdapter, HarnessContext};

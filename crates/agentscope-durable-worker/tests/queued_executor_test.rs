@@ -103,6 +103,8 @@ fn dispatched_record() -> DispatchRecord {
         state: DispatchState::Dispatched,
         attempts: 1,
         dispatched_at: now_millis() - 10_000,
+        // A live lease: the record was published by a process that is still here.
+        lease_until: Some(now_millis() + 60_000),
         result: None,
     }
 }
