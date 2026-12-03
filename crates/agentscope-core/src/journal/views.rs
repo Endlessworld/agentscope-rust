@@ -364,10 +364,10 @@ pub(crate) async fn replay_views(
             if let Some(fold) = transcript.as_mut() {
                 apply_transcript_event(fold, event)?;
             }
-            hook(event)
+            Ok(())
         })();
         match folded {
-            Ok(()) => Ok(()),
+            Ok(()) => {}
             Err(error) if !event.required => {
                 tracing::warn!(
                     seq = event.seq,
@@ -375,10 +375,13 @@ pub(crate) async fn replay_views(
                     %error,
                     "skipping an unreadable session event"
                 );
-                Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
         }
+        // The hook is an inspection callback, not a fold: what it rejects (a reused run or turn
+        // id) is a caller mistake, never an unreadable optional event, so its error always
+        // propagates.
+        hook(event)
     };
     if start < upper {
         log.visit(start, upper, &mut visit).await?;
