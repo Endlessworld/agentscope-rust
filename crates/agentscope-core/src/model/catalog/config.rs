@@ -23,6 +23,8 @@ pub struct CatalogConfig {
     pub max_models_bytes: usize,
     pub max_api_bytes: usize,
     pub user_agent: String,
+    /// Read the cache through `catalog.v1.idx` instead of parsing the snapshot JSON.
+    pub index: bool,
 }
 
 impl Default for CatalogConfig {
@@ -39,6 +41,7 @@ impl Default for CatalogConfig {
             max_models_bytes: 1024 * 1024,
             max_api_bytes: 8 * 1024 * 1024,
             user_agent: format!("agentscope-rust/{}", env!("CARGO_PKG_VERSION")),
+            index: true,
         }
     }
 }
@@ -49,6 +52,7 @@ impl CatalogConfig {
         let mut config = Self::default();
         config.enabled = env_flag("AGENTSCOPE_MODEL_CATALOG", true);
         config.use_api = env_flag("AGENTSCOPE_MODEL_CATALOG_API", true);
+        config.index = env_flag("AGENTSCOPE_MODEL_CATALOG_INDEX", true);
         if let Some(value) = env_string("AGENTSCOPE_MODEL_CATALOG_DIR") {
             config.cache_dir = PathBuf::from(value);
         }

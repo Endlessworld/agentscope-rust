@@ -75,15 +75,14 @@ pub fn provider_protocol(provider_id: &str) -> ApiProtocol {
 /// configuration that cannot connect. Non-chat models (embeddings, images, …)
 /// are skipped for the same reason: the wizard configures a chat agent.
 pub fn catalog_providers(snapshot: &CatalogSnapshot) -> Vec<CatalogProvider> {
-    let mut grouped: BTreeMap<&str, Vec<&ModelDescriptor>> = BTreeMap::new();
-    for descriptor in snapshot.entries.values() {
-        if descriptor.kind != ModelKind::Chat || descriptor.status == ModelStatus::Deprecated {
+    // Only provider, id, kind and status are needed, which the summary table has without parsing
+    // a descriptor -- on a lazy snapshot that is the difference between ~10k record reads and none.
+    let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for entry in snapshot.entries_summary() {
+        if entry.kind != ModelKind::Chat || entry.status == ModelStatus::Deprecated {
             continue;
         }
-        grouped
-            .entry(descriptor.provider.as_str())
-            .or_default()
-            .push(descriptor);
+        grouped.entry(entry.provider).or_default().push(entry.id);
     }
 
     let mut providers = Vec::with_capacity(grouped.len());
@@ -96,12 +95,12 @@ pub fn catalog_providers(snapshot: &CatalogSnapshot) -> Vec<CatalogProvider> {
         else {
             continue;
         };
-        models.sort_by(|left, right| left.id.cmp(&right.id));
+        models.sort_unstable();
         providers.push(CatalogProvider {
             id: id.to_string(),
             base_url,
             env: snapshot.provider_env.get(id).cloned().unwrap_or_default(),
-            models: models.into_iter().map(|model| model.id.clone()).collect(),
+            models: models.into_iter().map(ToString::to_string).collect(),
             protocol: provider_protocol(id),
         });
     }

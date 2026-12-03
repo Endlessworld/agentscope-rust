@@ -226,6 +226,78 @@ fn catalog_real_file_and_session_new() {
     drop(session);
 }
 
+/// What `session/new` pays for the catalog now that the index exists.
+///
+/// Run it twice: the first run finds only `catalog.v1.json` (an install that predates the index),
+/// pays the parse once and writes the index; the second run is the steady state every later
+/// process sees -- a lazy table, no 8 MB parse, no 17 MB resident.
+#[test]
+#[ignore = "offline diagnostic: reads the real catalog file"]
+fn catalog_index_makes_session_new_cheap() {
+    use agentscope_core::model::catalog::{CatalogConfig, ModelCatalog, ResolveRequest};
+
+    let config = CatalogConfig::from_env();
+    let index_path = config.cache_dir.join("catalog.v1.idx");
+    eprintln!(
+        "[catalog] index on disk: {}",
+        match std::fs::metadata(&index_path) {
+            Ok(meta) => format!("{} bytes", meta.len()),
+            Err(_) => "absent (first run builds it)".to_string(),
+        }
+    );
+
+    let base = mem::live_bytes();
+    let catalog = ModelCatalog::global();
+    assert!(catalog.ensure_loaded(), "catalog table");
+    eprintln!(
+        "[catalog] after load: live=+{}KB materialized={} has_table={}",
+        (mem::live_bytes() - base) / 1024,
+        catalog.is_loaded(),
+        catalog.has_table()
+    );
+
+    // The listing `session/new` performs (`catalog_providers`).
+    let snapshot = catalog.snapshot();
+    let providers = agentscope_extensions_acp::setup::catalog_providers(&snapshot);
+    let models: usize = providers.iter().map(|provider| provider.models.len()).sum();
+    eprintln!(
+        "[catalog] after listing: providers={} models={} live=+{}KB",
+        providers.len(),
+        models,
+        (mem::live_bytes() - base) / 1024
+    );
+
+    // The per-model cards `session/new` resolves for the configured models.
+    let mut resolved = 0usize;
+    for provider in providers.iter().take(8) {
+        for id in provider.models.iter().take(8) {
+            let local = [id.clone()];
+            let request = ResolveRequest {
+                provider_key: Some(provider.id.as_str()),
+                model_id: id,
+                base_url: Some(provider.base_url.as_str()),
+                local_models: &local,
+            };
+            if catalog.resolve(&request).descriptor.is_some() {
+                resolved += 1;
+            }
+        }
+    }
+    eprintln!(
+        "[catalog] after resolve: {resolved} descriptors, live=+{}KB materialized={}",
+        (mem::live_bytes() - base) / 1024,
+        catalog.is_loaded()
+    );
+
+    // Releasing hands the descriptors back but keeps the index: lookups keep working.
+    eprintln!(
+        "[catalog] release={} live=+{}KB has_table={}",
+        catalog.release_snapshot(),
+        (mem::live_bytes() - base) / 1024,
+        catalog.has_table()
+    );
+}
+
 /// The core question: drive the real session for many growing turns and watch whether the live
 /// heap tracks "one latest context" (roughly linear in context size, no per-version retention) or
 /// blows up with the number of turns.

@@ -50,57 +50,53 @@ pub fn resolve(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>) -> Reso
     // 1) provider-exact key.
     for provider in &provider_candidates {
         if let Some(descriptor) = snapshot.get(&format!("{provider}/{bare}")) {
-            return found(descriptor, MatchKind::ExactProvider, 1.0, Some(provider));
+            return found(&descriptor, MatchKind::ExactProvider, 1.0, Some(provider));
         }
         if bare != raw {
             if let Some(descriptor) = snapshot.get(&format!("{provider}/{raw}")) {
-                return found(descriptor, MatchKind::ExactProvider, 1.0, Some(provider));
+                return found(&descriptor, MatchKind::ExactProvider, 1.0, Some(provider));
             }
         }
     }
 
     // 2) bare exact (only when it is unambiguous).
-    if let Some(candidates) = snapshot.by_bare.get(&bare_lower) {
-        if candidates.len() == 1 {
-            return found(&candidates[0], MatchKind::ExactBare, 0.95, None);
-        }
-        if let Some(descriptor) = pick_provider(candidates, &provider_candidates) {
-            return found(descriptor, MatchKind::ExactProvider, 0.95, None);
-        }
+    let bare_candidates = snapshot.bare_candidates(&bare_lower);
+    if bare_candidates.len() == 1 {
+        return found(&bare_candidates[0], MatchKind::ExactBare, 0.95, None);
+    }
+    if let Some(descriptor) = pick_provider(&bare_candidates, &provider_candidates) {
+        return found(descriptor, MatchKind::ExactProvider, 0.95, None);
     }
 
     // 3) canonical id (only after exact matches).
-    if let Some(candidates) = snapshot.by_canonical.get(&raw_lower) {
-        if candidates.len() == 1 {
-            return found(&candidates[0], MatchKind::Canonical, 0.9, None);
-        }
-        if let Some(descriptor) = pick_provider(candidates, &provider_candidates) {
-            return found(descriptor, MatchKind::Canonical, 0.9, None);
-        }
+    let canonical_candidates = snapshot.canonical_candidates(&raw_lower);
+    if canonical_candidates.len() == 1 {
+        return found(&canonical_candidates[0], MatchKind::Canonical, 0.9, None);
+    }
+    if let Some(descriptor) = pick_provider(&canonical_candidates, &provider_candidates) {
+        return found(descriptor, MatchKind::Canonical, 0.9, None);
     }
 
     // 4) normalized id. `-free` is only stripped here, never before exact matching.
     let (normalized, stripped_free) = normalize_for_match(&bare_lower, request.provider_key);
     if !normalized.is_empty() && normalized != bare_lower {
-        if let Some(candidates) = snapshot.by_bare.get(&normalized) {
-            if let Some(descriptor) = unique_or_provider(candidates, &provider_candidates) {
-                if !(stripped_free && descriptor.context_window > DEFAULT_CONTEXT_WINDOW) {
-                    return found(descriptor, MatchKind::Normalized, 0.7, None);
-                }
+        let candidates = snapshot.bare_candidates(&normalized);
+        if let Some(descriptor) = unique_or_provider(&candidates, &provider_candidates) {
+            if !(stripped_free && descriptor.context_window > DEFAULT_CONTEXT_WINDOW) {
+                return found(descriptor, MatchKind::Normalized, 0.7, None);
             }
         }
-        if let Some(candidates) = snapshot.by_canonical.get(&normalized) {
-            if let Some(descriptor) = unique_or_provider(candidates, &provider_candidates) {
-                if !(stripped_free && descriptor.context_window > DEFAULT_CONTEXT_WINDOW) {
-                    return found(descriptor, MatchKind::Normalized, 0.7, None);
-                }
+        let candidates = snapshot.canonical_candidates(&normalized);
+        if let Some(descriptor) = unique_or_provider(&candidates, &provider_candidates) {
+            if !(stripped_free && descriptor.context_window > DEFAULT_CONTEXT_WINDOW) {
+                return found(descriptor, MatchKind::Normalized, 0.7, None);
             }
         }
     }
 
     // 5) prefix consensus. Require at least two candidates so a single lookalike
     //    (`m2.5` vs `m2.5-highspeed`) cannot silently redefine a model.
-    let candidates = prefix_candidates(snapshot, &normalized, &provider_candidates);
+    let candidates = snapshot.prefix_matches(&normalized, &provider_candidates);
     if candidates.len() >= 2 {
         let first = &candidates[0];
         if candidates.iter().all(|candidate| {
@@ -162,37 +158,21 @@ fn prefix_candidates(
     normalized: &str,
     providers: &[String],
 ) -> Vec<Arc<ModelDescriptor>> {
-    if normalized.is_empty() {
-        return Vec::new();
-    }
-    let mut candidates: Vec<Arc<ModelDescriptor>> = snapshot
-        .entries
-        .values()
-        .filter(|descriptor| {
-            if !providers.is_empty() && !providers.iter().any(|p| p == &descriptor.provider) {
-                return false;
-            }
-            let id = descriptor.id.to_ascii_lowercase();
-            id != normalized && (id.starts_with(normalized) || normalized.starts_with(&id))
-        })
-        .cloned()
-        .collect();
-    candidates.sort_by(|a, b| a.key.cmp(&b.key));
-    candidates
+    snapshot.prefix_matches(normalized, providers)
 }
 
 fn provider_candidates(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(hint) = request.provider_key {
         let hint = hint.trim();
-        if !hint.is_empty() && snapshot.by_provider.contains_key(hint) {
+        if !hint.is_empty() && snapshot.has_provider(hint) {
             candidates.push(hint.to_string());
         }
     }
 
     // A `Provider/model` prefix can name a catalog provider directly.
     if let Some((prefix, _)) = request.model_id.split_once('/') {
-        if snapshot.by_provider.contains_key(prefix) && !candidates.iter().any(|p| p == prefix) {
+        if snapshot.has_provider(prefix) && !candidates.iter().any(|p| p == prefix) {
             candidates.push(prefix.to_string());
         }
     }
@@ -233,9 +213,7 @@ fn provider_candidates(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>)
 }
 
 fn overlap_score(snapshot: &CatalogSnapshot, provider: &str, local_models: &[String]) -> usize {
-    let Some(entries) = snapshot.by_provider.get(provider) else {
-        return 0;
-    };
+    let entries = snapshot.provider_models(provider);
     let local: Vec<String> = local_models
         .iter()
         .map(|model| model.trim().to_ascii_lowercase())

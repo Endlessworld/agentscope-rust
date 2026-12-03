@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use super::index::CatalogIndex;
 use super::types::{CatalogSnapshot, SourceInfo, CATALOG_SCHEMA_VERSION};
 use crate::Result;
 
@@ -28,6 +29,16 @@ impl CatalogStorage {
 
     pub fn snapshot_path(&self) -> PathBuf {
         self.root.join("catalog.v1.json")
+    }
+
+    /// Prebuilt lookup table written next to the snapshot (see [`super::index`]).
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join("catalog.v1.idx")
+    }
+
+    /// Opens the on-disk index. A missing, truncated, or version-mismatched file is a cache miss.
+    pub fn open_index(&self) -> Option<CatalogIndex> {
+        CatalogIndex::open(&self.index_path())
     }
 
     pub fn raw_path(&self, name: &str) -> PathBuf {
@@ -54,9 +65,29 @@ impl CatalogStorage {
         Some(snapshot)
     }
 
+    /// Writes the snapshot and the index that goes with it.
+    ///
+    /// The index is built here -- not before the next `session/new` -- because this is the one
+    /// moment the whole table is already parsed and in memory. It is written second, so an
+    /// interrupted write leaves the previous index next to a newer snapshot; the index is
+    /// self-contained, so a reader still gets a consistent (if older) table and the next refresh
+    /// rewrites both.
     pub fn write_snapshot(&self, snapshot: &CatalogSnapshot) -> Result<()> {
+        // A lazy snapshot holds no descriptors; writing it would erase the cache.
+        if snapshot.entries.is_empty() && snapshot.index.is_some() {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec(snapshot)?;
-        write_atomic(&self.snapshot_path(), &bytes)
+        let index = if snapshot.entries.is_empty() {
+            None
+        } else {
+            Some(CatalogIndex::build(snapshot)?)
+        };
+        write_atomic(&self.snapshot_path(), &bytes)?;
+        match index {
+            Some(index) => write_atomic(&self.index_path(), &index),
+            None => Ok(()),
+        }
     }
 
     pub fn read_raw(&self, name: &str) -> Option<Vec<u8>> {
@@ -83,9 +114,10 @@ impl CatalogStorage {
         let _ = fs::remove_file(self.meta_path(name));
     }
 
-    /// Removes the normalized snapshot.
+    /// Removes the normalized snapshot and its index.
     pub fn remove_snapshot(&self) {
         let _ = fs::remove_file(self.snapshot_path());
+        let _ = fs::remove_file(self.index_path());
     }
 }
 

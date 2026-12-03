@@ -24,12 +24,16 @@
 
 | 组成 | live 堆 | 说明 |
 |---|---|---|
-| 模型目录 `~/.agentscope/model-catalog/catalog.v1.json`（7.4 MB JSON） | **15.6 MB / 215,788 块** | `ModelCatalog::global()` 启动即 `read_snapshot()` 解析成结构 |
+| 模型目录 `~/.agentscope/model-catalog/catalog.v1.json`（7.9 MB JSON）+ `catalog.v1.idx` | **约 0.6–1.3 MB**（惰性索引） | 惰性加载：只读 `catalog.v1.idx` 的键表（~0.6 MB），descriptor 按需读；整表 17 MB 只在刷新时短暂存在 |
 | 其余全部（runtime、工具表、配置、日志） | 0.2 MB / 506 块 | `live 0.2MB blocks 506` |
 | 进程固定开销（镜像 + CRT + 系统 DLL） | — | 约 6.6 MB WS |
 
 关掉目录（`AGENTSCOPE_MODEL_CATALOG=0`）后 live 堆从 15.6 MB 掉到 0.2 MB、WS 从 25.9 掉到 6.9 MB
 —— 这就是 26 MB 的主因。（嵌入版不能关：目录提供模型能力位，关掉等于减功能。）
+
+> 2026-12-03：上表是索引化之前的基线。现在目录以 `catalog.v1.idx` 惰性加载（键表 ~0.6 MB），
+> 实测 `ensure_loaded()` 仅 +778 KB、`materialized=false`；整表 17 MB 只在 refresh 期间存在，
+> 由 `release_catalog_if_unused` 立刻换回惰性视图。`AGENTSCOPE_MODEL_CATALOG_INDEX=0` 可回到老路径。
 
 ## 开关
 

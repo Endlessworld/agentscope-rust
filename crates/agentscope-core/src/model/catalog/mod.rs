@@ -5,6 +5,7 @@
 //! atomic on-disk write. All lookup APIs are synchronous and never perform I/O.
 
 pub mod config;
+pub mod index;
 pub mod refresh;
 pub mod resolve;
 pub mod source;
@@ -26,7 +27,7 @@ pub use refresh::{CatalogFetcher, FetchResponse, FetchStatus, HttpFetcher};
 pub use resolve::{resolve, ResolveRequest};
 pub use store::CatalogStorage;
 pub use types::{
-    CatalogConfidence, CatalogEvent, CatalogSnapshot, Cost, MatchKind, ModalitySet,
+    CatalogConfidence, CatalogEvent, CatalogSnapshot, Cost, EntrySummary, MatchKind, ModalitySet,
     ModelDescriptor, ModelKind, ModelStatus, ReasoningOption, Resolution, SourceInfo, UseCaseSet,
     CATALOG_SCHEMA_VERSION, DEFAULT_CONTEXT_WINDOW, DEFAULT_RESERVED_OUTPUT, MAX_SAFETY_MARGIN,
 };
@@ -81,14 +82,10 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
-    /// Builds a catalog and loads the normalized disk snapshot, if present.
+    /// Builds a catalog and loads the cached table, if present.
     pub fn new(config: CatalogConfig) -> Self {
         let storage = CatalogStorage::new(config.cache_dir.clone());
-        let snapshot = if config.enabled {
-            storage.read_snapshot()
-        } else {
-            None
-        };
+        let snapshot = load_snapshot(&config, &storage);
         let fetcher = Arc::new(HttpFetcher::new(config.timeout));
         Self::build(config, storage, fetcher, snapshot)
     }
@@ -96,11 +93,8 @@ impl ModelCatalog {
     /// Builds a catalog with an injected fetcher (tests, enterprise mirrors, fixtures).
     pub fn with_fetcher(config: CatalogConfig, fetcher: Arc<dyn CatalogFetcher>) -> Self {
         let storage = CatalogStorage::new(config.cache_dir.clone());
-        let snapshot = if config.enabled {
-            storage.read_snapshot()
-        } else {
-            None
-        };
+        let snapshot = load_snapshot(&config, &storage);
+        let fetcher: Arc<dyn CatalogFetcher> = fetcher;
         Self::build(config, storage, fetcher, snapshot)
     }
 
@@ -169,39 +163,58 @@ impl ModelCatalog {
         self.inner.snapshot.read().unwrap().clone()
     }
 
-    /// Whether the parsed table is currently resident.
+    /// Whether the full descriptor table is currently materialized.
+    ///
+    /// A lazy snapshot (see [`CatalogIndex`](super::index::CatalogIndex)) answers the same lookups
+    /// from ~0.6 MB and reports `false` here: this answers "is the ~17 MB table resident".
     pub fn is_loaded(&self) -> bool {
         !self.snapshot().entries.is_empty()
     }
 
-    /// Drops the parsed table, keeping only the metadata that keeps the refresh schedule honest
-    /// (schema version, generation, sources, `fetched_at`).
+    /// Whether any table (materialized or lazy) can answer a lookup.
+    pub fn has_table(&self) -> bool {
+        self.snapshot().has_table()
+    }
+
+    /// Drops the materialized table, keeping a lazy view of the same generation (and the metadata
+    /// that keeps the refresh schedule honest).
     ///
-    /// The table costs ~15 MB for ~9k models and is only needed to answer 「which models are
-    /// there」 -- `session/new`, `initialize`, a model switch. A host whose sessions have all bound
-    /// their model can hand the memory back; [`ensure_loaded`](Self::ensure_loaded) parses the file
-    /// again on the next listing. Returns whether anything was released.
+    /// A lazy snapshot answers every lookup from the on-disk index (~0.6 MB) instead of the table
+    /// (~17 MB): the next listing or resolution reads one descriptor, not the whole file. Returns
+    /// whether anything was released.
     pub fn release_snapshot(&self) -> bool {
         let current = self.snapshot();
         if current.entries.is_empty() {
             return false;
         }
-        let released = CatalogSnapshot {
-            schema_version: current.schema_version,
-            generation: current.generation,
-            sources: current.sources.clone(),
-            entries: HashMap::new(),
-            by_bare: HashMap::new(),
-            by_provider: HashMap::new(),
-            by_canonical: HashMap::new(),
-            provider_api: current.provider_api.clone(),
-            provider_env: current.provider_env.clone(),
-            fetched_at: current.fetched_at,
-        };
+        let released = self
+            .lazy_view(current.generation)
+            .unwrap_or_else(|| CatalogSnapshot {
+                schema_version: current.schema_version,
+                generation: current.generation,
+                sources: current.sources.clone(),
+                entries: HashMap::new(),
+                by_bare: HashMap::new(),
+                by_provider: HashMap::new(),
+                by_canonical: HashMap::new(),
+                provider_api: current.provider_api.clone(),
+                provider_env: current.provider_env.clone(),
+                fetched_at: current.fetched_at,
+                index: None,
+            });
         *self.inner.snapshot.write().unwrap() = Arc::new(released);
         // The cache holds `Resolution`s (and therefore descriptors) of the released table.
         self.inner.resolve_cache.write().unwrap().clear();
         true
+    }
+
+    /// A lazy snapshot of `generation`, when an index for exactly that generation is on disk.
+    fn lazy_view(&self, generation: u64) -> Option<CatalogSnapshot> {
+        if !self.inner.config.index {
+            return None;
+        }
+        let index = self.inner.storage.open_index()?;
+        (index.generation() == generation).then(|| CatalogSnapshot::from_index(index))
     }
 
     /// Loads the on-disk table when it is not resident. Returns whether a table is available.
@@ -209,13 +222,10 @@ impl ModelCatalog {
     /// A released table is **not** silently substituted by the caller's static fallback: that
     /// would change capability values (context window, modalities) behind the host's back.
     pub fn ensure_loaded(&self) -> bool {
-        if self.is_loaded() {
+        if self.snapshot().has_table() {
             return true;
         }
-        if !self.inner.config.enabled {
-            return false;
-        }
-        let Some(snapshot) = self.inner.storage.read_snapshot() else {
+        let Some(snapshot) = load_snapshot(&self.inner.config, &self.inner.storage) else {
             return false;
         };
         *self.inner.snapshot.write().unwrap() = Arc::new(snapshot);
@@ -251,7 +261,7 @@ impl ModelCatalog {
     /// was never loaded reports stale.
     pub fn is_stale(&self) -> bool {
         let snapshot = self.snapshot();
-        if snapshot.entries.is_empty() {
+        if !snapshot.has_table() {
             return snapshot.generation == 0;
         }
         let ttl = self.inner.config.ttl;
@@ -313,10 +323,11 @@ impl ModelCatalog {
     /// which is not the same as "text only". Only a resident table is consulted: a released one is
     /// re-parsed by the next listing, not from a capability question.
     pub fn input_modalities_by_model_id(&self, model_id: &str) -> Option<ModalitySet> {
-        if !self.is_loaded() {
+        let snapshot = self.snapshot();
+        if !snapshot.has_table() {
             return None;
         }
-        self.snapshot().modalities_by_model_id(model_id)
+        snapshot.modalities_by_model_id(model_id)
     }
 
     /// Runs one refresh. Concurrent callers are skipped rather than queued.
@@ -329,6 +340,19 @@ impl ModelCatalog {
             Err(_) => return Ok(RefreshOutcome::Skipped),
         };
         let previous = self.snapshot();
+        // A released table is a lazy snapshot: its `entries` map is empty and lookups go to the
+        // index. `refresh` merges the flat source into the previous entries, so handing it the
+        // lazy view would drop every entry that only the detailed source knows about. Re-read the
+        // table when it is not materialized; that is the one moment the merge base is needed.
+        let previous = if previous.entries.is_empty() && previous.has_table() {
+            self.inner
+                .storage
+                .read_snapshot()
+                .map(Arc::new)
+                .unwrap_or(previous)
+        } else {
+            previous
+        };
         let result = refresh::refresh(
             &self.inner.config,
             &self.inner.storage,
@@ -402,6 +426,26 @@ impl ModelCatalog {
     }
 }
 
+/// Reads the cached table: the index first (a lazy snapshot costs ~0.6 MB instead of ~17 MB), then
+/// the JSON. An install that predates the index pays the parse once and gets one written for the
+/// next process.
+fn load_snapshot(config: &CatalogConfig, storage: &CatalogStorage) -> Option<CatalogSnapshot> {
+    if !config.enabled {
+        return None;
+    }
+    if config.index {
+        if let Some(index) = storage.open_index() {
+            return Some(CatalogSnapshot::from_index(index));
+        }
+        let snapshot = storage.read_snapshot()?;
+        if let Err(error) = storage.write_snapshot(&snapshot) {
+            tracing::debug!(error = %error, "model catalog: could not write the index");
+        }
+        return Some(snapshot);
+    }
+    storage.read_snapshot()
+}
+
 fn jitter(seed: u64) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -428,6 +472,37 @@ mod tests {
             _max_bytes: usize,
         ) -> Result<FetchResponse> {
             self.calls.lock().unwrap().push(url.to_string());
+            let body = if url.contains("models") {
+                br#"{"p/m": {"limit": {"context": 100000}}}"#.to_vec()
+            } else {
+                br#"{"p": {"api": "https://example.test/v1", "models": {"m": {"reasoning": true}}}}"#
+                    .to_vec()
+            };
+            Ok(FetchResponse {
+                status: FetchStatus::Ok,
+                body,
+                etag: None,
+                last_modified: None,
+            })
+        }
+    }
+
+    /// Fixture whose detailed source can be taken down mid-test.
+    struct FailureSwitchFetcher {
+        api_down: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogFetcher for FailureSwitchFetcher {
+        async fn fetch(
+            &self,
+            url: &str,
+            _etag: Option<&str>,
+            _max_bytes: usize,
+        ) -> Result<FetchResponse> {
+            if url.contains("api") && self.api_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::Error::Model("catalog: detailed source down".into()));
+            }
             let body = if url.contains("models") {
                 br#"{"p/m": {"limit": {"context": 100000}}}"#.to_vec()
             } else {
@@ -511,7 +586,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_drops_the_table_and_reloads_on_demand() {
+    async fn release_drops_the_table_and_resolves_from_the_index() {
         let catalog = ModelCatalog::with_fetcher(
             config(),
             Arc::new(FixtureFetcher {
@@ -524,7 +599,10 @@ mod tests {
 
         assert!(catalog.release_snapshot());
         assert!(!catalog.is_loaded());
-        // Released on purpose is not stale: re-parsing the file is enough, while a network
+        // Handing the table back leaves a lazy view of the same generation: lookups keep working
+        // from the on-disk index instead of re-parsing the file.
+        assert!(catalog.has_table());
+        // Released on purpose is not stale: the index answers the next listing, while a network
         // refresh would be pure cost.
         assert!(!catalog.is_stale());
         // Metadata that keeps the refresh schedule honest survives.
@@ -532,14 +610,86 @@ mod tests {
         // Releasing an already released table is a no-op.
         assert!(!catalog.release_snapshot());
 
-        // A released table is re-parsed instead of silently falling back to the static table,
-        // which would change capability values.
+        // A released table is answered instead of silently falling back to the static table,
+        // which would change capability values -- and without parsing the whole table again.
         let after = catalog.resolve(&ResolveRequest::new("m"));
-        assert!(catalog.is_loaded());
+        assert!(
+            !catalog.is_loaded(),
+            "a lazy lookup must not materialize the table"
+        );
         assert_eq!(after.kind, before.kind);
         assert_eq!(
             serde_json::to_value(after.descriptor.as_deref()).unwrap(),
             serde_json::to_value(before.descriptor.as_deref()).unwrap()
+        );
+    }
+
+    /// A refresh must not merge into a lazy snapshot: its `entries` map is empty, so every entry
+    /// that only the detailed source knows about would quietly vanish from the new table. This is
+    /// how a released table (the normal steady state) would shed the detailed rows on a refresh
+    /// that cannot reach the detailed source.
+    #[tokio::test]
+    async fn refresh_after_release_keeps_entries_only_the_detailed_source_knows() {
+        let fetcher = Arc::new(FailureSwitchFetcher {
+            api_down: std::sync::atomic::AtomicBool::new(false),
+        });
+        let catalog = ModelCatalog::with_fetcher(config(), fetcher.clone());
+        catalog.refresh().await.unwrap();
+        let before = catalog.resolve(&ResolveRequest::new("m"));
+        assert!(before.descriptor.as_ref().unwrap().reasoning);
+
+        // Handing the table back leaves a lazy view of the same generation.
+        assert!(catalog.release_snapshot());
+        assert!(!catalog.is_loaded());
+
+        // The detailed source is unreachable and its cached payload is gone, so the refresh falls
+        // back to the previous table -- which the lazy snapshot no longer holds.
+        catalog.inner.storage.remove_source("api");
+        fetcher
+            .api_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        catalog.refresh().await.unwrap();
+
+        let after = catalog.resolve(&ResolveRequest::new("m"));
+        assert_eq!(after.kind, MatchKind::ExactBare);
+        assert!(
+            after
+                .descriptor
+                .as_ref()
+                .map(|d| d.reasoning)
+                .unwrap_or(false),
+            "a refresh against a released table must keep the detailed-only fields"
+        );
+    }
+
+    /// An install that predates the index: the JSON is there, the index is not. The next process
+    /// pays the parse once and leaves an index behind for the one after it.
+    #[tokio::test]
+    async fn an_install_without_an_index_pays_once_and_writes_one() {
+        let config = config();
+        let storage = CatalogStorage::new(config.cache_dir.clone());
+        let built = ModelCatalog::with_fetcher(
+            config.clone(),
+            Arc::new(FixtureFetcher {
+                calls: Mutex::new(Vec::new()),
+            }),
+        );
+        built.refresh().await.unwrap();
+        let index_path = storage.index_path();
+        assert!(index_path.exists(), "a refresh writes the index");
+        std::fs::remove_file(&index_path).unwrap();
+
+        let reloaded = ModelCatalog::with_fetcher(
+            config,
+            Arc::new(FixtureFetcher {
+                calls: Mutex::new(Vec::new()),
+            }),
+        );
+        assert!(reloaded.is_loaded(), "the fallback parses the JSON");
+        assert!(index_path.exists(), "and leaves an index for next time");
+        assert_eq!(
+            reloaded.resolve(&ResolveRequest::new("m")).kind,
+            MatchKind::ExactBare
         );
     }
 }

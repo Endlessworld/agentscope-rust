@@ -10,6 +10,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::index::CatalogIndex;
+
 /// Schema version of the on-disk normalized snapshot.
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 
@@ -257,6 +259,10 @@ pub struct CatalogSnapshot {
     pub by_provider: HashMap<String, Vec<Arc<ModelDescriptor>>>,
     #[serde(skip)]
     pub by_canonical: HashMap<String, Vec<Arc<ModelDescriptor>>>,
+    /// Lazy lookup table (`catalog.v1.idx`). When present, `entries` may be empty and descriptors
+    /// are read from the index on demand: the materialized table costs ~17 MB, the index ~0.6 MB.
+    #[serde(skip)]
+    pub index: Option<Arc<CatalogIndex>>,
     #[serde(default)]
     pub provider_api: HashMap<String, String>,
     /// Environment variables that carry a provider's credentials, from models.dev
@@ -281,6 +287,7 @@ impl CatalogSnapshot {
             provider_api: HashMap::new(),
             provider_env: HashMap::new(),
             fetched_at: Utc::now(),
+            index: None,
         }
     }
 
@@ -317,9 +324,151 @@ impl CatalogSnapshot {
         }
     }
 
-    /// Returns a descriptor by exact catalog key.
-    pub fn get(&self, key: &str) -> Option<&Arc<ModelDescriptor>> {
-        self.entries.get(key)
+    /// Whether any lookup table is available: the materialized map or the lazy index.
+    pub fn has_table(&self) -> bool {
+        !self.entries.is_empty() || self.index.is_some()
+    }
+
+    /// A snapshot backed by the on-disk index: no descriptor is parsed until it is asked for.
+    pub fn from_index(index: CatalogIndex) -> Self {
+        let (schema_version, generation, sources, provider_api, provider_env, fetched_at) = {
+            let meta = index.meta();
+            (
+                meta.schema_version,
+                meta.generation,
+                meta.sources.clone(),
+                meta.provider_api.clone(),
+                meta.provider_env.clone(),
+                meta.fetched_at,
+            )
+        };
+        Self {
+            schema_version,
+            generation,
+            sources,
+            entries: HashMap::new(),
+            by_bare: HashMap::new(),
+            by_provider: HashMap::new(),
+            by_canonical: HashMap::new(),
+            provider_api,
+            provider_env,
+            fetched_at,
+            index: Some(Arc::new(index)),
+        }
+    }
+
+    /// Returns a descriptor by exact catalog key, from whichever table backs this snapshot.
+    pub fn get(&self, key: &str) -> Option<Arc<ModelDescriptor>> {
+        match &self.index {
+            Some(index) => index.get_key(key),
+            None => self.entries.get(key).cloned(),
+        }
+    }
+
+    /// Entries whose lowercased id matches, in catalog-key order (resolution steps 2 and 4).
+    pub fn bare_candidates(&self, id_lower: &str) -> Vec<Arc<ModelDescriptor>> {
+        match &self.index {
+            Some(index) => index.bare_candidates(id_lower),
+            None => self.by_bare.get(id_lower).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Entries whose lowercased canonical id matches (resolution step 3).
+    pub fn canonical_candidates(&self, canonical_lower: &str) -> Vec<Arc<ModelDescriptor>> {
+        match &self.index {
+            Some(index) => index
+                .canonical_recs(canonical_lower)
+                .into_iter()
+                .filter_map(|rec| index.descriptor(rec))
+                .collect(),
+            None => self
+                .by_canonical
+                .get(canonical_lower)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether the catalog knows this provider id at all.
+    pub fn has_provider(&self, provider: &str) -> bool {
+        match &self.index {
+            Some(index) => index.has_provider(provider),
+            None => self.by_provider.contains_key(provider),
+        }
+    }
+
+    /// Every entry of one provider, in id order.
+    pub fn provider_models(&self, provider: &str) -> Vec<Arc<ModelDescriptor>> {
+        match &self.index {
+            Some(index) => index.provider_models(provider),
+            None => self.by_provider.get(provider).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Provider / id / kind / status for every entry, without parsing a descriptor when the index
+    /// backs this snapshot -- what a model list or a provider picker needs.
+    pub fn entries_summary(&self) -> Vec<EntrySummary<'_>> {
+        match &self.index {
+            Some(index) => index
+                .entries()
+                .map(|entry| EntrySummary {
+                    provider: entry.provider,
+                    id: entry.id,
+                    kind: entry.kind,
+                    status: entry.status,
+                })
+                .collect(),
+            None => self
+                .entries
+                .values()
+                .map(|descriptor| EntrySummary {
+                    provider: &descriptor.provider,
+                    id: &descriptor.id,
+                    kind: descriptor.kind,
+                    status: descriptor.status,
+                })
+                .collect(),
+        }
+    }
+
+    /// Entries whose id is prefixed by `normalized`, or is a prefix of it, filtered to `providers`
+    /// and ordered by catalog key -- the last resolution step.
+    pub fn prefix_matches(
+        &self,
+        normalized: &str,
+        providers: &[String],
+    ) -> Vec<Arc<ModelDescriptor>> {
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        let matches = |id: &str, provider: &str| -> bool {
+            if !providers.is_empty() && !providers.iter().any(|candidate| candidate == provider) {
+                return false;
+            }
+            let id = id.to_ascii_lowercase();
+            id != normalized && (id.starts_with(normalized) || normalized.starts_with(&id))
+        };
+        let mut candidates: Vec<Arc<ModelDescriptor>> = match &self.index {
+            Some(index) => index
+                .prefix_scan(normalized)
+                .into_iter()
+                .filter_map(|rec| {
+                    let entry = index.entry_ref(rec);
+                    if !matches(entry.id, entry.provider) {
+                        return None;
+                    }
+                    index.descriptor(rec)
+                })
+                .collect(),
+            None => self
+                .entries
+                .values()
+                .filter(|descriptor| matches(&descriptor.id, &descriptor.provider))
+                .cloned()
+                .collect(),
+        };
+        candidates.sort_by(|left, right| left.key.cmp(&right.key));
+        candidates
     }
 
     /// Union of `input_modalities` over every entry whose model id matches `model_id`.
@@ -330,6 +479,9 @@ impl CatalogSnapshot {
     /// instead of reading "no entry" as "text only": leading `/`-separated segments are dropped
     /// in turn and the first id with entries wins. `None` means the catalog knows no entry at all.
     pub fn modalities_by_model_id(&self, model_id: &str) -> Option<ModalitySet> {
+        if let Some(index) = &self.index {
+            return index.modalities_by_model_id(model_id);
+        }
         let mut id = model_id.trim();
         loop {
             if let Some(candidates) = self.by_bare.get(&id.to_ascii_lowercase()) {
@@ -362,6 +514,16 @@ impl CatalogSnapshot {
         providers.sort_unstable();
         providers
     }
+}
+
+/// One catalog entry in the shape the listing paths need, borrowed from whichever table backs
+/// the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntrySummary<'a> {
+    pub provider: &'a str,
+    pub id: &'a str,
+    pub kind: ModelKind,
+    pub status: ModelStatus,
 }
 
 /// Content-change event published by the catalog.
