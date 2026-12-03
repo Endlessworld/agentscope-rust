@@ -245,6 +245,7 @@ async fn cancel_task_aborts_an_adopted_run() {
             TaskRunSpec::Adopted {
                 future: inner,
                 child_session: None,
+                wake_on_completion: None,
             },
         )
         .await;
@@ -283,6 +284,7 @@ async fn a_subagent_child_session_survives_a_reload() {
                     Ok::<String, agentscope_core::error::Error>("done".to_string())
                 }),
                 child_session: Some("sub-live-1".to_string()),
+                wake_on_completion: None,
             },
         )
         .await;

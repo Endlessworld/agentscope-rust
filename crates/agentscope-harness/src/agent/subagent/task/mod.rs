@@ -21,7 +21,7 @@ pub use protocol_client::{
 };
 pub use record::TaskRecord;
 pub use repository::{
-    CancelOutcome, TaskCompletionCallback, TaskRepository, CANCELLED_RESULT_PREFIX,
+    CancelOutcome, TaskCompletion, TaskCompletionCallback, TaskRepository, CANCELLED_RESULT_PREFIX,
     SUPPRESS_COMPLETION_CALLBACK,
 };
 pub use spec::TaskRunSpec;

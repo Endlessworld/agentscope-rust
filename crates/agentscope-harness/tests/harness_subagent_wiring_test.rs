@@ -432,6 +432,7 @@ async fn dynamic_middleware_delivers_completed_background_tasks() {
             "s1",
             TaskRunSpec::Local {
                 execution: Box::new(|| Ok("bg result".to_string())),
+                wake_on_completion: None,
             },
         )
         .await;
@@ -873,6 +874,7 @@ async fn wakeup_turn_delivers_background_results_without_user_input() {
             "s1",
             TaskRunSpec::Local {
                 execution: Box::new(|| Ok("bg result".to_string())),
+                wake_on_completion: None,
             },
         )
         .await;
@@ -1009,6 +1011,7 @@ async fn the_wakeup_guard_sees_both_task_results_and_inbox_hints() {
             "s1",
             TaskRunSpec::Local {
                 execution: Box::new(|| Ok("bg result".to_string())),
+                wake_on_completion: None,
             },
         )
         .await;

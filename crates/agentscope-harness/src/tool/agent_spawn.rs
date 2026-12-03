@@ -700,6 +700,15 @@ fn opt_str<'a>(args: &'a JsonMap, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
 }
 
+/// The per-run wake policy from `wake_on_completion`, when the caller set one (#4530).
+///
+/// `false` still delivers the result to the parent; it only avoids starting an extra turn for
+/// it. `None` keeps the host behaviour.
+fn wake_on_completion(args: &JsonMap) -> Option<bool> {
+    args.get("wake_on_completion")
+        .and_then(|value| value.as_bool())
+}
+
 /// Metadata of the most recent parent message that carries any.
 ///
 /// A subagent receives the parent's request context, not just its text: tenant/user routing and
@@ -735,7 +744,8 @@ impl Tool for AgentSpawnTool {
                 "prompt": {"type": "string", "description": "Task prompt for the subagent. For coding tasks, also include the `<编码指南>` section from your own system prompt (the coding guidelines, verbatim) so the subagent follows the same rules"},
                 "label": {"type": "string", "description": "Optional human-readable name for addressing this subagent via agent_send"},
                 "task_id": {"type": "string", "description": "Optional explicit task id for the background run"},
-                "timeout_seconds": {"type": "integer", "description": "Optional total wall-clock cap for this child turn, in seconds (default 86400); a turn that streams no event for 600s is interrupted anyway, and 0 disables both bounds"}
+                "timeout_seconds": {"type": "integer", "description": "Optional total wall-clock cap for this child turn, in seconds (default 86400); a turn that streams no event for 600s is interrupted anyway, and 0 disables both bounds"},
+                "wake_on_completion": {"type": "boolean", "description": "Optional. false still delivers this run's result to you but does not start an extra turn for it; omit to keep the host behaviour"}
             },
             "required": ["agent", "prompt"]
         })
@@ -918,9 +928,11 @@ impl Tool for AgentSpawnTool {
                 // Persist the live card id: `session/load` replays this exact child instead of
                 // inventing a different one from the task id.
                 child_session: Some(child_session),
+                wake_on_completion: None,
             }
         };
 
+        let spec = spec.with_wake_on_completion(wake_on_completion(&args));
         let bg = repo
             .put_task(&rt, &task_id, &agent_id, &session_id, spec)
             .await;
@@ -1260,6 +1272,7 @@ fn remote_spec(decl: &SubagentDeclaration, agent_id: &str, input: &str) -> TaskR
         agent_id: agent_id.to_string(),
         input: input.to_string(),
         context: Some(builder.build()),
+        wake_on_completion: None,
     }
 }
 
@@ -1305,7 +1318,8 @@ impl Tool for AgentSendTool {
                 "agent_key": {"type": "string", "description": "Full agent_key value from agent_spawn's output (starts with 'agent:')"},
                 "label": {"type": "string", "description": "Label set at spawn time (mutually exclusive with agent_key)"},
                 "message": {"type": "string", "description": "Follow-up message for the subagent"},
-                "timeout_seconds": {"type": "integer", "description": "Optional total wall-clock cap for this child turn, in seconds (default 86400); a turn that streams no event for 600s is interrupted anyway, and 0 disables both bounds"}
+                "timeout_seconds": {"type": "integer", "description": "Optional total wall-clock cap for this child turn, in seconds (default 86400); a turn that streams no event for 600s is interrupted anyway, and 0 disables both bounds"},
+                "wake_on_completion": {"type": "boolean", "description": "Optional. false still delivers this turn's reply to you but does not start an extra turn for it; omit to keep the host behaviour"}
             },
             "required": ["message"]
         })
@@ -1356,12 +1370,7 @@ impl Tool for AgentSendTool {
         let events = self.spawn.event_sink.clone();
         let live = Arc::clone(&self.spawn.live);
         let finished_key = key.clone();
-        repo.put_task(
-            &rt,
-            &task_id,
-            &agent_id,
-            &session_id,
-            TaskRunSpec::Adopted {
+        let spec = TaskRunSpec::Adopted {
                 future: tokio::spawn(async move {
                     // A follow-up turn reuses the entry (so `touch` cleared `finished`); release
                     // it again when this turn ends, including when it is aborted.
@@ -1383,9 +1392,11 @@ impl Tool for AgentSendTool {
                     .await
                 }),
                 child_session: Some(child_for_record),
-            },
-        )
-        .await;
+                wake_on_completion: None,
+            }
+            .with_wake_on_completion(wake_on_completion(&args));
+        repo.put_task(&rt, &task_id, &agent_id, &session_id, spec)
+            .await;
 
         // Delivery confirmation: the message counts as delivered only once the repository
         // registered the run. Otherwise the caller would believe the subagent got it while
@@ -2580,6 +2591,7 @@ mod tests {
                 agent_id,
                 input,
                 context,
+                ..
             } => {
                 assert_eq!(base_url, "http://remote:8080");
                 assert_eq!(headers.get("X-Auth").map(String::as_str), Some("tok"));
@@ -2760,6 +2772,7 @@ mod tests {
             TaskRunSpec::Adopted {
                 future: child,
                 child_session: Some("sub-11111111-2222-3333-4444-555555555555".to_string()),
+                wake_on_completion: None,
             },
         )
         .await;

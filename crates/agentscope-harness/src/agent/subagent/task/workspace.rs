@@ -38,7 +38,8 @@ use super::protocol_client::{
 };
 use super::record::TaskRecord;
 use super::repository::{
-    CancelOutcome, TaskCompletionCallback, TaskRepository, CANCELLED_RESULT_PREFIX,
+    CancelOutcome, TaskCompletion, TaskCompletionCallback, TaskRepository,
+    CANCELLED_RESULT_PREFIX,
     SUPPRESS_COMPLETION_CALLBACK,
 };
 use super::spec::TaskRunSpec;
@@ -351,6 +352,9 @@ impl TaskRepository for WorkspaceTaskRepository {
             session_id,
         );
         record.status = TaskStatus::Pending;
+        // The wake policy travels with the record: a completion detected after a restart must
+        // still honour what the caller asked for (#4530).
+        record.wake_on_completion = spec.wake_on_completion();
         if let TaskRunSpec::Adopted {
             child_session: Some(child),
             ..
@@ -400,6 +404,8 @@ impl TaskRepository for WorkspaceTaskRepository {
         let transport = Arc::clone(&self.transport);
         let task_ctx = ctx.clone();
         let task_id = task_id.to_string();
+        let sub_agent_id = sub_agent_id.to_string();
+        let wake_on_completion = record.wake_on_completion;
         let session_id = session_id.to_string();
         let session_for_task = session_id.clone();
         let bg2 = bg.clone();
@@ -435,7 +441,7 @@ impl TaskRepository for WorkspaceTaskRepository {
             .await;
 
             let outcome = match spec {
-                TaskRunSpec::Local { execution } => {
+                TaskRunSpec::Local { execution, .. } => {
                     #[allow(clippy::redundant_closure)]
                     match tokio::task::spawn_blocking(move || execution()).await {
                         Ok(Ok(r)) => Ok(r),
@@ -449,6 +455,7 @@ impl TaskRepository for WorkspaceTaskRepository {
                     agent_id,
                     input,
                     context,
+                    ..
                 } => {
                     run_remote_task(
                         &state,
@@ -525,7 +532,17 @@ impl TaskRepository for WorkspaceTaskRepository {
                 }
             };
             if let Some(result) = terminal {
-                fire_callback(&task_ctx, &cb, task_id.clone(), session_id.clone(), result);
+                fire_callback(
+                    &task_ctx,
+                    &cb,
+                    TaskCompletion {
+                        task_id: task_id.clone(),
+                        sub_agent_id: sub_agent_id.clone(),
+                        session_id: session_id.clone(),
+                        result,
+                        wake: wake_on_completion,
+                    },
+                );
             }
             bg2.set_done(outcome);
         });
@@ -1709,9 +1726,7 @@ async fn read_all_records(state: &RepoState, ctx: &RuntimeContext) -> BTreeMap<S
 fn fire_callback(
     ctx: &RuntimeContext,
     cb: &Option<TaskCompletionCallback>,
-    task_id: String,
-    session_id: String,
-    result: Option<String>,
+    completion: TaskCompletion,
 ) {
     if ctx
         .metadata
@@ -1722,7 +1737,7 @@ fn fire_callback(
         return;
     }
     if let Some(cb) = cb {
-        cb(task_id, session_id, result);
+        cb(completion);
     }
 }
 
@@ -2180,8 +2195,11 @@ mod tests {
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = seen.clone();
-        repo.set_completion_callback(Arc::new(move |tid, sid, result| {
-            seen2.lock().unwrap().push((tid, sid, result));
+        repo.set_completion_callback(Arc::new(move |done| {
+            seen2
+                .lock()
+                .unwrap()
+                .push((done.task_id, done.session_id, done.result));
         }));
 
         let bg = repo
@@ -2321,7 +2339,7 @@ mod tests {
 
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits2 = hits.clone();
-        repo.set_completion_callback(Arc::new(move |_, _, _| {
+        repo.set_completion_callback(Arc::new(move |_| {
             hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
 
@@ -3021,6 +3039,7 @@ mod tests {
             TaskRunSpec::Adopted {
                 future: pending,
                 child_session: Some("sub-live".to_string()),
+                wake_on_completion: None,
             },
         )
         .await;

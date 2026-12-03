@@ -11,9 +11,22 @@ use super::delivery::TaskDelivery;
 use super::spec::TaskRunSpec;
 use super::status::TaskStatus;
 
+/// What a completion callback is told once a background task reaches a terminal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCompletion {
+    pub task_id: String,
+    pub sub_agent_id: String,
+    pub session_id: String,
+    /// `None` for a failed or cancelled task.
+    pub result: Option<String>,
+    /// Whether the parent should be woken (#4530). `Some(false)` still delivers the result; it
+    /// only means "do not start a turn for it right now". `None` leaves the choice to the host,
+    /// which keeps the previous always-wake behaviour.
+    pub wake: Option<bool>,
+}
+
 /// Callback invoked when a task reaches a terminal state (COMPLETED or FAILED).
-/// Arguments: task id, parent session id, result (`None` for failed tasks).
-pub type TaskCompletionCallback = Arc<dyn Fn(String, String, Option<String>) + Send + Sync>;
+pub type TaskCompletionCallback = Arc<dyn Fn(TaskCompletion) + Send + Sync>;
 
 /// Prefix of the completion payload a cancelled task reports.
 ///

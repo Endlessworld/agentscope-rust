@@ -16,7 +16,7 @@ use crate::agent::bus::MessageBus;
 use crate::agent::subagent::DefaultAgentManager;
 
 use super::harness_gateway::{GatewayAgent, GatewayTurnContext, SubagentMaterializer};
-use crate::agent::subagent::task::{TaskCompletionCallback, WorkspaceTaskRepository};
+use crate::agent::subagent::task::{TaskCompletion, TaskCompletionCallback, WorkspaceTaskRepository};
 
 // ---------------------------------------------------------------------------
 // DefaultSubagentMaterializer
@@ -104,53 +104,62 @@ impl TaskCompletionBridge {
     /// the filesystem); the wakeup is what re-runs an idle session right away.
     pub fn callback(&self) -> TaskCompletionCallback {
         let bus = Arc::clone(&self.message_bus);
-        Arc::new(
-            move |task_id: String, session_id: String, result: Option<String>| {
-                let bus = bus.clone();
-                tokio::spawn(async move {
-                    // A pointer, not the payload: `SubagentsMiddleware` already delivers the
-                    // full result on the next reasoning step (and stamps `delivered_at` there).
-                    // Carrying the body here as well made the model read the same long result
-                    // twice in one request. The hint itself is still what survives a process
-                    // restart — the queue lives on the filesystem.
-                    let hint = if result.is_some() {
-                        format!(
-                            "<system-reminder>Background subagent task '{task_id}' has completed. \
-                             Its result is delivered on the next step; call \
-                             task_output(task_id='{task_id}') only if you need it now.\
-                             </system-reminder>"
-                        )
-                    } else {
-                        format!(
-                            "<system-reminder>Background subagent task '{task_id}' has failed. \
-                             Call task_output(task_id='{task_id}') to read the error.\
-                             </system-reminder>"
-                        )
-                    };
-                    let payload = serde_json::json!({
-                        "type": "hint",
-                        "id": new_hex(),
-                        "hint": hint,
-                        "source": "subagent_task",
-                        // The full result is delivered by `SubagentsMiddleware` on the next
-                        // reasoning step and the undelivered task record is what survives a
-                        // restart. Persisting this pointer in the conversation made every
-                        // completed task leave a forever-replayed "delivered next step" note
-                        // in the context, so it is a one-shot notification.
-                        "persist": false,
-                    });
-                    if let Err(e) = bus.inbox_push(&session_id, payload).await {
-                        tracing::warn!(task = %task_id, %e, "task completion hint was not pushed");
-                    }
+        Arc::new(move |done: TaskCompletion| {
+            let TaskCompletion {
+                task_id,
+                session_id,
+                result,
+                wake,
+                ..
+            } = done;
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                // A pointer, not the payload: `SubagentsMiddleware` already delivers the
+                // full result on the next reasoning step (and stamps `delivered_at` there).
+                // Carrying the body here as well made the model read the same long result
+                // twice in one request. The hint itself is still what survives a process
+                // restart — the queue lives on the filesystem.
+                let hint = if result.is_some() {
+                    format!(
+                        "<system-reminder>Background subagent task '{task_id}' has completed. \
+                         Its result is delivered on the next step; call \
+                         task_output(task_id='{task_id}') only if you need it now.\
+                         </system-reminder>"
+                    )
+                } else {
+                    format!(
+                        "<system-reminder>Background subagent task '{task_id}' has failed. \
+                         Call task_output(task_id='{task_id}') to read the error.\
+                         </system-reminder>"
+                    )
+                };
+                let payload = serde_json::json!({
+                    "type": "hint",
+                    "id": new_hex(),
+                    "hint": hint,
+                    "source": "subagent_task",
+                    // The full result is delivered by `SubagentsMiddleware` on the next
+                    // reasoning step and the undelivered task record is what survives a
+                    // restart. Persisting this pointer in the conversation made every
+                    // completed task leave a forever-replayed "delivered next step" note
+                    // in the context, so it is a one-shot notification.
+                    "persist": false,
+                });
+                if let Err(e) = bus.inbox_push(&session_id, payload).await {
+                    tracing::warn!(task = %task_id, %e, "task completion hint was not pushed");
+                }
+                // #4530: a run that asked not to wake still delivers its result; it only
+                // avoids starting a turn. `None` keeps the previous always-wake behaviour.
+                if wake.unwrap_or(true) {
                     // Enqueue wakeup with session_id so the dispatcher can route to the
                     // correct session. The agent_id is empty (main agent handles delivery).
                     let anonymous = "";
                     if let Err(e) = bus.enqueue_wakeup(anonymous, &session_id, anonymous).await {
                         tracing::warn!(task = %task_id, %e, "task completion wakeup was not enqueued");
                     }
-                });
-            },
-        )
+                }
+            });
+        })
     }
 }
 
@@ -289,11 +298,13 @@ mod tests {
 
         let bridge = TaskCompletionBridge::new(bus.clone());
         let cb = bridge.callback();
-        cb(
-            "task-42".to_string(),
-            "sess-99".to_string(),
-            Some("result text".to_string()),
-        );
+        cb(TaskCompletion {
+            task_id: "task-42".to_string(),
+            sub_agent_id: "sub-1".to_string(),
+            session_id: "sess-99".to_string(),
+            result: Some("result text".to_string()),
+            wake: None,
+        });
 
         // Give the spawned task time to complete
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -329,12 +340,20 @@ mod tests {
         let bus: Arc<dyn MessageBus> = Arc::new(WorkspaceMessageBus::new(fs.clone(), "/bus"));
 
         let cb = TaskCompletionBridge::new(bus.clone()).callback();
-        cb(
-            "task-42".to_string(),
-            "sess-99".to_string(),
-            Some("result text".to_string()),
-        );
-        cb("task-43".to_string(), "sess-99".to_string(), None);
+        cb(TaskCompletion {
+            task_id: "task-42".to_string(),
+            sub_agent_id: "sub-1".to_string(),
+            session_id: "sess-99".to_string(),
+            result: Some("result text".to_string()),
+            wake: None,
+        });
+        cb(TaskCompletion {
+            task_id: "task-43".to_string(),
+            sub_agent_id: "sub-1".to_string(),
+            session_id: "sess-99".to_string(),
+            result: None,
+            wake: None,
+        });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
         let entries = bus.inbox_drain("sess-99", 10).await.unwrap();

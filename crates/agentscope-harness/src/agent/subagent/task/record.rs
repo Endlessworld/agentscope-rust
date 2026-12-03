@@ -44,6 +44,10 @@ pub struct TaskRecord {
     /// Monotonic record version, incremented on every guarded write. Used for optimistic
     /// concurrency (CAS) when several nodes/threads update the same workspace task file.
     pub version: u64,
+    /// Whether reaching a terminal state should wake the parent (#4530). `None` keeps the host
+    /// behaviour; the flag travels with the record so a completion detected after a restart
+    /// still honours it.
+    pub wake_on_completion: Option<bool>,
 }
 
 impl Default for TaskRecord {
@@ -71,6 +75,7 @@ impl Default for TaskRecord {
             remote_base_url: None,
             remote_headers: None,
             version: 0,
+            wake_on_completion: None,
         }
     }
 }

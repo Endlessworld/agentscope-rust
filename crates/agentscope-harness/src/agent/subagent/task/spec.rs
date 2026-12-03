@@ -12,6 +12,10 @@ pub enum TaskRunSpec {
     /// In-process execution via a blocking closure returning a text result.
     Local {
         execution: Box<dyn Fn() -> Result<String> + Send + Sync>,
+        /// Whether reaching a terminal state should wake the parent (#4530). `None` inherits
+        /// the host behaviour; `Some(false)` still delivers the result, it only suppresses the
+        /// empty turn a wakeup would start.
+        wake_on_completion: Option<bool>,
     },
     /// Remote HTTP task execution (agent-protocol transport). The `task_id` is chosen by
     /// the client and used as the remote task key end-to-end.
@@ -22,6 +26,8 @@ pub enum TaskRunSpec {
         input: String,
         /// Optional submission context (permissions, streaming preferences, parent identity).
         context: Option<RemoteSubmitContext>,
+        /// See [`TaskRunSpec::Local`].
+        wake_on_completion: Option<bool>,
     },
     /// Adopts an already-running tokio task as a tracked background task (used when a sync
     /// execution is promoted to async on timeout).
@@ -33,10 +39,42 @@ pub enum TaskRunSpec {
         /// it the replay has to invent an id and the card cannot be matched to the original.
         /// `None` for adopted runs that are not subagent turns.
         child_session: Option<String>,
+        /// See [`TaskRunSpec::Local`].
+        wake_on_completion: Option<bool>,
     },
 }
 
 impl TaskRunSpec {
+    /// The per-run wake policy, when the caller expressed one.
+    pub fn wake_on_completion(&self) -> Option<bool> {
+        match self {
+            TaskRunSpec::Local {
+                wake_on_completion, ..
+            }
+            | TaskRunSpec::Remote {
+                wake_on_completion, ..
+            }
+            | TaskRunSpec::Adopted {
+                wake_on_completion, ..
+            } => *wake_on_completion,
+        }
+    }
+
+    /// Sets the per-run wake policy; `None` keeps the host behaviour.
+    pub fn with_wake_on_completion(mut self, wake: Option<bool>) -> Self {
+        match &mut self {
+            TaskRunSpec::Local {
+                wake_on_completion, ..
+            }
+            | TaskRunSpec::Remote {
+                wake_on_completion, ..
+            }
+            | TaskRunSpec::Adopted {
+                wake_on_completion, ..
+            } => *wake_on_completion = wake,
+        }
+        self
+    }
     /// Creates a local in-process execution spec.
     pub fn local<F>(execution: F) -> Self
     where
@@ -44,6 +82,7 @@ impl TaskRunSpec {
     {
         TaskRunSpec::Local {
             execution: Box::new(execution),
+            wake_on_completion: None,
         }
     }
 
@@ -60,6 +99,7 @@ impl TaskRunSpec {
             agent_id: agent_id.into(),
             input: input.into(),
             context: None,
+            wake_on_completion: None,
         }
     }
 
@@ -77,6 +117,7 @@ impl TaskRunSpec {
             agent_id: agent_id.into(),
             input: input.into(),
             context: Some(context),
+            wake_on_completion: None,
         }
     }
 }
