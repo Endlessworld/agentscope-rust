@@ -209,6 +209,18 @@ pub fn already_exists_error(path: &str) -> agentscope_core::Error {
     ))
 }
 
+/// Normalizes a listing/glob entry into the key used to merge layers and decide
+/// shadowing: backslashes become `/`, a repeated leading `./` is dropped and
+/// surrounding slashes are trimmed. Two backends that spell the same entry
+/// differently (`/src/` vs `src/`) therefore collapse to one key, while
+/// [`FileInfo::path`] keeps its original spelling for callers.
+pub fn entry_key(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string()
+}
+
 /// Recognizes [`already_exists_error`] independently of a routed backend's path.
 pub fn is_already_exists_error(err: &agentscope_core::Error) -> bool {
     matches!(err, agentscope_core::Error::Tool(msg) if msg.contains("because it already exists"))

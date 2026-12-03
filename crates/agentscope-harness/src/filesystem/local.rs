@@ -139,6 +139,14 @@ fn build_walker(base: &Path) -> ignore::Walk {
         .build()
 }
 
+/// True when `entry` really resolves inside `real_base` (a canonicalized directory).
+///
+/// Windows `metadata()` follows junctions/reparse points, so containment has to be judged
+/// on the canonical path; anything escaping the listed directory is dropped (#4071).
+fn resolves_inside(real_base: &Path, entry: &Path) -> bool {
+    std::fs::canonicalize(entry).is_ok_and(|real| real.starts_with(real_base))
+}
+
 /// Collects `(path, is_dir)` below `base` via [`build_walker`].
 ///
 /// The `ignore` walker is synchronous, so it runs on the blocking pool to keep the
@@ -146,6 +154,9 @@ fn build_walker(base: &Path) -> ignore::Walk {
 async fn walk_entries(base: &Path) -> Vec<(PathBuf, bool)> {
     let base = base.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        let Ok(real_base) = std::fs::canonicalize(&base) else {
+            return Vec::new();
+        };
         let mut entries = Vec::new();
         for entry in build_walker(&base) {
             let Ok(entry) = entry else { continue };
@@ -153,7 +164,11 @@ async fn walk_entries(base: &Path) -> Vec<(PathBuf, bool)> {
                 continue;
             }
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            entries.push((entry.into_path(), is_dir));
+            let path = entry.into_path();
+            if !resolves_inside(&real_base, &path) {
+                continue;
+            }
+            entries.push((path, is_dir));
         }
         entries
     })
@@ -343,21 +358,33 @@ impl Filesystem for LocalFilesystem {
     async fn ls(&self, ctx: &RuntimeContext, path: &str) -> Result<Vec<FileInfo>> {
         // `/` (and an empty path) means the filesystem root, matching `glob`. `Rooted` mode
         // would otherwise reject it as an absolute host path.
-        let dir = if path == "/" || path.is_empty() {
+        let is_root = path == "/" || path.is_empty();
+        let dir = if is_root {
             self.root.clone()
         } else {
             self.resolve(ctx, path)?
         };
         if !dir.exists() {
+            // A missing root means the caller's namespace has not been created yet.
+            if is_root {
+                return Ok(Vec::new());
+            }
             return Err(Error::Tool(format!("Path does not exist: {path}")));
         }
         if !dir.is_dir() {
             return Err(Error::Tool(format!("Not a directory: {path}")));
         }
+        let Ok(real_dir) = std::fs::canonicalize(&dir) else {
+            return Ok(Vec::new());
+        };
         let mut entries = tokio::fs::read_dir(&dir).await.map_err(Error::Io)?;
         let mut out = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             let entry_path = entry.path();
+            // A junction/symlink that resolves outside the listed directory is skipped (#4071).
+            if !resolves_inside(&real_dir, &entry_path) {
+                continue;
+            }
             let md = match entry.metadata().await {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -707,4 +734,97 @@ async fn read_text(path: &Path) -> Option<String> {
 /// Returns true when `name` is a directory basename in [`GENERATED_DIRS`].
 fn is_generated_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|n| GENERATED_DIRS.contains(&n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fs_local_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // #4071(b): a namespace that has not been created yet lists as empty, not as an error.
+    #[tokio::test]
+    async fn ls_of_a_missing_namespace_returns_empty() {
+        let parent = temp_dir("missing_ns");
+        let root = parent.join("namespace");
+        assert!(!root.exists());
+        let fs = LocalFilesystem::sandboxed(root.clone());
+        let ctx = RuntimeContext::default();
+        assert!(fs.ls(&ctx, "").await.unwrap().is_empty());
+        assert!(fs.ls(&ctx, "/").await.unwrap().is_empty());
+        // A named path keeps reporting the error.
+        assert!(fs.ls(&ctx, "/nope").await.is_err());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// Creates a directory link pointing at `target`; `false` when the host forbids it.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            // A symlink needs developer mode, a junction does not.
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    // #4071(c): entries whose real path leaves the listed directory are skipped.
+    #[tokio::test]
+    async fn ls_skips_entries_that_resolve_outside_the_root() {
+        let parent = temp_dir("escape");
+        let root = parent.join("root");
+        let outside = parent.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("kept.txt"), "ok").unwrap();
+        std::fs::write(outside.join("secret.txt"), "leak").unwrap();
+
+        // Containment rule itself, independent of symlink privileges.
+        let real_root = std::fs::canonicalize(&root).unwrap();
+        assert!(resolves_inside(&real_root, &root.join("kept.txt")));
+        assert!(!resolves_inside(&real_root, &outside.join("secret.txt")));
+
+        let link = root.join("escape");
+        if !link_dir(&outside, &link) {
+            // Neither a symlink nor a junction could be created here; the containment
+            // rule is still covered by the assertions above.
+            let _ = std::fs::remove_dir_all(&parent);
+            return;
+        }
+
+        let fs = LocalFilesystem::sandboxed(root.clone());
+        let listed: Vec<String> = fs
+            .ls(&RuntimeContext::default(), "/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert!(
+            listed.contains(&"/kept.txt".to_string()),
+            "listing: {listed:?}"
+        );
+        assert!(
+            !listed.iter().any(|p| p.starts_with("/escape")),
+            "a link out of the root must be skipped: {listed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 }

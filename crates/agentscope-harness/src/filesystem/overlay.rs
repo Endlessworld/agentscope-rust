@@ -7,7 +7,7 @@ use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::{Error, Result};
 use async_trait::async_trait;
 
-use super::{FileData, FileInfo, Filesystem, GrepMatch};
+use super::{entry_key, FileData, FileInfo, Filesystem, GrepMatch};
 
 /// A copy-on-write overlay of two filesystems: reads check the upper layer first and fall back to
 /// the lower; writes always target the upper layer.
@@ -43,11 +43,13 @@ impl Filesystem for OverlayFilesystem {
         let upper = self.upper.ls(ctx, path).await.unwrap_or_default();
         let lower = self.lower.ls(ctx, path).await.unwrap_or_default();
         let mut merged: BTreeMap<String, FileInfo> = BTreeMap::new();
+        // Merged by normalized key: the upper layer must win even when the two backends
+        // spell the same entry differently (`/src/` vs `src/`).
         for fi in lower {
-            merged.insert(fi.path.clone(), fi);
+            merged.insert(entry_key(&fi.path), fi);
         }
         for fi in upper {
-            merged.insert(fi.path.clone(), fi);
+            merged.insert(entry_key(&fi.path), fi);
         }
         Ok(merged.into_values().collect())
     }
@@ -111,14 +113,14 @@ impl Filesystem for OverlayFilesystem {
         // Upper-first per *file*: a lower match survives only when the upper layer does not hold
         // that file. Keying on "path:line" instead let a lower match on a line the edited upper
         // file no longer has stay visible (#2448).
-        let mut shadowed: BTreeSet<String> = upper.iter().map(|m| m.path.clone()).collect();
+        let mut shadowed: BTreeSet<String> = upper.iter().map(|m| entry_key(&m.path)).collect();
         merged.extend(upper);
         for m in lower {
-            if !shadowed.contains(&m.path) && self.upper.exists(ctx, &m.path).await.unwrap_or(false)
-            {
-                shadowed.insert(m.path.clone());
+            let key = entry_key(&m.path);
+            if !shadowed.contains(&key) && self.upper.exists(ctx, &m.path).await.unwrap_or(false) {
+                shadowed.insert(key.clone());
             }
-            if shadowed.contains(&m.path) {
+            if shadowed.contains(&key) {
                 continue;
             }
             merged.push(m);
@@ -185,6 +187,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Backend that reports listing entries verbatim, so a test can mimic a remote
+    /// store spelling the same directory differently from the local one.
+    struct FixedListing {
+        entries: Vec<FileInfo>,
+    }
+
+    #[async_trait]
+    impl Filesystem for FixedListing {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        async fn ls(&self, _ctx: &RuntimeContext, _path: &str) -> Result<Vec<FileInfo>> {
+            Ok(self.entries.clone())
+        }
+        async fn read(
+            &self,
+            _ctx: &RuntimeContext,
+            path: &str,
+            _offset: usize,
+            _limit: usize,
+        ) -> Result<FileData> {
+            Err(Error::Tool(format!("read: {path}")))
+        }
+        async fn write(&self, _ctx: &RuntimeContext, path: &str, _content: &str) -> Result<()> {
+            Err(Error::Tool(format!("write: {path}")))
+        }
+        async fn edit(
+            &self,
+            _ctx: &RuntimeContext,
+            path: &str,
+            _old: &str,
+            _new: &str,
+            _replace_all: bool,
+        ) -> Result<usize> {
+            Err(Error::Tool(format!("edit: {path}")))
+        }
+        async fn grep(
+            &self,
+            _ctx: &RuntimeContext,
+            _pattern: &str,
+            _path: Option<&str>,
+            _glob: Option<&str>,
+        ) -> Result<Vec<GrepMatch>> {
+            Ok(Vec::new())
+        }
+        async fn glob(
+            &self,
+            _ctx: &RuntimeContext,
+            _pattern: &str,
+            _path: &str,
+        ) -> Result<Vec<FileInfo>> {
+            Ok(Vec::new())
+        }
+        async fn delete(&self, _ctx: &RuntimeContext, _path: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn move_path(&self, _ctx: &RuntimeContext, _from: &str, _to: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn exists(&self, _ctx: &RuntimeContext, _path: &str) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    // #4071(a): the local backend reports `/src/` while a remote one reports `src/`;
+    // one entry must remain and the upper layer must win.
+    #[tokio::test]
+    async fn ls_merges_one_directory_spelled_two_ways() {
+        let lower = Arc::new(FixedListing {
+            entries: vec![FileInfo::dir("/src/"), FileInfo::file("/a.txt", 1)],
+        });
+        let upper = Arc::new(FixedListing {
+            entries: vec![FileInfo::dir("src/")],
+        });
+        let overlay = OverlayFilesystem::new(upper, lower);
+        let listed = overlay.ls(&RuntimeContext::default(), "/").await.unwrap();
+        let srcs: Vec<&FileInfo> = listed
+            .iter()
+            .filter(|f| entry_key(&f.path) == "src")
+            .collect();
+        assert_eq!(srcs.len(), 1, "one entry per directory: {listed:?}");
+        assert_eq!(srcs[0].path, "src/", "the upper spelling must win");
+        assert_eq!(listed.len(), 2, "listing: {listed:?}");
     }
 
     #[tokio::test]
