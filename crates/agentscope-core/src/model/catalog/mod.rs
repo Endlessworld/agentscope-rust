@@ -140,14 +140,28 @@ impl ModelCatalog {
 
     /// Process-wide default catalog.
     pub fn global() -> &'static ModelCatalog {
-        static GLOBAL: OnceLock<ModelCatalog> = OnceLock::new();
-        GLOBAL.get_or_init(|| {
+        Self::global_cell().get_or_init(|| {
             let catalog = ModelCatalog::new(CatalogConfig::from_env());
             // The application owns the async runtime; call
             // `spawn_background_refresh()` from its startup path so tests and
             // library users do not accidentally start network I/O.
             catalog
         })
+    }
+
+    /// The catalog only when something has already built it.
+    ///
+    /// `global()` builds the catalog, and building it parses the on-disk table (~15 MB for ~9k
+    /// models). A capability query -- "what media does this model accept" -- must not be what
+    /// pays that: an unknown answer is allowed to stay unknown (the media gate treats it as "may
+    /// accept"), while the parsed table cannot be taken back from the allocator.
+    pub fn global_if_loaded() -> Option<&'static ModelCatalog> {
+        Self::global_cell().get()
+    }
+
+    fn global_cell() -> &'static OnceLock<ModelCatalog> {
+        static GLOBAL: OnceLock<ModelCatalog> = OnceLock::new();
+        &GLOBAL
     }
 
     /// Current immutable snapshot.

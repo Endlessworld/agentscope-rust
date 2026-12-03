@@ -43,6 +43,10 @@ impl CatalogStorage {
     pub fn read_snapshot(&self) -> Option<CatalogSnapshot> {
         let bytes = fs::read(self.snapshot_path()).ok()?;
         let mut snapshot: CatalogSnapshot = serde_json::from_slice(&bytes).ok()?;
+        // The file body is only needed while parsing. Dropping it before the indices are built
+        // keeps the peak at `max(file + entries, entries + indices)` instead of the sum of all
+        // three -- a large catalog is the biggest single allocation the host makes at startup.
+        drop(bytes);
         if snapshot.schema_version != CATALOG_SCHEMA_VERSION {
             return None;
         }

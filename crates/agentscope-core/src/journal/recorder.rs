@@ -1777,10 +1777,13 @@ impl InvocationRecorder {
             crate::diag::mark("checkpoint:prefix");
             let durable_seq = guard.durable_seq;
             let mut fresh = Vec::new();
-            for message in state.context.iter() {
+            for (index, message) in state.context.iter().enumerate() {
                 if guard.recorded_messages.insert(message.id.clone()) {
                     let applied = guard.input_messages.contains(&message.id);
-                    fresh.push((message.clone(), applied));
+                    // Record the index, not a clone: a tool result can be tens of kilobytes, and
+                    // `state` is borrowed for the whole capture, so the message can be read after
+                    // the lock is released (which `append` needs).
+                    fresh.push((index, applied));
                 }
             }
             let current = checkpoint_fields(state)?;
@@ -1834,7 +1837,8 @@ impl InvocationRecorder {
             )?;
         }
 
-        for (message, applied) in fresh {
+        for (index, applied) in fresh {
+            let message = &state.context[index];
             if applied {
                 self.append(
                     "input/applied",
@@ -1894,22 +1898,42 @@ impl InvocationRecorder {
         state: &AgentState,
         reason: &str,
     ) -> crate::error::Result<()> {
-        // The checkpoint rides with whatever is already buffered whenever the batch admits it: the
-        // checkpoint of a small batch is small too, and splitting the two costs a second commit —
-        // and with it a second read and rewrite of every record the scope holds.
-        //
-        // Only a batch that cannot hold both is split: there the facts behind the checkpoint have
-        // to be published first so the checkpoint is not refused for their sake. `capture_state`
-        // validates before it appends anything, so a refused attempt leaves no trace to undo.
+        self.capture_checkpoint(state, reason).await?;
+        self.flush().await?;
+        self.reclaim_superseded().await;
+        Ok(())
+    }
+
+    /// Buffers a checkpoint without publishing it, so the caller's next `flush` commits it
+    /// together with the facts it belongs to.
+    ///
+    /// A `before_model` checkpoint only has to be durable before the provider is called, and the
+    /// request facts are published by the same batch: committing the checkpoint on its own split
+    /// one model call into two transactions, paying a second digest, a second read and a second
+    /// rewrite of the scope for the sake of a buffered `step/start`.
+    ///
+    /// Only a batch that cannot hold both is split: there the facts behind the checkpoint have
+    /// to be published first so the checkpoint is not refused for their sake. `capture_state`
+    /// validates before it appends anything, so a refused attempt leaves no trace to undo.
+    async fn capture_checkpoint(
+        &self,
+        state: &AgentState,
+        reason: &str,
+    ) -> crate::error::Result<()> {
         if self.capture_state(state, reason).is_err() {
             self.flush().await?;
             self.capture_state(state, reason)?;
         }
-        self.flush().await?;
-        // Recovery always resumes from the newest checkpoint, so every earlier checkpoint of
-        // this turn is unreadable-by-design: a full `AgentState` (megabytes) per iteration that
-        // nothing consumes. Reclaiming their payloads keeps the journal at one checkpoint per
-        // turn without weakening the durability of what the turn actually did.
+        Ok(())
+    }
+
+    /// Drops the payloads of checkpoints this turn has superseded.
+    ///
+    /// Recovery always resumes from the newest checkpoint, so every earlier checkpoint of this
+    /// turn is unreadable-by-design: a full `AgentState` (megabytes) per iteration that nothing
+    /// consumes. Reclaiming their payloads keeps the journal at one checkpoint per turn without
+    /// weakening the durability of what the turn actually did.
+    async fn reclaim_superseded(&self) {
         let keep_seq = self.durable_seq();
         if let Err(error) = self
             .log
@@ -1922,7 +1946,6 @@ impl InvocationRecorder {
                 "superseded checkpoint payloads kept for a later sweep"
             );
         }
-        Ok(())
     }
 
     /// Records a prepared model request and its dispatch, mirroring Java `prepareModel`.
@@ -1938,7 +1961,9 @@ impl InvocationRecorder {
         state: Option<&AgentState>,
     ) -> crate::error::Result<()> {
         if let Some(state) = state {
-            self.checkpoint_now(state, "before_model").await?;
+            // The checkpoint rides the batch that publishes the request: one model call is one
+            // transaction, and the checkpoint is still durable before the provider is called.
+            self.capture_checkpoint(state, "before_model").await?;
         }
         // `request/prepared` is the only event that used to carry the full request payload, and
         // no read path consumes it: recovery uses the checkpoint plus `model/dispatch`, and the
@@ -2007,7 +2032,11 @@ impl InvocationRecorder {
             &serde_json::json!({ "modelCallId": call_id, "attemptId": call_id }),
         )?;
         crate::diag::mark("request:prepared");
-        self.flush().await
+        self.flush().await?;
+        // Only now is a checkpoint captured above durable, so only now can its superseded
+        // predecessors be swept.
+        self.reclaim_superseded().await;
+        Ok(())
     }
 
     /// Records the terminal turn/run facts and releases the writer lease.
