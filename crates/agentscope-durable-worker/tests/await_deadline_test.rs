@@ -55,7 +55,9 @@ async fn polling_does_not_push_the_await_deadline_backwards() {
         "the deadline slid forward across polls: {elapsed:?}"
     );
     assert!(
-        error.to_string().contains("did not reach a terminal status"),
+        error
+            .to_string()
+            .contains("did not reach a terminal status"),
         "unexpected error: {error}"
     );
 }

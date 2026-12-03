@@ -296,10 +296,19 @@ impl QuartzAgentScheduler {
     }
 
     /// Triggers one execution of a task by name (manual run).
+    ///
+    /// An unknown name fails instead of running nothing and reporting success (Java
+    /// `AgentQuartzJob#execute` throws `JobExecutionException` when the scheduler or the
+    /// task cannot be resolved, so a firing that outlived its registration is never
+    /// recorded as a success). The message names both the scheduler and the task, which
+    /// is what makes that failure diagnosable across backends.
     pub async fn trigger(&self, name: &str) -> Result<Msg, SchedulerError> {
-        let task = self
-            .get_scheduled_agent(name)
-            .ok_or_else(|| SchedulerError::backend(format!("No such task: {name}")))?;
+        let task = self.get_scheduled_agent(name).ok_or_else(|| {
+            SchedulerError::backend(format!(
+                "No such task: {name} (scheduler: {})",
+                self.scheduler_id
+            ))
+        })?;
         let q = task
             .as_any()
             .downcast_ref::<QuartzScheduleAgentTask>()
@@ -700,6 +709,26 @@ mod tests {
         );
         assert_eq!(err, SchedulerError::Shutdown);
         assert_eq!(err.to_string(), "Scheduler has been shut down");
+    }
+
+    #[tokio::test]
+    async fn triggering_an_unregistered_task_fails_and_names_the_scheduler() {
+        // Java `AgentQuartzJob#execute` throws `JobExecutionException` when the task
+        // cannot be resolved; a name that was never registered (or whose registration
+        // is gone) must fail loudly, not run nothing and report success.
+        let sched = QuartzAgentScheduler::builder(Arc::new(EchoFactory))
+            .scheduler_id("sched-1")
+            .build();
+
+        let err = expect_err(sched.trigger("missing").await, "unknown task");
+        assert!(matches!(err, SchedulerError::Backend(_)), "err was {err}");
+        assert_eq!(
+            err.to_string(),
+            "No such task: missing (scheduler: sched-1)"
+        );
+        // The failed trigger must not have registered anything as a side effect.
+        assert!(sched.get_scheduled_agent("missing").is_none());
+        assert_eq!(sched.trigger_state("missing"), TaskStatus::None);
     }
 
     #[tokio::test]
