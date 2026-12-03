@@ -16,9 +16,10 @@ pub struct ToolCall {
     #[serde(default)]
     pub arguments: Value,
     /// Digest of the bound tool catalog entry; required by catalog-backed workers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The contract wants the key present (nullable), so an unbound call sends `null`.
+    #[serde(default)]
     pub binding: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub origin: Option<RunStepRef>,
 }
 
@@ -148,11 +149,13 @@ impl ExecutionState {
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionResult {
     pub state: ExecutionState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Both fields are required by the contract and nullable there: skipping them would make
+    /// the result invalid for a peer that validates against `durable.v1`.
+    #[serde(default)]
     pub handle: Option<String>,
     #[serde(default)]
     pub result: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub error: Option<String>,
 }
 

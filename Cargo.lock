@@ -142,6 +142,7 @@ dependencies = [
  "agentscope-durable-sqlite",
  "async-trait",
  "futures",
+ "jsonschema",
  "libc",
  "rusqlite",
  "serde",

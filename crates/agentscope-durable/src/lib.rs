@@ -18,6 +18,7 @@ pub mod harness_adapter;
 pub mod job;
 mod json;
 pub mod preview;
+pub mod protocol;
 pub mod runtime;
 pub mod session;
 pub mod session_backend;

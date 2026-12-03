@@ -18,6 +18,9 @@ async-trait.workspace = true
 futures.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+# The `durable.v1` contract is validated against the schema document Java ships, so this
+# crate needs the same validator core already uses (no remote `$ref` resolution).
+jsonschema.workspace = true
 # Only the optional non-blocking wait needs the runtime: keeping it optional leaves the
 # dependency set of the sync hosts unchanged.
 tokio = { workspace = true, optional = true }
