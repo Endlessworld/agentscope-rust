@@ -13,6 +13,7 @@ pub mod interceptor;
 pub mod macros;
 pub mod mcp;
 pub mod meta;
+pub mod metadata_registry;
 pub mod process_registry;
 pub mod registration;
 pub mod requirement;

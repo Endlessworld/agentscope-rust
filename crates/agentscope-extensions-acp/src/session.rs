@@ -1585,6 +1585,11 @@ impl DurableDriver {
         let message_id_opt: Option<MessageId> = Some(message_id);
         let mut tool_events =
             super::event::ToolEventMapper::new().with_message_id(message_id_opt.clone());
+        // File diffs are parked in the registry by the agent: take them there instead of
+        // letting a multi-megabyte payload ride inside the event.
+        if let Some(registry) = self.agent.tool_metadata_registry() {
+            tool_events = tool_events.with_metadata_registry(registry);
+        }
         // Clients that advertised plan operations get the ID-addressed
         // `plan_update` form for `todo_write`-derived plans.
         tool_events = tool_events.with_plan_operations(caps.supports_plan_operations);
@@ -2654,6 +2659,10 @@ pub struct AcpAgentSession {
     /// Session process registry handed to the sandbox: shell commands register their child
     /// process so a client cancel can kill it and its output can be streamed.
     processes: Arc<agentscope_core::tool::ProcessRegistry>,
+    /// Out-of-band store for render-only tool-result payload (ACP file diffs), shared with the
+    /// agent this session runs.
+    tool_metadata_registry:
+        Option<Arc<agentscope_core::tool::metadata_registry::ToolMetadataRegistry>>,
     /// The durable runtime of this ACP session, opened on the first prompt.
     ///
     /// Reusing one handle keeps the adapter, the store connection and the event sink warm across
@@ -3012,6 +3021,7 @@ impl AcpAgentSession {
             updated_at: Arc::new(Mutex::new(None)),
             subagent_events: Arc::new(Mutex::new(None)),
             processes: agentscope_core::tool::ProcessRegistry::new(),
+            tool_metadata_registry: None,
             subagent_sink: Arc::new(Mutex::new(None)),
             subagent_children: Arc::new(Mutex::new(HashMap::new())),
             subagent_agents: Arc::new(Mutex::new(HashMap::new())),
@@ -3939,6 +3949,14 @@ impl AcpAgentSession {
     /// Shares the registry the built agent already handed to its sandbox.
     pub fn set_processes(&mut self, processes: Arc<agentscope_core::tool::ProcessRegistry>) {
         self.processes = processes;
+    }
+
+    /// Shares the out-of-band tool-metadata registry with the agent this session runs.
+    pub fn set_tool_metadata_registry(
+        &mut self,
+        registry: Arc<agentscope_core::tool::metadata_registry::ToolMetadataRegistry>,
+    ) {
+        self.tool_metadata_registry = Some(registry);
     }
 
     pub fn set_client_slot(&mut self, slot: Arc<Mutex<Option<Arc<AcpClientHandle>>>>) {
@@ -5018,6 +5036,11 @@ impl AcpAgentSession {
         };
         drop(guard);
         crate::mem::note_turn(&format!("StopReason::{stop:?}"), messages, state_bytes);
+        // Safety net: an entry the mapper never took (the client went away, or the event was
+        // filtered) must not outlive the turn that produced it.
+        if let Some(registry) = self.agent.tool_metadata_registry() {
+            registry.clear();
+        }
         // Arm the idle trim: if the conversation stays quiet for `AGENTSCOPE_ACP_MEM_TRIM_IDLE`
         // seconds, the working set is dropped (a new turn cancels it via `note_activity`).
         crate::mem::schedule_idle_trim();

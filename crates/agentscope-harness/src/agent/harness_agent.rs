@@ -516,6 +516,15 @@ impl HarnessAgent {
         self.agent.as_ref()
     }
 
+    /// The out-of-band registry event-only tool metadata goes through, when the host installed
+    /// one (ACP does): a transport reads it by tool-call id while mapping `ToolResultEnd`.
+    pub fn tool_metadata_registry(
+        &self,
+    ) -> Option<Arc<agentscope_core::tool::metadata_registry::ToolMetadataRegistry>> {
+        self.agent()
+            .and_then(|agent| agent.tool_metadata_registry())
+    }
+
     /// The `agent_spawn` tool this agent registered, when subagents are enabled.
     pub fn spawn_tool(&self) -> Option<&Arc<AgentSpawnTool>> {
         self.spawn_tool.as_ref()
@@ -1191,6 +1200,9 @@ pub struct HarnessAgentBuilder {
     model_execution_config: Option<agentscope_core::model::ExecutionConfig>,
     /// Retry/timeout policy for tool calls (Java `toolExecutionConfig`).
     tool_execution_config: Option<agentscope_core::model::ExecutionConfig>,
+    /// Out-of-band store for event-only tool metadata (see `ToolMetadataRegistry`).
+    tool_metadata_registry:
+        Option<Arc<agentscope_core::tool::metadata_registry::ToolMetadataRegistry>>,
     // ---- Java parity setters (D2) ----
     agent_id: Option<String>,
     description: String,
@@ -1335,6 +1347,7 @@ impl Default for HarnessAgentBuilder {
             prompt_cache: None,
             model_execution_config: None,
             tool_execution_config: None,
+            tool_metadata_registry: None,
             agent_id: None,
             description: String::new(),
             check_running: true,
@@ -2055,6 +2068,18 @@ impl HarnessAgentBuilder {
         config: agentscope_core::model::ExecutionConfig,
     ) -> Self {
         self.tool_execution_config = Some(config);
+        self
+    }
+
+    /// Routes event-only tool metadata through `registry` instead of the event.
+    ///
+    /// ACP installs one so a file diff is taken by tool-call id while the `ToolResultEnd`
+    /// event is mapped, instead of travelling (and being copied per hop) inside it.
+    pub fn tool_metadata_registry(
+        mut self,
+        registry: Arc<agentscope_core::tool::metadata_registry::ToolMetadataRegistry>,
+    ) -> Self {
+        self.tool_metadata_registry = Some(registry);
         self
     }
 
@@ -3487,6 +3512,9 @@ impl HarnessAgentBuilder {
             agent_builder = agent_builder.event_only_tool_metadata(vec![
                 crate::tool::filesystem_tools::METADATA_ACP_DIFFS.to_string(),
             ]);
+            if let Some(registry) = &self.tool_metadata_registry {
+                agent_builder = agent_builder.tool_metadata_registry(Arc::clone(registry));
+            }
             // Native committed history is the default authority. The store is resolved in
             // `build()` rather than left to the caller, so a bare `HarnessAgent` journals
             // without any host-side session handle (Java does the same).

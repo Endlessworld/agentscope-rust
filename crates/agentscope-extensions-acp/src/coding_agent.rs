@@ -255,6 +255,12 @@ pub struct SessionBuild {
     ///
     /// v1 never installs an event sink, so its behaviour is unchanged.
     pub processes: Arc<agentscope_core::tool::ProcessRegistry>,
+    /// Out-of-band store for render-only tool-result payload (ACP file diffs).
+    ///
+    /// The session and the built agent share one: the agent parks a file diff here under the
+    /// tool-call id instead of putting it in the event, and the event mapper takes it while
+    /// rendering `ToolResultEnd`.
+    pub tool_metadata_registry: Arc<agentscope_core::tool::metadata_registry::ToolMetadataRegistry>,
 }
 
 /// An ACP CodingAgent with a session registry and a factory for building the
@@ -639,6 +645,10 @@ impl AcpCodingAgent {
         // One registry per session: shell commands register their child process here, and the
         // v2 handlers turn those events into terminal updates.
         let processes = agentscope_core::tool::ProcessRegistry::new();
+        // One registry per session, shared by the agent (which parks a file diff there) and the
+        // event mapper (which takes it while rendering the tool result).
+        let tool_metadata_registry =
+            Arc::new(agentscope_core::tool::metadata_registry::ToolMetadataRegistry::default());
         let agent = match &self.session_factory {
             Some(factory) => factory(SessionBuild {
                 cwd: cwd.clone(),
@@ -654,6 +664,7 @@ impl AcpCodingAgent {
                 subagent_mode: Some(Arc::clone(&subagent_mode)),
                 subagent_nesting: self.subagent_nesting,
                 processes: Arc::clone(&processes),
+                tool_metadata_registry: Arc::clone(&tool_metadata_registry),
             }),
             None => (self.model_factory)(cwd.clone(), session_id.to_string().as_str()),
         };
@@ -676,6 +687,7 @@ impl AcpCodingAgent {
         // `initialize` still gates this session's optional updates correctly.
         session.set_client_support(self.client_support.clone());
         session.set_processes(processes);
+        session.set_tool_metadata_registry(tool_metadata_registry);
         if let Some(builder) = &self.model_builder {
             session.set_model_builder(Arc::clone(builder));
         }
@@ -870,6 +882,10 @@ impl AcpCodingAgent {
                 subagent_nesting: self.subagent_nesting,
                 // Probing agents never run tools: a throwaway registry keeps the field total.
                 processes: agentscope_core::tool::ProcessRegistry::new(),
+                // Probing agents never run tools: a throwaway registry keeps the field total.
+                tool_metadata_registry: Arc::new(
+                    agentscope_core::tool::metadata_registry::ToolMetadataRegistry::default(),
+                ),
             }),
             None => (self.model_factory)(cwd.clone(), session_id.to_string().as_str()),
         };
@@ -1136,6 +1152,10 @@ impl AcpCodingAgent {
                 subagent_nesting: self.subagent_nesting,
                 // Probing agents never run tools: a throwaway registry keeps the field total.
                 processes: agentscope_core::tool::ProcessRegistry::new(),
+                // Probing agents never run tools: a throwaway registry keeps the field total.
+                tool_metadata_registry: Arc::new(
+                    agentscope_core::tool::metadata_registry::ToolMetadataRegistry::default(),
+                ),
             }),
             None => (self.model_factory)(cwd.to_path_buf(), CATALOG_SESSION_ID),
         });

@@ -17,6 +17,13 @@ use crate::filesystem::Filesystem;
 /// clients that render inline diffs.
 pub const METADATA_ACP_DIFFS: &str = "acp_diffs";
 
+/// Largest combined `old_text` + `new_text` a diff entry carries.
+///
+/// Past it the entry reports the shape of the change (byte counts + `truncated`) instead of the
+/// content: the payload is held from the tool call until a transport renders it, so one edit of a
+/// large file would otherwise pin several copies of the whole file in memory.
+const MAX_DIFF_TEXT_BYTES: usize = 256 * 1024;
+
 /// Builds one ACP diff entry as JSON (`path`, optional `old_text`, `new_text`).
 fn diff_entry(path: &str, old_text: Option<String>, new_text: String) -> serde_json::Value {
     let mut entry = serde_json::Map::new();
@@ -24,6 +31,14 @@ fn diff_entry(path: &str, old_text: Option<String>, new_text: String) -> serde_j
         "path".to_string(),
         serde_json::Value::String(path.to_string()),
     );
+    let old_bytes = old_text.as_ref().map_or(0, |old| old.len());
+    let new_bytes = new_text.len();
+    if old_bytes.saturating_add(new_bytes) > MAX_DIFF_TEXT_BYTES {
+        entry.insert("old_bytes".to_string(), serde_json::json!(old_bytes));
+        entry.insert("new_bytes".to_string(), serde_json::json!(new_bytes));
+        entry.insert("truncated".to_string(), serde_json::json!(true));
+        return serde_json::Value::Object(entry);
+    }
     if let Some(old) = old_text {
         entry.insert("old_text".to_string(), serde_json::Value::String(old));
     }
@@ -700,6 +715,26 @@ mod tests {
 
     fn args(value: serde_json::Value) -> JsonMap {
         value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_diff_entry_past_the_size_budget_carries_only_its_shape() {
+        // The payload is held from the tool call until a transport renders it, so a large file
+        // is reported by size instead of by content.
+        let big = "x".repeat(MAX_DIFF_TEXT_BYTES);
+        let entry = diff_entry("big.txt", Some("y".repeat(1024)), big.clone());
+        assert_eq!(entry["path"], "big.txt");
+        assert_eq!(entry["truncated"], serde_json::json!(true));
+        assert_eq!(entry["old_bytes"], serde_json::json!(1024));
+        assert_eq!(entry["new_bytes"], serde_json::json!(big.len()));
+        assert!(
+            entry.get("new_text").is_none(),
+            "the content must not be carried past the budget"
+        );
+
+        let small = diff_entry("a.txt", Some("old".to_string()), "new".to_string());
+        assert_eq!(small["new_text"], "new");
+        assert!(small.get("truncated").is_none());
     }
 
     #[tokio::test]

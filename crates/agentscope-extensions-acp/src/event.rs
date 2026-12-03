@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
     AvailableCommand, AvailableCommandsUpdate, Content, ContentBlock, ContentChunk, Diff,
@@ -15,6 +16,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agentscope_core::event::{AgentEvent, AgentEventType};
+use agentscope_core::tool::metadata_registry::ToolMetadataRegistry;
 
 use super::support::ClientSupport;
 
@@ -347,7 +349,7 @@ fn diffs_from(metadata: Option<&serde_json::Value>) -> Vec<ToolCallContent> {
 /// short by [`crate::file_patch`]'s size limit.
 fn files_from(metadata: Option<&serde_json::Value>) -> (Vec<serde_json::Value>, bool) {
     let mut truncated = false;
-    let files = diff_entries(metadata)
+    let mut files: Vec<serde_json::Value> = diff_entries(metadata)
         .into_iter()
         .filter_map(|(path, old, new)| {
             let patch = crate::file_patch::unified(path, old, new);
@@ -364,6 +366,30 @@ fn files_from(metadata: Option<&serde_json::Value>) -> (Vec<serde_json::Value>, 
             }))
         })
         .collect();
+    // An entry past the producer's size budget carries only the shape of the change: report the
+    // file so the client can say "too large to render" instead of silently dropping it.
+    for entry in metadata
+        .and_then(|m| m.get(METADATA_ACP_DIFFS))
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if entry.get("truncated").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        truncated = true;
+        let old_bytes = entry.get("old_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        files.push(serde_json::json!({
+            "file": path,
+            "status": if old_bytes == 0 { "added" } else { "modified" },
+            "truncated": true,
+            "old_bytes": old_bytes,
+            "new_bytes": entry.get("new_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+        }));
+    }
     (files, truncated)
 }
 
@@ -599,6 +625,12 @@ pub struct ToolEventMapper {
     /// `todo_write`-derived plan is sent as `plan_update` (ID-addressed);
     /// otherwise the legacy `SessionUpdate::Plan` is used.
     plan_operations: bool,
+    /// Out-of-band store the agent moves a tool result's render-only payload into.
+    ///
+    /// A file diff carries the whole old/new content, which is far too large to ride inside the
+    /// event (and every copy the transport keeps). The agent parks it here under the tool-call id
+    /// and this mapper takes it while rendering the `ToolResultEnd` update.
+    metadata_registry: Option<Arc<ToolMetadataRegistry>>,
 }
 
 impl Default for ToolEventMapper {
@@ -613,7 +645,14 @@ impl ToolEventMapper {
             calls: HashMap::new(),
             message_id: None,
             plan_operations: false,
+            metadata_registry: None,
         }
+    }
+
+    /// Takes render-only tool metadata from `registry` instead of the event.
+    pub fn with_metadata_registry(mut self, registry: Arc<ToolMetadataRegistry>) -> Self {
+        self.metadata_registry = Some(registry);
+        self
     }
 
     /// Selects the ID-addressed plan operations (`plan_update`) instead of the
@@ -759,7 +798,19 @@ impl ToolEventMapper {
                         fallback = serde_json::Value::Object(data.metadata.clone());
                         Some(&fallback)
                     }
-                    None => None,
+                    // The agent parks the render-only payload out of band; take it by tool-call
+                    // id so a multi-megabyte diff never travels inside the event.
+                    None => match self
+                        .metadata_registry
+                        .as_ref()
+                        .and_then(|registry| registry.take(&id))
+                    {
+                        Some(metadata) => {
+                            fallback = serde_json::Value::Object(metadata);
+                            Some(&fallback)
+                        }
+                        None => None,
+                    },
                 };
                 let Some(acc) = self.calls.get_mut(&id) else {
                     return Vec::new();
@@ -940,6 +991,8 @@ pub struct SubagentTracker {
     metas: HashMap<String, SubagentMeta>,
     /// Whether the client consumes the ID-addressed `plan_update` operations.
     plan_operations: bool,
+    /// Registry the child mappers take render-only tool metadata from.
+    metadata_registry: Option<Arc<ToolMetadataRegistry>>,
 }
 
 impl SubagentTracker {
@@ -954,7 +1007,12 @@ impl SubagentTracker {
         self
     }
 
-    /// The `message_id` a child's chunks carry.
+    /// Hands the registry to every child mapper, so a subagent's file diff is taken out of band
+    /// the same way the parent's is.
+    pub fn with_metadata_registry(mut self, registry: Arc<ToolMetadataRegistry>) -> Self {
+        self.metadata_registry = Some(registry);
+        self
+    }
     ///
     /// It is derived from the child session id, never from the parent turn: reusing the parent
     /// turn's id would make the client merge two sessions' assistant messages.
@@ -1249,10 +1307,15 @@ pub fn subagent_notifications(
         return out;
     }
     let plan_operations = tracker.plan_operations;
+    let metadata_registry = tracker.metadata_registry.clone();
     let mapper = tracker.mappers.entry(child.to_string()).or_insert_with(|| {
-        ToolEventMapper::new()
+        let mapper = ToolEventMapper::new()
             .with_plan_operations(plan_operations)
-            .with_message_id(SubagentTracker::message_id(child))
+            .with_message_id(SubagentTracker::message_id(child));
+        match metadata_registry {
+            Some(registry) => mapper.with_metadata_registry(registry),
+            None => mapper,
+        }
     });
     out.extend(mapper.map(sid, ev));
     out
@@ -1565,6 +1628,69 @@ mod tests {
         );
         let patch = files[0]["patch"].as_str().expect("patch text");
         assert!(patch.ends_with("@@ -1,1 +1,1 @@\n-old\n+new\n"), "{patch}");
+    }
+
+    #[test]
+    fn a_registry_payload_is_taken_while_mapping_the_result() {
+        // The agent parked the diff out of band: the event carries no metadata at all, and the
+        // mapper must still render the same diff (and empty the registry).
+        let registry = Arc::new(ToolMetadataRegistry::default());
+        registry.insert(
+            "call_r",
+            serde_json::json!({
+                "acp_diffs": [{"path": "r.txt", "old_text": "a\n", "new_text": "b\n"}]
+            })
+            .as_object()
+            .cloned()
+            .expect("object"),
+        );
+        let mut mapper = ToolEventMapper::new().with_metadata_registry(Arc::clone(&registry));
+        let mut start = serde_json::Map::new();
+        start.insert("tool_call_id".to_string(), serde_json::json!("call_r"));
+        start.insert("tool_name".to_string(), serde_json::json!("edit_file"));
+        mapper.map(
+            sid(),
+            &AgentEvent::with_fields(AgentEventType::ToolCallStart, start),
+        );
+        let mut delta = serde_json::Map::new();
+        delta.insert("tool_call_id".to_string(), serde_json::json!("call_r"));
+        delta.insert(
+            "delta".to_string(),
+            serde_json::json!("{\"operations\":[{\"path\":\"r.txt\"}]}"),
+        );
+        mapper.map(
+            sid(),
+            &AgentEvent::with_fields(AgentEventType::ToolCallDelta, delta),
+        );
+
+        let mut done = serde_json::Map::new();
+        done.insert("tool_call_id".to_string(), serde_json::json!("call_r"));
+        done.insert("state".to_string(), serde_json::json!("SUCCESS"));
+        let notifs = mapper.map(
+            sid(),
+            &AgentEvent::with_fields(AgentEventType::ToolResultEnd, done),
+        );
+        let u = match &notifs[0].update {
+            SessionUpdate::ToolCallUpdate(u) => u,
+            other => panic!("expected ToolCallUpdate, got {other:?}"),
+        };
+        let diffs: Vec<_> = u
+            .fields
+            .content
+            .as_ref()
+            .expect("content present")
+            .iter()
+            .filter_map(|c| match c {
+                ToolCallContent::Diff(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diffs.len(), 1, "one diff expected");
+        assert_eq!(diffs[0].new_text, "b\n");
+        assert!(
+            registry.is_empty(),
+            "the payload must be dropped once it has been rendered"
+        );
     }
 
     #[test]

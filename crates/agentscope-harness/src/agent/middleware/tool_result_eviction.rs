@@ -22,7 +22,14 @@ use crate::filesystem::Filesystem;
 /// Metadata key marking a tool result as already evicted.
 pub const EVICTED_METADATA_KEY: &str = "agentscope.tool_result_evicted";
 
-/// Fingerprint identifying an evictable tool result (id + name + text).
+/// Fingerprint identifying an evictable tool result (id + name, plus the text only when the
+/// result carries no call id).
+///
+/// A tool call id is unique, so it already pins one result in one conversation; the text was
+/// only there to keep two id-less results of the same tool apart. Building it
+/// (`text_content()` joins every text block into a fresh `String`) for **every** un-evicted
+/// result on **every** reasoning step was a full copy of the conversation's tool output per
+/// step, which is what the eviction pass is meant to avoid.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) struct ToolResultFingerprint {
     id: Option<String>,
@@ -260,7 +267,14 @@ fn fingerprint(tr: &ToolResultBlock) -> ToolResultFingerprint {
     ToolResultFingerprint {
         id: tr.id.clone(),
         name: tr.name.clone(),
-        text: tr.text_content(),
+        // A call id already pins one result in one conversation; the text only separates two
+        // id-less results of the same tool. Joining every text block here copied the whole tool
+        // output once per un-evicted result per step (and once more for the state rewrite).
+        text: if tr.id.is_some() {
+            String::new()
+        } else {
+            tr.text_content()
+        },
     }
 }
 

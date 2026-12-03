@@ -318,6 +318,7 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
         subagent_nesting,
         additional_directories,
         processes,
+        tool_metadata_registry,
     } = ctx;
     let session_id = session_id.as_str();
     let model_config = ModelConfig::load_or_create_with_env();
@@ -404,6 +405,9 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
         })
         .cwd(cwd.clone())
         .processes(processes)
+        // The session parks each file diff in this registry instead of the tool-result event:
+        // the payload can be megabytes and the event (plus its queue) would copy it per hop.
+        .tool_metadata_registry(tool_metadata_registry)
         // Per-session warm, one-shot pwsh pool: a few processes hide the ~300ms PowerShell
         // startup for short `execute` calls while every command still runs in a clean process.
         // Other platforms ignore the setting.

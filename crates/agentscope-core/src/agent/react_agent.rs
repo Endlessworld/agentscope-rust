@@ -48,6 +48,7 @@ use crate::permission::{
 use crate::state::context::TaskContextState;
 use crate::state::AgentState;
 use crate::state::PlanModeContextState;
+use crate::tool::metadata_registry::ToolMetadataRegistry;
 use crate::tool::{RequirementProposeTool, TodoWriteTool, ToolExecutionContext, Toolkit};
 
 /// A boxed event sink registered via [`ObservableAgent::subscribe`].
@@ -192,6 +193,12 @@ struct AgentCore {
     /// journal, every checkpoint and every later request — does not keep a second copy of
     /// data the client already rendered.
     event_only_tool_metadata: Vec<String>,
+    /// Where event-only tool metadata goes when a transport wants it out of band.
+    ///
+    /// When set, the payload is moved here under the tool-call id instead of being attached to
+    /// `ToolResultEnd`, so a multi-megabyte file diff never travels inside the event (nor through
+    /// the unbounded queue behind it). The transport takes it while mapping that event.
+    tool_metadata_registry: Option<Arc<ToolMetadataRegistry>>,
 }
 
 /// RAII guard that finalizes a call's run when the call's future goes away.
@@ -581,6 +588,12 @@ impl ReActAgent {
     /// `RuntimeContext.resolveAgentState(...)`.
     pub fn state_handle(&self) -> Arc<Mutex<AgentState>> {
         Arc::clone(&self.core.state)
+    }
+
+    /// The out-of-band registry event-only tool metadata goes through, when the host installed
+    /// one. A transport reads it by tool-call id while mapping `ToolResultEnd`.
+    pub fn tool_metadata_registry(&self) -> Option<Arc<ToolMetadataRegistry>> {
+        self.core.tool_metadata_registry.clone()
     }
 
     /// Replaces the model bound to this agent. The next reasoning call uses the
@@ -1635,6 +1648,7 @@ pub struct ReActAgentBuilder {
     session_history_mode: SessionHistoryMode,
     recording_policy: crate::journal::RecordingPolicy,
     event_only_tool_metadata: Vec<String>,
+    tool_metadata_registry: Option<Arc<ToolMetadataRegistry>>,
     model_resolver: Option<Arc<dyn Fn(&str) -> Option<Arc<dyn Model>> + Send + Sync>>,
     capability_resolver: Option<Arc<dyn crate::agent::CapabilityResolver>>,
 }
@@ -1666,6 +1680,7 @@ impl Default for ReActAgentBuilder {
             session_history_mode: SessionHistoryMode::EventLog,
             recording_policy: crate::journal::RecordingPolicy::default(),
             event_only_tool_metadata: Vec::new(),
+            tool_metadata_registry: None,
             model_resolver: None,
             capability_resolver: None,
         }
@@ -1878,6 +1893,17 @@ impl ReActAgentBuilder {
         self
     }
 
+    /// Routes event-only tool metadata through `registry` instead of the event.
+    ///
+    /// The agent moves the payload into the registry under the tool-call id and emits a clean
+    /// `ToolResultEnd`; the transport takes it while mapping that event. Without a registry the
+    /// payload rides inside the event, which keeps existing consumers working but pays for one
+    /// copy of it per hop.
+    pub fn tool_metadata_registry(mut self, registry: Arc<ToolMetadataRegistry>) -> Self {
+        self.tool_metadata_registry = Some(registry);
+        self
+    }
+
     /// Builds the [`ReActAgent`].
     pub fn build(self) -> Result<ReActAgent> {
         let model = self
@@ -1966,6 +1992,7 @@ impl ReActAgentBuilder {
             session_history_mode: self.session_history_mode,
             recording_policy: self.recording_policy,
             event_only_tool_metadata: self.event_only_tool_metadata,
+            tool_metadata_registry: self.tool_metadata_registry,
         });
         Ok(ReActAgent {
             id,
@@ -4456,10 +4483,15 @@ async fn run_acting_calls(
                         let was_suspended = rb.is_suspended();
                         let suspend_reason = rb.suspend_reason().map(str::to_string);
                         let final_state = rb.final_state();
-                        let metadata = rb.metadata.clone();
                         let mut bound = bind_result(call, rb);
                         let rd = is_return_direct_result(run.core, &bound);
-                        strip_event_only_metadata(run.core, &mut bound);
+                        // Move the client-only payload out before archiving, then build the
+                        // event map from what is left (never a copy of the whole diff).
+                        let event_only = detach_event_only_metadata(run.core, &call.id, &mut bound);
+                        let mut metadata = bound.metadata.clone();
+                        if let Some(event_only) = event_only {
+                            metadata.extend(event_only);
+                        }
                         results.record(bound, rd);
                         if was_suspended {
                             emit_require_external_execution(
@@ -4616,10 +4648,17 @@ async fn run_acting_calls(
                                 let was_suspended = rb.is_suspended();
                                 let suspend_reason = rb.suspend_reason().map(str::to_string);
                                 let final_state = rb.final_state();
-                                let metadata = rb.metadata.clone();
                                 let mut bound = bind_result(effective_call, rb);
                                 let rd = is_return_direct_result(run.core, &bound);
-                                strip_event_only_metadata(run.core, &mut bound);
+                                let event_only = detach_event_only_metadata(
+                                    run.core,
+                                    &effective_call.id,
+                                    &mut bound,
+                                );
+                                let mut metadata = bound.metadata.clone();
+                                if let Some(event_only) = event_only {
+                                    metadata.extend(event_only);
+                                }
                                 results.record(bound, rd);
                                 if was_suspended {
                                     emit_require_external_execution(
@@ -4783,9 +4822,12 @@ async fn run_parallel_batch(
     for outcome in outcomes {
         match outcome {
             Ok((call, rb)) => {
+                let tool_call_id = call.id.clone();
                 let mut bound = bind_result(call, rb);
                 let return_direct = is_return_direct_result(run.core, &bound);
-                strip_event_only_metadata(run.core, &mut bound);
+                // No `ToolResultEnd` is emitted on this path, so the payload is only moved out of
+                // the archived copy; the registry drops it when the turn ends.
+                detach_event_only_metadata(run.core, &tool_call_id, &mut bound);
                 results.record(bound, return_direct);
             }
             Err((call, error, message)) => {
@@ -5416,16 +5458,37 @@ fn bind_result(call: &ToolUseBlock, rb: ToolResultBlock) -> ToolResultBlock {
 
 /// Drops metadata that exists only for the event stream before a result is archived.
 ///
-/// The `ToolResultEnd` event is built from its own copy of the metadata, so the transport
-/// still receives it; what is dropped here is the *archived* copy. That keeps a
-/// client-render payload (a whole old/new file diff, say) out of the context, the journal
-/// and every later checkpoint.
-fn strip_event_only_metadata(core: &AgentCore, bound: &mut ToolResultBlock) {
+/// The `ToolResultEnd` event carries its own copy of the metadata, so the transport still
+/// receives it; what is dropped here is the *archived* copy. That keeps a client-render payload
+/// (a whole old/new file diff, say) out of the context, the journal and every later checkpoint.
+///
+/// With a [`ToolMetadataRegistry`] installed the payload is moved into the registry and `None` is
+/// returned: the transport takes it by tool-call id, so a multi-megabyte diff never travels inside
+/// the event (nor through the unbounded queue behind it). Without a registry the returned map is
+/// attached to the event, which is the pre-registry behaviour.
+fn detach_event_only_metadata(
+    core: &AgentCore,
+    tool_call_id: &str,
+    bound: &mut ToolResultBlock,
+) -> Option<JsonMap> {
     if core.event_only_tool_metadata.is_empty() || bound.metadata.is_empty() {
-        return;
+        return None;
     }
+    let mut carried = JsonMap::new();
     for key in &core.event_only_tool_metadata {
-        bound.metadata.remove(key);
+        if let Some(value) = bound.metadata.remove(key) {
+            carried.insert(key.clone(), value);
+        }
+    }
+    if carried.is_empty() {
+        return None;
+    }
+    match &core.tool_metadata_registry {
+        Some(registry) => {
+            registry.insert(tool_call_id, carried);
+            None
+        }
+        None => Some(carried),
     }
 }
 
@@ -7280,6 +7343,66 @@ mod tests {
             !tool_result.metadata.contains_key("acp_diffs"),
             "the archived copy must not keep the render-only payload, kept {:?}",
             tool_result.metadata.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_metadata_registry_takes_the_render_only_payload_out_of_the_event() {
+        // Same diff as above, but the host installed a registry: the payload is parked there
+        // under the tool-call id, so neither the event nor the unbounded queue behind it ever
+        // holds a copy of the file, and the client takes it while mapping the result.
+        let toolkit = Toolkit::new();
+        toolkit.register_tool(Arc::new(DiffTool));
+        let model = Arc::new(MockModel::new(
+            "mock",
+            vec![
+                tool_use_response("c1", "diff_write", JsonMap::new()),
+                text_response("done"),
+            ],
+        ));
+        let registry = Arc::new(crate::tool::metadata_registry::ToolMetadataRegistry::default());
+        let agent = ReActAgent::builder()
+            .name("t-registry-metadata")
+            .model(model)
+            .toolkit(toolkit)
+            .event_only_tool_metadata(vec!["acp_diffs".to_string()])
+            .tool_metadata_registry(Arc::clone(&registry))
+            .build()
+            .unwrap();
+
+        let mut stream = agent.stream_events(
+            vec![Msg::user("write a.txt")],
+            crate::agent::stream_options::StreamOptions::defaults(),
+        );
+        let mut event_metadata_empty = false;
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            if event.event_type() == AgentEventType::ToolResultEnd {
+                event_metadata_empty = event.data().metadata.is_empty();
+            }
+        }
+        assert!(
+            event_metadata_empty,
+            "the event must not carry the render-only payload"
+        );
+
+        let parked = registry
+            .take("c1")
+            .expect("the registry holds the diff under the tool-call id");
+        assert!(
+            parked.get("acp_diffs").is_some(),
+            "the parked payload is the diff itself"
+        );
+
+        let archived = agent.core.state.lock().unwrap().context().to_vec();
+        let tool_result = archived
+            .iter()
+            .flat_map(Msg::tool_result_blocks)
+            .find(|block| block.name.as_deref() == Some("diff_write"))
+            .expect("the tool result is archived");
+        assert!(
+            !tool_result.metadata.contains_key("acp_diffs"),
+            "the archived copy must not keep the render-only payload"
         );
     }
 
