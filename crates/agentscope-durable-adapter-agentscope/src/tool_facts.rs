@@ -71,7 +71,7 @@ pub(crate) fn from_batch(
                     facts.dispatches.push(id);
                 }
             }
-            "tool/result" => {
+            "tool/result" | "tool/deferred" => {
                 let message = decode_message(&data)?;
                 for block in message.tool_result_blocks() {
                     let call_id = block.id.as_deref().ok_or_else(|| {

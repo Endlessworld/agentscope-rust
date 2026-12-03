@@ -721,7 +721,13 @@ fn apply_uncertain_tool_event(
         // action observer managed to write `action/end` (a denied or plan-rejected call never
         // runs one). It must clear dispatch uncertainty; otherwise every later open demands
         // reconciliation for a settled call.
-        "tool/result" => {
+        //
+        // `tool/deferred` says the same thing about *uncertainty* and nothing about the
+        // conversation: a middleware that offloads a call answered it with a placeholder of its
+        // own, so the message it carries is not part of the state's context. Folding it into the
+        // transcript would splice a message the state never held - and make the next prefix
+        // checkpoint's digest unverifiable.
+        "tool/result" | "tool/deferred" => {
             if let Some(value) = data.get("message") {
                 if let Ok(message) = crate::message::Msg::deserialize(value) {
                     for result in message.tool_result_blocks() {

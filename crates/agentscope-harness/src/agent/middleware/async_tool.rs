@@ -272,7 +272,7 @@ impl Middleware for AsyncToolMiddleware {
                             .collect();
                         let message = Msg::builder().role(MsgRole::Tool).content(blocks).build();
                         if let Err(error) = recorder
-                            .record("tool/result", &json!({ "message": message }))
+                            .record("tool/deferred", &json!({ "message": message }))
                             .await
                         {
                             tracing::warn!(

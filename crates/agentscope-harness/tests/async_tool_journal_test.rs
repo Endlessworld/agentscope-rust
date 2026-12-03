@@ -161,7 +161,10 @@ async fn an_offloaded_call_records_a_deferred_outcome_in_the_journal() {
         projection.uncertain_tool_calls
     );
 
-    // The deferral itself is durable: a suspended `tool/result` for the offloaded call.
+    // The deferral itself is durable: a suspended `tool/deferred` for the offloaded call. It is
+    // not a `tool/result` on purpose - the placeholder this middleware answers with is not the
+    // message the state carries, so folding the fact into the transcript would make the next
+    // prefix checkpoint's digest reject every later resume.
     let head = log.head().await.unwrap();
     let facts = log.scan(0, head.seq).await.unwrap();
     let types: Vec<&str> = facts.iter().map(|fact| fact.event_type.as_str()).collect();
@@ -171,7 +174,7 @@ async fn an_offloaded_call_records_a_deferred_outcome_in_the_journal() {
     );
     let deferred = facts
         .iter()
-        .filter(|fact| fact.event_type == "tool/result")
+        .filter(|fact| fact.event_type == "tool/deferred")
         .filter_map(|fact| fact.data().ok())
         .any(|data| {
             data.get("message")
@@ -186,7 +189,7 @@ async fn an_offloaded_call_records_a_deferred_outcome_in_the_journal() {
         });
     assert!(
         deferred,
-        "the offload must record a suspended tool/result for the call: {types:?}"
+        "the offload must record a suspended tool/deferred for the call: {types:?}"
     );
 
     // A later open must succeed instead of demanding explicit reconciliation.

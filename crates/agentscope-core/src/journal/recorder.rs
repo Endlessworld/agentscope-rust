@@ -3212,6 +3212,80 @@ mod tests {
         assert_eq!(restored.context().len(), 2);
     }
 
+    /// A middleware that offloads a call answers it with a placeholder of its own and only
+    /// records that the outcome is deferred; the message such a fact names never enters the
+    /// state's context. Folding it into the transcript handed the projection a message the
+    /// state never held, so the next prefix checkpoint's digest rejected every resume of that
+    /// session (`checkpoint state digest ... does not match the state rebuilt from the
+    /// journal`). A deferred outcome settles the dispatch and nothing else.
+    #[tokio::test]
+    async fn a_deferred_tool_outcome_does_not_join_the_conversation() {
+        let (log, _storage) = journal().await;
+        let mut state = crate::state::AgentState::builder()
+            .session_id("s1")
+            .add_message(Msg::user("run the slow tool"))
+            .build();
+        state.context_mut().push(
+            Msg::builder()
+                .role(MsgRole::Assistant)
+                .block(ContentBlock::ToolUse(crate::message::ToolUseBlock::new(
+                    "c1",
+                    "slow_tool",
+                    crate::message::JsonMap::new(),
+                )))
+                .build(),
+        );
+        let recorder = InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+            .await
+            .unwrap();
+        recorder.start(&[], &state).await.unwrap();
+        recorder
+            .checkpoint_now(&state, "before_model")
+            .await
+            .unwrap();
+        recorder
+            .record("tool/dispatch", &serde_json::json!({ "toolCallId": "c1" }))
+            .await
+            .unwrap();
+        let placeholder = Msg::builder()
+            .role(MsgRole::Tool)
+            .content(vec![ContentBlock::ToolResult(
+                ToolResultBlock::new(
+                    "c1",
+                    "slow_tool",
+                    vec![ContentBlock::Text(crate::message::TextBlock::new(
+                        "running in the background",
+                    ))],
+                )
+                .with_state(crate::message::ToolResultState::Suspended),
+            )])
+            .build();
+        recorder
+            .record(
+                "tool/deferred",
+                &serde_json::json!({ "message": placeholder }),
+            )
+            .await
+            .unwrap();
+        // A durable boundary writes a prefix frame: it names the conversation it left out.
+        recorder
+            .checkpoint_now(&state, "durable_boundary")
+            .await
+            .unwrap();
+        recorder.close().await;
+
+        let projection = crate::journal::JournalProjection::read(&*log)
+            .await
+            .expect("a deferred outcome must not change the conversation");
+        assert!(
+            projection.uncertain_tool_calls.is_empty(),
+            "the deferral settles the dispatch: {:?}",
+            projection.uncertain_tool_calls
+        );
+        let restored = projection.restore().unwrap().expect("state");
+        assert_eq!(restored.context().len(), 2);
+    }
+
     /// The next turn opens from a journal whose newest checkpoint is a prefix frame: the writer
     /// never stored the conversation inside it, so the opener has to rebuild it from the facts
     /// before it can resume.

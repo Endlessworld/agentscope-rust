@@ -117,7 +117,7 @@ pub struct JournalEventTypes;
 
 impl JournalEventTypes {
     /// Every built-in event type, in schema order.
-    pub const BUILTIN: [&'static str; 57] = [
+    pub const BUILTIN: [&'static str; 58] = [
         "run/start",
         "run/end",
         "run/stop_requested",
@@ -158,6 +158,7 @@ impl JournalEventTypes {
         "tool/dispatch",
         "tool/chunk",
         "tool/result",
+        "tool/deferred",
         "interaction/requested",
         "interaction/resolved",
         "compaction/start",
