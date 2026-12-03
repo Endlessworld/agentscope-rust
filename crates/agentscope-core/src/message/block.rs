@@ -434,6 +434,47 @@ impl ToolUseBlock {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     }
+
+    /// The arguments of this call as one JSON object text.
+    ///
+    /// The raw streamed `content` and the parsed `input` describe the same arguments, so a
+    /// consumer that needs one text must pick one of them, never add both. A malformed call
+    /// contributes only valid raw content (its merged input may look complete), and anything
+    /// unusable resolves to `{}`. Mirrors Java `JsonUtils#resolveToolCallArgsJson`.
+    pub fn resolved_arguments_json(&self) -> String {
+        if self.has_malformed_arguments() {
+            return match self.content.as_deref() {
+                Some(raw) if is_json_object(raw) => raw.to_string(),
+                _ => "{}".to_string(),
+            };
+        }
+        if let Some(raw) = self.content.as_deref().filter(|raw| !raw.is_empty()) {
+            if is_json_object(raw) {
+                // An empty object beside parsed arguments is a legacy block persisted by the
+                // accumulator's old fabrication: the input map is the real payload.
+                if !is_empty_json_object(raw) || self.input.is_empty() {
+                    return raw.to_string();
+                }
+            }
+        }
+        serde_json::to_string(&self.input).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Whether `text` parses as exactly one JSON object.
+fn is_json_object(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(text),
+        Ok(serde_json::Value::Object(_))
+    )
+}
+
+/// Whether `text` is a JSON object with no members (braces and whitespace only).
+fn is_empty_json_object(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(text),
+        Ok(serde_json::Value::Object(map)) if map.is_empty()
+    )
 }
 
 #[derive(Debug, Default)]

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use agentscope_durable::preview::PreviewSink;
 use agentscope_durable::types::{
     ExecutionRequest, ExecutionResult, ExecutionState, Signal, ThreadKey,
 };
@@ -75,6 +76,18 @@ impl Worker {
     /// tick on a live turn asks for at most one intent, applies at most that one effect, and
     /// writes its result back durably before returning.
     pub async fn step(&self, thread: &ThreadKey) -> Result<StepReport> {
+        self.step_with_preview(thread, None).await
+    }
+
+    /// Same as [`step`](Self::step), with best-effort previews forwarded to `preview`.
+    ///
+    /// The frames are display-only: they are not written back and never change the recorded
+    /// result, so a host that installs no sink gets exactly [`step`](Self::step).
+    pub async fn step_with_preview(
+        &self,
+        thread: &ThreadKey,
+        preview: Option<PreviewSink>,
+    ) -> Result<StepReport> {
         let tick = self.runtime.tick(thread).await?;
         let mut report = StepReport {
             tick,
@@ -108,7 +121,7 @@ impl Worker {
             })
             .await?;
         if let Intent::Act(request) = &intent {
-            let effect = self.apply(request).await;
+            let effect = self.apply(request, preview.as_ref()).await;
             // An effect nobody can account for is not permission to keep going: the turn stops
             // here until a host reconciles it (never a retry, which would risk a second effect).
             report.more_work = effect.state != ExecutionState::Unknown;
@@ -120,8 +133,20 @@ impl Worker {
     }
 
     /// Applies one intent. A failed apply is `UNKNOWN`, never "did not happen".
-    async fn apply(&self, request: &ExecutionRequest) -> ExecutionResult {
-        match self.hands.apply(request).await {
+    async fn apply(
+        &self,
+        request: &ExecutionRequest,
+        preview: Option<&PreviewSink>,
+    ) -> ExecutionResult {
+        let applied = match preview {
+            Some(sink) => {
+                self.hands
+                    .apply_with_preview(request, Arc::clone(sink))
+                    .await
+            }
+            None => self.hands.apply(request).await,
+        };
+        match applied {
             Ok(result) => result,
             Err(error) => ExecutionResult::unknown(error.message().to_string()),
         }

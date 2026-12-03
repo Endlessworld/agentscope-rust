@@ -629,6 +629,22 @@ pub const MAX_CACHE_MARKERS: usize = 4;
 /// Wire field carrying a prompt-cache breakpoint marker.
 const CACHE_CONTROL_FIELD: &str = "cache_control";
 
+/// Metadata key (bool) marking a response whose text came from `refusal`.
+///
+/// Refusal text is rendered as ordinary assistant text, so the marker is the only way a
+/// host can tell a safety refusal from an answer. Mirrors Java
+/// `OpenAIResponseParser.METADATA_REFUSAL`.
+pub const METADATA_REFUSAL: &str = "openai.refusal";
+
+/// Response metadata for a refusal-carrying message, `None` otherwise.
+fn refusal_metadata(saw_refusal: bool) -> Option<JsonMap> {
+    saw_refusal.then(|| {
+        let mut metadata = JsonMap::new();
+        metadata.insert(METADATA_REFUSAL.to_string(), serde_json::Value::Bool(true));
+        metadata
+    })
+}
+
 /// Provider that registers [`OpenAiChatModel`] under the `openai` provider id.
 /// Provider for OpenAI and OpenAI-compatible gateways.
 ///
@@ -1875,6 +1891,9 @@ struct StreamIncrementer {
     /// Whether any chunk delivered text/thinking content. It is what tells an empty stream
     /// apart from one that was cut off after producing output (#4469).
     saw_increment: bool,
+    /// Whether any chunk carried `delta.refusal`. A refusal is rendered as text, so without
+    /// this flag neither the caller nor a host could tell a refusal from an ordinary answer.
+    saw_refusal: bool,
 }
 
 impl StreamIncrementer {
@@ -1977,6 +1996,7 @@ impl StreamIncrementer {
             if let Some(refusal) = &delta.refusal {
                 if !refusal.is_empty() {
                     blocks.push(ContentBlock::Text(TextBlock::new(refusal.clone())));
+                    self.saw_refusal = true;
                 }
             }
             if let Some(tool_calls) = &delta.tool_calls {
@@ -2070,7 +2090,7 @@ impl StreamIncrementer {
             self.id,
             blocks,
             self.usage.unwrap_or_default(),
-            None,
+            refusal_metadata(self.saw_refusal),
             self.finish_reason,
         )))
     }
@@ -2255,6 +2275,7 @@ fn completion_to_response(
     }
     let mut blocks: Vec<ContentBlock> = Vec::new();
     let mut finish_reason: Option<String> = None;
+    let mut saw_refusal = false;
     for choice in &response.choices {
         if let Some(err) = choice_failure(choice.error.as_ref(), choice.finish_reason.as_deref()) {
             return Err(err);
@@ -2277,6 +2298,7 @@ fn completion_to_response(
         if let Some(refusal) = &message.refusal {
             if !refusal.is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock::new(refusal.clone())));
+                saw_refusal = true;
             }
         }
         for call in message.tool_calls.iter().flatten() {
@@ -2306,7 +2328,7 @@ fn completion_to_response(
         response.id,
         blocks,
         usage,
-        None,
+        refusal_metadata(saw_refusal),
         finish_reason,
     ))
 }
@@ -2686,6 +2708,97 @@ mod tests {
     #[test]
     fn an_empty_stream_stays_a_no_op() {
         assert!(StreamIncrementer::default().into_final().is_none());
+    }
+
+    #[test]
+    fn a_refusal_is_kept_as_text_and_marked() {
+        // Refusal-only responses carry `content: null`; dropping the refusal made the whole
+        // answer disappear.
+        let response: OpenAiCompletionResponse = serde_json::from_value(serde_json::json!({
+            "id": "x",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null, "refusal": "I can't help with that."},
+                "finish_reason": "stop"
+            }]
+        }))
+        .unwrap();
+        let parsed = completion_to_response(response).expect("parsed");
+        assert_eq!(parsed.content.len(), 1);
+        match &parsed.content[0] {
+            ContentBlock::Text(text) => assert_eq!(text.text, "I can't help with that."),
+            other => panic!("expected refusal text, got {other:?}"),
+        }
+        assert_eq!(
+            parsed
+                .metadata
+                .get(METADATA_REFUSAL)
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_streamed_refusal_is_kept_as_text_and_marked() {
+        let chunk =
+            |json: serde_json::Value| serde_json::from_value::<OpenAiStreamChunk>(json).unwrap();
+        let mut inc = StreamIncrementer::default();
+        // Text (a refusal included) is delivered as increments; only tool calls, usage and
+        // finish reason are flushed into the final response.
+        let first = inc
+            .accumulate(&chunk(serde_json::json!({
+                "id": "x",
+                "choices": [{"index": 0, "delta": {"refusal": "I can't "}, "finish_reason": null}]
+            })))
+            .expect("an incremental refusal");
+        assert_eq!(first.content.len(), 1);
+        let second = inc
+            .accumulate(&chunk(serde_json::json!({
+                "id": "x",
+                "choices": [{"index": 0, "delta": {"refusal": "help with that."}, "finish_reason": "stop"}]
+            })))
+            .expect("the rest of the refusal");
+        let text = |response: &agentscope_core::model::ChatResponse| -> String {
+            response
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(text(&first), "I can't ");
+        assert_eq!(text(&second), "help with that.");
+
+        // A usage-only tail is what makes the final flush carry metadata.
+        inc.accumulate(&chunk(serde_json::json!({
+            "id": "x", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+        })));
+        let final_resp = inc.into_final().expect("final response").expect("ok");
+        assert_eq!(
+            final_resp
+                .metadata
+                .get(METADATA_REFUSAL)
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn an_ordinary_answer_carries_no_refusal_marker() {
+        let response: OpenAiCompletionResponse = serde_json::from_value(serde_json::json!({
+            "id": "x",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "sunny"},
+                "finish_reason": "stop"
+            }]
+        }))
+        .unwrap();
+        let parsed = completion_to_response(response).expect("parsed");
+        assert!(parsed.metadata.get(METADATA_REFUSAL).is_none());
     }
 
     #[test]

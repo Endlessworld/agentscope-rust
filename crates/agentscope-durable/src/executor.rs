@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 
+use crate::preview::PreviewSink;
 use crate::types::{ExecutionRequest, ExecutionResult};
 use crate::Result;
 
@@ -31,6 +32,19 @@ pub trait Executor: Send + Sync {
 
     /// Starts the effect. A failure here may still have produced the effect.
     async fn start(&self, request: &ExecutionRequest) -> Result<ExecutionResult>;
+
+    /// Starts the effect while reporting best-effort previews to `preview`.
+    ///
+    /// Defaults to [`start`](Self::start): an executor with nothing to preview needs no
+    /// implementation. Frames are display-only and may be dropped; the returned result stays the
+    /// ledger's only truth, so ignoring the sink never changes what the effect did.
+    async fn start_with_preview(
+        &self,
+        request: &ExecutionRequest,
+        _preview: PreviewSink,
+    ) -> Result<ExecutionResult> {
+        self.start(request).await
+    }
 
     /// Looks up an execution started earlier, without starting anything new.
     async fn query(&self, _request: &ExecutionRequest) -> Result<ExecutionResult> {

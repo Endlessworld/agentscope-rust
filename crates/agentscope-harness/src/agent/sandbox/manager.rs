@@ -231,12 +231,18 @@ impl SandboxManager {
 
         let mut lease = SandboxLease::noop();
         if let Some(key) = &scope_key {
-            debug!("[sandbox] Acquiring execution guard for scope {}", key);
+            // The guard key is derived (USER adds the agent dimension) while the persisted
+            // slot keeps `key`: a nested subagent must not wait on its parent's lease.
+            let guard_key = key.for_execution_guard(&self.agent_id)?;
+            debug!(
+                "[sandbox] Acquiring execution guard for scope {}",
+                guard_key
+            );
             // Fail-closed: a guard that cannot take the lease returns `Err`, and the
             // acquisition aborts here — no sandbox is resumed/created without the lock.
             // Never fall back to a no-op lease (that would silently drop distributed
             // mutual exclusion).
-            lease = self.execution_guard.try_enter(key.clone()).await?;
+            lease = self.execution_guard.try_enter(guard_key).await?;
         }
         let reusable = sandbox_context.reuse_on_release();
 

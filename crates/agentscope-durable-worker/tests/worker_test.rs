@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentscope_durable::backend::TxnBackend;
-use agentscope_durable::executor::Executor;
+use agentscope_durable::executor::{Executor, ExecutorCapabilities};
 use agentscope_durable::harness_adapter::{AdapterCapabilities, HarnessAdapter, HarnessContext};
+use agentscope_durable::preview::{Preview, PreviewSink};
 use agentscope_durable::types::*;
 use agentscope_durable::{DurableRuntime, Result as DurableResult, SessionBackend, TickOutcome};
 use agentscope_durable_worker::{
-    DriveReport, Driver, EdgeDriver, Hands, IntentKind, LocalDriver, StubBrain, StubHands,
-    StubReply, Worker,
+    DriveReport, Driver, EdgeDriver, Hands, IntentKind, LocalDriver, PreviewFeed, StubBrain,
+    StubHands, StubReply, Worker,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -479,4 +480,54 @@ async fn a_refused_apply_is_unknown_and_stops_the_drive() {
     assert_eq!(brain.thinks(), 1);
     // The refusal is still recorded, so a recovery step can reconcile it.
     assert!(report.written_back.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// previews: display-only, never the recorded result
+// ---------------------------------------------------------------------------
+
+/// Hands that reports a frame before answering. `apply` answers differently on purpose: a step
+/// that ignored the sink would silently record the other answer, which is what this pins down.
+struct PreviewingHands;
+
+#[async_trait]
+impl Hands for PreviewingHands {
+    fn capabilities(&self) -> ExecutorCapabilities {
+        ExecutorCapabilities::default()
+    }
+
+    async fn apply(&self, _request: &ExecutionRequest) -> DurableResult<ExecutionResult> {
+        Ok(ExecutionResult::succeeded(json!({ "via": "apply" })))
+    }
+
+    async fn apply_with_preview(
+        &self,
+        _request: &ExecutionRequest,
+        preview: PreviewSink,
+    ) -> DurableResult<ExecutionResult> {
+        preview(Preview::Progress(json!({ "stage": "started" })));
+        Ok(ExecutionResult::succeeded(json!({ "via": "preview" })))
+    }
+}
+
+#[tokio::test]
+async fn a_step_forwards_previews_without_changing_the_recorded_result() {
+    let brain = new_brain(vec![act("c1")]);
+    let world = world(brain, Arc::new(PreviewingHands) as Arc<dyn Hands>).await;
+
+    let mut feed = PreviewFeed::new(4);
+    let report = world
+        .worker
+        .step_with_preview(&world.thread, Some(feed.sink()))
+        .await
+        .expect("step");
+
+    assert_eq!(
+        feed.try_recv(),
+        Some(Preview::Progress(json!({ "stage": "started" }))),
+        "the frame the hands emitted reaches the host"
+    );
+    let effect = report.effect.expect("effect");
+    assert_eq!(effect.result["via"], json!("preview"));
+    assert_eq!(feed.dropped(), 0);
 }

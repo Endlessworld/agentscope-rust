@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 use agentscope_durable::executor::{Executor, ExecutorCapabilities};
+use agentscope_durable::preview::PreviewSink;
 use agentscope_durable::types::{ExecutionRequest, ExecutionResult, ExecutionState};
 use agentscope_durable::Result;
 use async_trait::async_trait;
@@ -24,6 +25,19 @@ pub trait Hands: Send + Sync {
     /// later step looks it up. An error is not a "nothing happened" answer either — see
     /// [`Worker::step`](crate::Worker::step), which records an errored apply as `UNKNOWN`.
     async fn apply(&self, request: &ExecutionRequest) -> Result<ExecutionResult>;
+
+    /// Applies one intent while reporting best-effort previews.
+    ///
+    /// Defaults to [`apply`](Self::apply). A preview frame never becomes the effect's result, so
+    /// ignoring the sink is always correct; only long effects that already stream output have a
+    /// reason to implement it.
+    async fn apply_with_preview(
+        &self,
+        request: &ExecutionRequest,
+        _preview: PreviewSink,
+    ) -> Result<ExecutionResult> {
+        self.apply(request).await
+    }
 }
 
 #[async_trait]
@@ -37,6 +51,14 @@ where
 
     async fn apply(&self, request: &ExecutionRequest) -> Result<ExecutionResult> {
         Executor::start(self, request).await
+    }
+
+    async fn apply_with_preview(
+        &self,
+        request: &ExecutionRequest,
+        preview: PreviewSink,
+    ) -> Result<ExecutionResult> {
+        Executor::start_with_preview(self, request, preview).await
     }
 }
 

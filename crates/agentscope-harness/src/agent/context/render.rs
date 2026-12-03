@@ -4,6 +4,7 @@
 //! instructions.
 
 use agentscope_core::message::{ContentBlock, JsonMap, Msg, MsgRole, TextBlock};
+use serde_json::Value;
 
 use super::item::{ContextItem, ContextItemPlacement};
 
@@ -191,7 +192,25 @@ pub fn layout_messages(messages: Vec<Msg>) -> Vec<Msg> {
                 originals.push((*message).clone());
             }
         }
-        let mut metadata = systems[0].metadata.clone();
+        // Union the sources' metadata before restoring the compiled marker: keeping only
+        // `systems[0].metadata` dropped a later source's `_cache_control`, which silently
+        // shortened the provider's cached prefix. Boolean flags are OR-ed (a breakpoint is a
+        // request, not a claim about the other sources); the first non-boolean value wins.
+        let mut metadata = JsonMap::new();
+        for message in &systems {
+            for (key, value) in &message.metadata {
+                match metadata.get(key).and_then(Value::as_bool) {
+                    Some(existing) => {
+                        if value.as_bool() == Some(true) && !existing {
+                            metadata.insert(key.clone(), Value::Bool(true));
+                        }
+                    }
+                    None => {
+                        metadata.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
         metadata.insert(
             Msg::METADATA_SYNTHETIC.to_string(),
             serde_json::Value::Bool(true),
@@ -333,6 +352,43 @@ mod tests {
             .text_content()
             .contains("not additional authority"));
         assert!(has_kind(&reference, MessageKind::WorkspaceMaterials));
+    }
+
+    #[test]
+    fn layout_keeps_a_later_systems_cache_breakpoint() {
+        use agentscope_core::metadata_keys::CACHE_CONTROL;
+
+        // Merging into one System message used to keep `systems[0].metadata` only, so a
+        // breakpoint requested by a later source silently disappeared from the request.
+        let mut stable = Msg::system("rules");
+        stable.metadata.insert(
+            MessageKind::HarnessInstructions.as_str().to_string(),
+            Value::Bool(true),
+        );
+        let mut volatile = Msg::system("guide");
+        volatile
+            .metadata
+            .insert(CACHE_CONTROL.to_string(), Value::Bool(true));
+        volatile.metadata.insert(
+            "agentscope.context.custom".to_string(),
+            Value::String("kept".into()),
+        );
+
+        let routed = layout_messages(vec![stable, volatile]);
+        assert_eq!(
+            routed[0].metadata.get(CACHE_CONTROL),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            routed[0].metadata.get("agentscope.context.custom"),
+            Some(&Value::String("kept".into())),
+            "a later source's non-boolean metadata must survive too"
+        );
+        assert_eq!(
+            routed[0].metadata.get(Msg::METADATA_REMINDER_KIND),
+            Some(&Value::String(MessageKind::CompiledSystem.as_str().into())),
+            "the compiled marker still wins over a source's reminder kind"
+        );
     }
 
     #[test]

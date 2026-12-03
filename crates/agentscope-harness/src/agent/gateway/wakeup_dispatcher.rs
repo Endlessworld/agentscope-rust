@@ -34,7 +34,25 @@ pub trait WakeupTarget: Send + Sync {
     }
     /// Triggers a wakeup run for an idle session. Returns `Ok(None)` for an unknown
     /// session.
-    async fn run_wakeup(&self, user_id: Option<&str>, session_id: &str) -> Result<Option<Msg>>;
+    ///
+    /// `agent_id` is the owner the producer published (the agent whose background work
+    /// completed). `None` or blank keeps the legacy behaviour of running the default agent;
+    /// a named owner must be resolved by the target, and an unknown one is an error rather
+    /// than a silent run of the wrong agent.
+    async fn run_wakeup(
+        &self,
+        user_id: Option<&str>,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<Msg>>;
+}
+
+/// One wakeup that arrived while its session was running.
+#[derive(Clone)]
+struct DeferredWakeup {
+    user_id: Option<String>,
+    /// Owning agent published by the producer; `None` means the legacy default agent.
+    agent_id: Option<String>,
 }
 
 /// State shared with the spawned background task (both halves owned via `Arc`).
@@ -46,7 +64,7 @@ struct DispatcherCore {
     /// The running turn only sees the result if it reaches another reasoning step, so a turn
     /// that is already wrapping up would leave the wakeup unserved. These are retried once
     /// the turn ends instead of being dropped; a session that is still busy keeps its entry.
-    deferred: Mutex<HashMap<String, Option<String>>>,
+    deferred: Mutex<HashMap<String, DeferredWakeup>>,
 }
 
 impl DispatcherCore {
@@ -94,7 +112,15 @@ impl DispatcherCore {
                     .get("userId")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                deferred.insert(session_id.to_string(), user_id);
+                // The owner travels with the wakeup: dropping it here is what made a
+                // non-default agent's completion wake the default agent instead of its own.
+                let agent_id = payload
+                    .get("agentId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                deferred.insert(session_id.to_string(), DeferredWakeup { user_id, agent_id });
             }
         }
         self.dispatch_deferred().await;
@@ -102,7 +128,7 @@ impl DispatcherCore {
 
     /// Serves the deferred wakeups whose session went idle, keeping the ones that did not.
     async fn dispatch_deferred(&self) {
-        let waiting: Vec<(String, Option<String>)> = {
+        let waiting: Vec<(String, DeferredWakeup)> = {
             let mut deferred = self
                 .deferred
                 .lock()
@@ -112,10 +138,10 @@ impl DispatcherCore {
             }
             deferred.drain().collect()
         };
-        for (session_id, user_id) in waiting {
+        for (session_id, wake) in waiting {
             if self.target.is_session_running(&session_id).await {
                 // Still busy: the turn may yet reach a reasoning step that reads the result.
-                self.defer(session_id, user_id);
+                self.defer(session_id, wake);
                 continue;
             }
             // Nothing left to deliver means the turn read it before ending; starting an
@@ -126,7 +152,11 @@ impl DispatcherCore {
             // One attempt per completion: a failing turn is not retried in a loop.
             if let Err(e) = self
                 .target
-                .run_wakeup(user_id.as_deref(), &session_id)
+                .run_wakeup(
+                    wake.user_id.as_deref(),
+                    &session_id,
+                    wake.agent_id.as_deref(),
+                )
                 .await
             {
                 tracing::warn!("WakeupDispatcher: wakeup run failed for session {session_id}: {e}");
@@ -134,11 +164,11 @@ impl DispatcherCore {
         }
     }
 
-    fn defer(&self, session_id: String, user_id: Option<String>) {
+    fn defer(&self, session_id: String, wake: DeferredWakeup) {
         self.deferred
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session_id, user_id);
+            .insert(session_id, wake);
     }
 }
 
@@ -192,6 +222,8 @@ mod tests {
         running: Mutex<Vec<String>>,
         /// Whether the session still holds something to deliver.
         pending: AtomicBool,
+        /// Agent owner reported for each wakeup, in order.
+        agents: Mutex<Vec<Option<String>>>,
     }
 
     impl StubTarget {
@@ -200,6 +232,7 @@ mod tests {
                 wakes: AtomicUsize::new(0),
                 running: Mutex::new(running.iter().map(|s| s.to_string()).collect()),
                 pending: AtomicBool::new(true),
+                agents: Mutex::new(Vec::new()),
             })
         }
 
@@ -209,6 +242,10 @@ mod tests {
 
         fn wakes(&self) -> usize {
             self.wakes.load(Ordering::SeqCst)
+        }
+
+        fn agents(&self) -> Vec<Option<String>> {
+            self.agents.lock().unwrap().clone()
         }
     }
 
@@ -224,8 +261,13 @@ mod tests {
             &self,
             _user_id: Option<&str>,
             _session_id: &str,
+            agent_id: Option<&str>,
         ) -> Result<Option<Msg>> {
             self.wakes.fetch_add(1, Ordering::SeqCst);
+            self.agents
+                .lock()
+                .unwrap()
+                .push(agent_id.map(str::to_string));
             Ok(None)
         }
     }
@@ -297,6 +339,27 @@ mod tests {
 
         dispatcher.core.dispatch_deferred().await;
         assert_eq!(target.wakes(), 1, "and it is not replayed");
+    }
+
+    #[tokio::test]
+    async fn the_owning_agent_travels_with_the_wakeup() {
+        // #4465: a non-default agent's background completion woke the default agent because
+        // the dispatcher read only sessionId/userId from the payload.
+        let target = StubTarget::new(&[]);
+        let dispatcher = dispatcher_with("owner", target.clone()).await;
+        let bus = dispatcher.core.message_bus.clone();
+
+        bus.enqueue_wakeup("alice", "sess-1", "worker-a")
+            .await
+            .unwrap();
+        dispatcher.core.drain_and_dispatch().await;
+        assert_eq!(target.wakes(), 1);
+        assert_eq!(target.agents(), vec![Some("worker-a".to_string())]);
+
+        // A blank owner keeps the legacy default-agent behaviour.
+        bus.enqueue_wakeup("alice", "sess-2", "").await.unwrap();
+        dispatcher.core.drain_and_dispatch().await;
+        assert_eq!(target.agents(), vec![Some("worker-a".to_string()), None]);
     }
 
     #[tokio::test]

@@ -102,11 +102,10 @@ fn block_cost(block: &ContentBlock) -> i64 {
         ContentBlock::Text(text_block) => text(Some(&text_block.text)),
         ContentBlock::Thinking(thinking) => text(Some(&thinking.thinking)),
         ContentBlock::ToolUse(call) => {
-            let json = serde_json::to_string(&call.input).unwrap_or_default();
-            12 + text(Some(&call.id))
-                + text(Some(&call.name))
-                + text(Some(&json))
-                + text(call.content.as_deref())
+            // The raw streamed content and the parsed input are the same arguments; charging
+            // both double-counts every call. Resolve to the one text a formatter would show.
+            let args = call.resolved_arguments_json();
+            12 + text(Some(&call.id)) + text(Some(&call.name)) + text(Some(&args))
         }
         ContentBlock::ToolResult(result) => {
             let mut tokens = 12 + text(result.id.as_deref()) + text(result.name.as_deref());
@@ -442,6 +441,43 @@ mod tests {
         let base = ApproximateEstimator.estimate(&EstimateInput::new(&[msg.clone()], &[]));
         // An empty text block costs nothing extra beyond the message overhead.
         assert!(base.tokens >= 12);
+    }
+
+    #[test]
+    fn approximate_estimator_counts_tool_arguments_once() {
+        use agentscope_core::message::{ContentBlock, JsonMap, ToolUseBlock};
+
+        let input: JsonMap = serde_json::from_str(r#"{"a":1}"#).unwrap();
+        let call = |content: Option<&str>| {
+            let mut block = ToolUseBlock::new("c1", "read", input.clone());
+            block.content = content.map(str::to_string);
+            Msg::assistant_blocks(vec![ContentBlock::ToolUse(block)])
+        };
+        let parsed_only = ApproximateEstimator.estimate(&EstimateInput::new(&[call(None)], &[]));
+        // The raw streamed content describes the same arguments as the parsed input; charging
+        // both made every tool call look twice its size (#4495).
+        let with_raw =
+            ApproximateEstimator.estimate(&EstimateInput::new(&[call(Some(r#"{"a":1}"#))], &[]));
+        assert_eq!(parsed_only.tokens, 28);
+        assert_eq!(with_raw.tokens, parsed_only.tokens);
+    }
+
+    #[test]
+    fn approximate_estimator_does_not_charge_malformed_merged_input() {
+        use agentscope_core::message::{ContentBlock, JsonMap, ToolUseBlock};
+
+        let input: JsonMap = serde_json::from_str(r#"{"a":1}"#).unwrap();
+        let mut block = ToolUseBlock::new("c1", "read", input);
+        // A truncated stream: the merged input may look complete, so it must not be charged.
+        block.content = Some(r#"{"a":1"#.to_string());
+        block.metadata.insert(
+            ToolUseBlock::METADATA_MALFORMED_ARGUMENTS.to_string(),
+            serde_json::Value::Bool(true),
+        );
+        let msg = Msg::assistant_blocks(vec![ContentBlock::ToolUse(block)]);
+        let estimate = ApproximateEstimator.estimate(&EstimateInput::new(&[msg], &[]));
+        // 12 (message) + 12 (call) + 1 (id) + 1 (name) + 1 ("{}").
+        assert_eq!(estimate.tokens, 27);
     }
 
     #[test]

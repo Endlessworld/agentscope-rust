@@ -435,7 +435,16 @@ impl HarnessGateway {
 
     /// Triggers a wakeup-driven run for an idle session (no user input); the agent's
     /// inbox middleware drains pending results. Returns `Ok(None)` for an unknown session.
-    pub async fn run_wakeup(&self, user_id: Option<&str>, session_id: &str) -> Result<Option<Msg>> {
+    ///
+    /// `agent_id` names the agent that owns the completed work. Blank or `None` keeps the
+    /// legacy default-agent behaviour; a named owner that is not registered is an error, so
+    /// one agent's completion can never resume another agent's session.
+    pub async fn run_wakeup(
+        &self,
+        user_id: Option<&str>,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<Msg>> {
         let gate_key = self
             .session_to_gate_key
             .read()
@@ -445,11 +454,24 @@ impl HarnessGateway {
         let Some(gate_key) = gate_key else {
             return Ok(None);
         };
-        let agent = self.resolve_agent(None).await.ok_or_else(|| {
-            Error::Other(
-                "HarnessGateway.bind_main_agent must be called before run_wakeup(...)".into(),
-            )
-        })?;
+        let agent = match agent_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(owner) => self
+                .agent_registry
+                .read()
+                .await
+                .get(owner)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "Wakeup owner '{owner}' is not a registered gateway agent"
+                    ))
+                })?,
+            None => self.resolve_agent(None).await.ok_or_else(|| {
+                Error::Other(
+                    "HarnessGateway.bind_main_agent must be called before run_wakeup(...)".into(),
+                )
+            })?,
+        };
         let turn_ctx = GatewayTurnContext {
             session_id: session_id.to_string(),
             gate_key: gate_key.clone(),
@@ -570,8 +592,13 @@ impl super::wakeup_dispatcher::WakeupTarget for HarnessGateway {
         bus.inbox_has_messages(session_id).await.unwrap_or(true)
     }
 
-    async fn run_wakeup(&self, user_id: Option<&str>, session_id: &str) -> Result<Option<Msg>> {
-        HarnessGateway::run_wakeup(self, user_id, session_id).await
+    async fn run_wakeup(
+        &self,
+        user_id: Option<&str>,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<Msg>> {
+        HarnessGateway::run_wakeup(self, user_id, session_id, agent_id).await
     }
 }
 

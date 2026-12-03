@@ -1328,10 +1328,17 @@ impl ReActAgent {
     /// The parsed payload is validated against the schema when
     /// [`ReActAgent::validate_structured_output`] is enabled; empty text, invalid JSON or a
     /// schema mismatch returns an error so the caller can fall back to the tool path.
+    ///
+    /// An external-tool suspension is the turn's real result, not a failed structured answer:
+    /// it is returned untouched so the caller can supply the original tool result. Parsing it
+    /// as JSON would fall back and rewrite the pending tool id.
     async fn call_native_structured(&self, messages: Vec<Msg>, schema: JsonSchema) -> Result<Msg> {
         let reply = self
             .call_with_format(messages, Some(ResponseFormat::json_schema(schema.clone())))
             .await?;
+        if reply.generate_reason() == GenerateReason::ToolSuspended {
+            return Ok(reply);
+        }
         let text = reply.text_content();
         if text.trim().is_empty() {
             return Err(Error::Agent("Native structured output is empty".into()));
@@ -6535,6 +6542,97 @@ mod tests {
             .unwrap();
         let reply = agent.call(vec![Msg::user("go")]).await.unwrap();
         assert_eq!(reply.generate_reason(), GenerateReason::ToolSuspended);
+    }
+
+    /// A native-structured-output model that also claims tool support, so `call_with_schema`
+    /// takes the native path even though the agent has a toolkit bound.
+    struct NativeWithToolsModel {
+        responses: Arc<Mutex<Vec<ChatResponse>>>,
+    }
+
+    #[async_trait]
+    impl Model for NativeWithToolsModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<crate::model::ToolSchema>,
+            _options: GenerateOptions,
+        ) -> BoxStream<'_, Result<ChatResponse>> {
+            let responses = Arc::clone(&self.responses);
+            Box::pin(futures::stream::once(async move {
+                let mut g = responses.lock().unwrap();
+                let r = if g.is_empty() {
+                    text_response("done")
+                } else {
+                    g.remove(0)
+                };
+                Ok(r)
+            }))
+        }
+
+        fn model_name(&self) -> &str {
+            "native-with-tools"
+        }
+
+        fn supports_native_structured_output_with_tools(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspended_tool_is_not_parsed_as_structured_output() {
+        // #4547: an external suspension is the turn's answer. Parsing the reply as JSON would
+        // fail and fall back to the synthetic `generate_response` tool, which rewrites the
+        // pending call id — the resumed result would then land on a call the model never made.
+        let toolkit = Toolkit::new();
+        toolkit.register_tool(Arc::new(crate::tool::FunctionTool::new(
+            "external",
+            "needs human",
+            serde_json::json!({"type": "object"}),
+            Box::new(|_, _| {
+                Err(crate::tool::ToolSuspendException::new("waiting for input").to_error())
+            }),
+        )));
+        let model = Arc::new(NativeWithToolsModel {
+            responses: Arc::new(Mutex::new(vec![
+                tool_use_response("c1", "external", JsonMap::new()),
+                text_response("should not happen"),
+            ])),
+        });
+        let agent = ReActAgent::builder()
+            .name("t-suspend-structured")
+            .model(model)
+            .toolkit(toolkit)
+            .build()
+            .unwrap();
+        let mut schema = serde_json::Map::new();
+        schema.insert("type".into(), serde_json::json!("object"));
+        let reply = agent
+            .call_with_schema(
+                vec![Msg::user("go")],
+                crate::formatter::JsonSchema::new("person", schema),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(reply.generate_reason(), GenerateReason::ToolSuspended);
+        assert!(
+            !reply.has_structured_data(),
+            "a suspension is not a JSON answer"
+        );
+        let pending: Vec<String> = reply
+            .content()
+            .iter()
+            .filter_map(|block| match block {
+                crate::message::ContentBlock::ToolUse(use_block) => Some(use_block.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pending,
+            vec!["c1".to_string()],
+            "the pending call id survives instead of being rewritten by the fallback"
+        );
     }
 
     #[tokio::test]

@@ -41,6 +41,7 @@ pub mod brain;
 pub mod driver;
 pub mod hands;
 pub mod intent;
+pub mod previews;
 pub mod queued_executor;
 pub mod resident;
 pub mod worker;
@@ -49,6 +50,10 @@ pub use brain::{Brain, BrainView, StubBrain, StubReply};
 pub use driver::{DriveReport, Driver, EdgeDriver, LocalDriver};
 pub use hands::{Hands, StubHands};
 pub use intent::{Intent, IntentKind};
+pub use previews::{
+    PreviewFeed, DEFAULT_CAPACITY as PREVIEW_QUEUE_CAPACITY,
+    MAX_FRAME_BYTES as PREVIEW_MAX_FRAME_BYTES,
+};
 pub use queued_executor::QueuedExecutor;
 pub use resident::{EdgeRunner, ResidentOptions, ResidentRunner};
 pub use worker::{StepReport, Worker, HANDS_SIGNAL_KEY};

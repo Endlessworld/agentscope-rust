@@ -16,6 +16,7 @@ pub mod execution_store;
 pub mod executor;
 pub mod harness_adapter;
 mod json;
+pub mod preview;
 pub mod runtime;
 pub mod session;
 pub mod session_backend;
@@ -34,6 +35,7 @@ pub use execution_store::{
 };
 pub use executor::{Executor, ExecutorCapabilities, ExecutorRegistry, DEFAULT_EXECUTOR};
 pub use harness_adapter::{AdapterCapabilities, EventSink, HarnessAdapter, HarnessContext};
+pub use preview::{emit_preview, Preview, PreviewSink};
 pub use runtime::{DurableRuntime, TickOutcome};
 pub use session::DurableSession;
 pub use session_backend::{BackendCapabilities, SessionBackend};
