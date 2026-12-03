@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentscope_durable::executor::{Executor, ExecutorCapabilities};
+use agentscope_durable::preview::{Preview, PreviewSink};
 use agentscope_durable::{DurableError, ExecutionRequest, ExecutionResult, ExecutionState, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -30,12 +31,17 @@ pub const OUTCOME_CANCELLED: &str = "CANCELLED";
 const NO_HANDLE: &str = "This process holds no sandbox handle for the execution, so its outcome \
      cannot be reported";
 
-/// The sandbox an execution was launched into, plus its deadline.
+/// The sandbox an execution was launched into, plus its deadline and live stream.
 #[derive(Clone)]
 struct Live {
     handle: Handle,
     spec: ExecSpec,
     deadline: Option<Instant>,
+    /// Where progress frames go while the command runs; `None` when the host installed none.
+    preview: Option<PreviewSink>,
+    /// Last progress a poll reported, so a repeated poll does not re-emit the same frame.
+    /// `u8::MAX` initially: any real value differs, so the first poll always reports once.
+    last_progress: u8,
 }
 
 /// Implements [`Executor`] over any [`Sandbox`].
@@ -86,6 +92,90 @@ impl SandboxExecutor {
         }
     }
 
+    /// Attaches a preview sink to an execution this process already tracks.
+    ///
+    /// `None` is a no-op on purpose: a later plain `start`/`query` must not detach the stream the
+    /// host installed earlier.
+    fn set_preview(&self, execution_id: &str, preview: Option<PreviewSink>) {
+        let Some(sink) = preview else {
+            return;
+        };
+        if let Ok(mut live) = self.live.lock() {
+            if let Some(entry) = live.get_mut(execution_id) {
+                entry.preview = Some(sink);
+            }
+        }
+    }
+
+    /// Records the progress a poll just reported; `true` when it is worth a frame.
+    fn note_progress(&self, execution_id: &str, progress: u8) -> bool {
+        let Ok(mut live) = self.live.lock() else {
+            return false;
+        };
+        match live.get_mut(execution_id) {
+            Some(entry) if entry.last_progress != progress => {
+                entry.last_progress = progress;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Starts the effect, optionally installing a preview sink on the live handle.
+    async fn start_inner(
+        &self,
+        request: &ExecutionRequest,
+        preview: Option<PreviewSink>,
+    ) -> Result<ExecutionResult> {
+        // A second dispatch of the same identity is a retry, not a second effect.
+        if self.entry(&request.execution_id).is_some() {
+            self.set_preview(&request.execution_id, preview);
+            return self.observe(&request.execution_id).await;
+        }
+        match self.attach(&request.execution_id).await? {
+            Adopted::Live(_) => {
+                self.set_preview(&request.execution_id, preview);
+                return self.observe(&request.execution_id).await;
+            }
+            Adopted::Released => return Ok(released_result()),
+            Adopted::Absent => {}
+        }
+        let spec = ExecSpec::from_arguments(&request.call.arguments).map_err(durable)?;
+        let handle = match self.sandbox.spawn(spec.clone()).await {
+            Ok(handle) => handle,
+            // The sandbox was asked and did not answer: the process may be running. Saying so is
+            // the only answer that cannot cause a duplicate effect.
+            Err(error) if error.kind() == SandboxErrorKind::Unavailable => {
+                return Ok(ExecutionResult::unknown(format!(
+                    "the sandbox did not accept the execution: {error}"
+                )));
+            }
+            Err(error) => return Err(durable(error)),
+        };
+        let deadline = spec
+            .timeout_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        // The handle is recorded before anything observes it: a crash between the spawn and the
+        // first poll still leaves a restart something to adopt.
+        if let Err(error) = self.record_attached(request, &handle, &spec, deadline) {
+            let _ = self.sandbox.kill(&handle).await;
+            return Err(error);
+        }
+        if let Ok(mut live) = self.live.lock() {
+            live.insert(
+                request.execution_id.clone(),
+                Live {
+                    handle,
+                    spec,
+                    deadline,
+                    preview,
+                    last_progress: u8::MAX,
+                },
+            );
+        }
+        self.observe(&request.execution_id).await
+    }
+
     /// Reads the execution's current fact without starting anything.
     ///
     /// A handle this process does not hold may still be live: the store is the second place a
@@ -116,6 +206,17 @@ impl SandboxExecutor {
             Poll::Running { progress } => {
                 if is_expired(live.deadline) {
                     return self.time_out(execution_id, &live).await;
+                }
+                // #4574: the only liveness a long sandboxed command can report. Only progress
+                // is previewed; the output below is the result's job.
+                if self.note_progress(execution_id, progress) {
+                    if let Some(sink) = &live.preview {
+                        sink(Preview::Progress(json!({
+                            "executionId": execution_id,
+                            "state": OUTCOME_RUNNING,
+                            "progress": progress,
+                        })));
+                    }
                 }
                 Ok(pending_result(&live.handle, progress))
             }
@@ -207,47 +308,21 @@ impl Executor for SandboxExecutor {
     }
 
     async fn start(&self, request: &ExecutionRequest) -> Result<ExecutionResult> {
-        // A second dispatch of the same identity is a retry, not a second effect.
-        if self.entry(&request.execution_id).is_some() {
-            return self.observe(&request.execution_id).await;
-        }
-        match self.attach(&request.execution_id).await? {
-            Adopted::Live(_) => return self.observe(&request.execution_id).await,
-            Adopted::Released => return Ok(released_result()),
-            Adopted::Absent => {}
-        }
-        let spec = ExecSpec::from_arguments(&request.call.arguments).map_err(durable)?;
-        let handle = match self.sandbox.spawn(spec.clone()).await {
-            Ok(handle) => handle,
-            // The sandbox was asked and did not answer: the process may be running. Saying so is
-            // the only answer that cannot cause a duplicate effect.
-            Err(error) if error.kind() == SandboxErrorKind::Unavailable => {
-                return Ok(ExecutionResult::unknown(format!(
-                    "the sandbox did not accept the execution: {error}"
-                )));
-            }
-            Err(error) => return Err(durable(error)),
-        };
-        let deadline = spec
-            .timeout_ms
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
-        // The handle is recorded before anything observes it: a crash between the spawn and the
-        // first poll still leaves a restart something to adopt.
-        if let Err(error) = self.record_attached(request, &handle, &spec, deadline) {
-            let _ = self.sandbox.kill(&handle).await;
-            return Err(error);
-        }
-        if let Ok(mut live) = self.live.lock() {
-            live.insert(
-                request.execution_id.clone(),
-                Live {
-                    handle,
-                    spec,
-                    deadline,
-                },
-            );
-        }
-        self.observe(&request.execution_id).await
+        self.start_inner(request, None).await
+    }
+
+    /// Starts the effect while reporting progress to `preview`.
+    ///
+    /// The sink outlives this call: a sandboxed command is observed by later polls, and those
+    /// are the only place a long run can say it is alive (#4574). Only progress is previewed;
+    /// the output stays a terminal fact in the returned result, so a client can never render
+    /// the same bytes twice.
+    async fn start_with_preview(
+        &self,
+        request: &ExecutionRequest,
+        preview: PreviewSink,
+    ) -> Result<ExecutionResult> {
+        self.start_inner(request, Some(preview)).await
     }
 
     async fn query(&self, request: &ExecutionRequest) -> Result<ExecutionResult> {
@@ -424,6 +499,8 @@ fn live_from(record: &BindingRecord) -> Live {
         handle: record.handle.clone(),
         spec: record.spec.clone(),
         deadline,
+        preview: None,
+        last_progress: u8::MAX,
     }
 }
 

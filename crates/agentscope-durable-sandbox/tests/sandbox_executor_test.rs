@@ -1,10 +1,11 @@
 //! What each sandbox answer becomes on the durable side, and what must never happen.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentscope_durable::executor::Executor;
+use agentscope_durable::preview::{Preview, PreviewSink};
 use agentscope_durable::{
     ErrorCode, ExecutionRequest, ExecutionResult, ExecutionState, SessionKey, ThreadKey, ToolCall,
 };
@@ -100,6 +101,44 @@ async fn a_running_poll_is_pending_and_never_concluded() {
     let second = executor.query(&request).await.expect("query");
     assert_eq!(second.state, ExecutionState::Succeeded);
     assert_eq!(text(&second, "stdout"), "done");
+}
+
+#[tokio::test]
+async fn a_running_command_previews_its_progress_once() {
+    // The same progress twice, then exit: a client must see one frame, not one per poll.
+    let sandbox = FakeSandbox::new().script(vec![
+        Poll::running(42),
+        Poll::running(42),
+        Poll::exited(0, "done", ""),
+    ]);
+    let executor = SandboxExecutor::new(sandbox);
+    let request = call(json!({ "command": "sleep", "args": ["1"] }));
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let sink: PreviewSink = {
+        let frames = Arc::clone(&frames);
+        Arc::new(move |frame| frames.lock().expect("frames").push(frame))
+    };
+
+    let started = executor
+        .start_with_preview(&request, sink)
+        .await
+        .expect("start");
+    assert_eq!(started.state, ExecutionState::Pending);
+    executor.query(&request).await.expect("repeat poll");
+    let finished = executor.query(&request).await.expect("exit poll");
+    assert!(finished.state.terminal(), "the exit poll concludes");
+
+    let frames = frames.lock().expect("frames");
+    assert_eq!(frames.len(), 1, "one frame per distinct progress");
+    match &frames[0] {
+        Preview::Progress(value) => {
+            assert_eq!(value["progress"], 42);
+            assert_eq!(value["executionId"], request.execution_id);
+            assert_eq!(value["state"], "RUNNING");
+        }
+        // The output is the result's job; previewing it would render the bytes twice.
+        Preview::Output(_) => panic!("a sandbox preview carries progress, never output"),
+    }
 }
 
 #[tokio::test]

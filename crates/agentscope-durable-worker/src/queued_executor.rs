@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use agentscope_durable::execution_store::{DispatchRecord, DispatchState, ExecutionStore};
 use agentscope_durable::executor::{Executor, ExecutorCapabilities};
+use agentscope_durable::preview::PreviewSink;
 use agentscope_durable::types::{ExecutionRequest, ExecutionResult, ExecutionState};
 use agentscope_durable::{now_millis, Result};
 use async_trait::async_trait;
@@ -122,6 +123,62 @@ impl Executor for QueuedExecutor {
             },
             Err(error) => {
                 // The call failed, but it may already have reached the peer: never `Pending`.
+                let mut unknown = record;
+                unknown.state = DispatchState::Unknown;
+                self.store.put(&unknown)?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn start_with_preview(
+        &self,
+        request: &ExecutionRequest,
+        preview: PreviewSink,
+    ) -> Result<ExecutionResult> {
+        // The ledger is written exactly as `start` does it: a previewed dispatch is still a
+        // dispatch, and a crash after this point must never let a restart resend it.
+        let existing = self.store.get(&request.execution_id)?;
+        if let Some(record) = &existing {
+            match record.state {
+                DispatchState::Settled => {
+                    return Ok(record.result.clone().unwrap_or_else(|| {
+                        ExecutionResult::unknown("the dispatch is settled without a result")
+                    }));
+                }
+                DispatchState::Dispatched => return Ok(pending(request)),
+                DispatchState::Unknown => {
+                    return Ok(ExecutionResult::unknown(
+                        "the previous dispatch has an unknown outcome",
+                    ));
+                }
+                DispatchState::Pending => {}
+            }
+        }
+        let record = DispatchRecord {
+            execution_id: request.execution_id.clone(),
+            request: request.clone(),
+            state: DispatchState::Dispatched,
+            attempts: existing.map(|held| held.attempts).unwrap_or(0) + 1,
+            dispatched_at: now_millis(),
+            result: None,
+        };
+        self.store.put(&record)?;
+        match self.inner.start_with_preview(request, preview).await {
+            Ok(result) => match result.state {
+                ExecutionState::Pending => Ok(result),
+                ExecutionState::Unknown => {
+                    let mut unknown = record;
+                    unknown.state = DispatchState::Unknown;
+                    self.store.put(&unknown)?;
+                    Ok(result)
+                }
+                _ => {
+                    self.store.settle(&request.execution_id, &result)?;
+                    Ok(result)
+                }
+            },
+            Err(error) => {
                 let mut unknown = record;
                 unknown.state = DispatchState::Unknown;
                 self.store.put(&unknown)?;
