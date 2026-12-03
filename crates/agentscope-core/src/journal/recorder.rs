@@ -3515,6 +3515,45 @@ mod tests {
         recorder.close().await;
     }
 
+    /// A prefix frame names the conversation it was written from, not the one the journal holds
+    /// at head. Facts appended after the frame (`message/*` of the next turn) must not be folded
+    /// into the rebuild the frame's digest checks against, or any resume taken before the next
+    /// checkpoint fails with "checkpoint state digest ... does not match the state rebuilt from
+    /// the journal".
+    #[tokio::test]
+    async fn a_prefix_checkpoint_is_not_judged_against_later_facts() {
+        let (log, _storage) = journal().await;
+        let recorder = InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+            .await
+            .unwrap();
+        let mut state = crate::state::AgentState::builder()
+            .session_id("s1")
+            .add_message(Msg::user("question"))
+            .build();
+        recorder.capture_state(&state, "run_started").unwrap();
+        recorder.flush().await.unwrap();
+        // A turn boundary writes a prefix frame: it leaves the conversation to the facts above
+        // and records the hash of the conversation it did carry.
+        recorder.capture_state(&state, "durable_boundary").unwrap();
+        recorder.flush().await.unwrap();
+        // The next turn appends its first message before writing a checkpoint of its own, so the
+        // newest frame is still the prefix one.
+        state.context_mut().push(Msg::assistant("answer"));
+        recorder.capture_state(&state, "before_model").unwrap();
+        recorder.flush().await.unwrap();
+
+        let projection = JournalProjection::read(&*log)
+            .await
+            .expect("facts committed after a prefix frame must not invalidate it");
+        let restored = projection.restore().unwrap().expect("state");
+        assert_eq!(restored.context().len(), 2);
+        assert_eq!(
+            restored.context().last().map(Msg::text_content).as_deref(),
+            Some("answer")
+        );
+        recorder.close().await;
+    }
+
     #[tokio::test]
     async fn stats_are_recorded_once_per_message() {
         let (log, _storage) = journal().await;

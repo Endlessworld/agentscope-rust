@@ -494,8 +494,6 @@ pub(crate) struct ProjectionFold {
     message_ids: HashSet<String>,
     /// Whether the newest checkpoint deferred its `context` to the facts above.
     context_from_events: bool,
-    /// The state hash such a checkpoint recorded, so the rebuilt state is verified, not assumed.
-    state_digest: Option<String>,
 }
 
 /// Appends a message, or replaces an already projected one when the same id is re-committed.
@@ -558,7 +556,6 @@ fn seeded_fold(
         messages,
         message_ids,
         context_from_events: false,
-        state_digest: None,
     })
 }
 
@@ -576,7 +573,6 @@ pub(crate) fn apply_projection_event(
         messages,
         message_ids,
         context_from_events,
-        state_digest,
     } = fold;
     super::JournalEventTypes::validate(event)?;
     let data = event.data()?;
@@ -594,7 +590,6 @@ pub(crate) fn apply_projection_event(
             // Only a present payload replaces the state folded so far: a checkpoint whose payload
             // a newer checkpoint superseded (or a malformed event) must not erase it.
             if let Some(json) = data.get("stateJson").and_then(|value| value.as_str()) {
-                *state = Some(json.to_string());
                 // A full frame carries the conversation; a prefix frame leaves it to the
                 // `message/*` facts folded above. The flag travels with the payload, so a
                 // history that mixes both kinds still recovers.
@@ -602,13 +597,25 @@ pub(crate) fn apply_projection_event(
                     .get("contextFromEvents")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
+                // A prefix frame names the conversation it left out. Check that claim against
+                // the rebuild as it stands *now*, the moment the frame is reached: facts
+                // committed after it belong to a later state, so judging them against this
+                // frame's hash would reject every resume taken before the next checkpoint.
+                if from_events {
+                    if let Some(expected) = data.get("stateDigest").and_then(|value| value.as_str())
+                    {
+                        let actual = super::recorder::context_digest(messages)?;
+                        if actual != u64::from_str_radix(expected.trim(), 16).unwrap_or(actual) {
+                            return Err(journal_error(format!(
+                                "checkpoint state digest {expected} does not match the state \
+                                 rebuilt from the journal"
+                            )));
+                        }
+                    }
+                }
+                *state = Some(json.to_string());
                 *context_from_events = from_events;
-                *state_digest = data
-                    .get("stateDigest")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string);
                 if !from_events {
-                    *state_digest = None;
                     if let Ok(mut restored) = crate::state::AgentState::from_json_str(json) {
                         messages.clear();
                         message_ids.clear();
@@ -863,7 +870,6 @@ pub(crate) fn finish_projection(
         // The transcript is spent here: the projection carries a state whose `context` is whole.
         message_ids: _,
         context_from_events,
-        state_digest,
     } = fold;
     {
         // Realign a recovered state with facts whose effect may be lost in an older
@@ -875,18 +881,6 @@ pub(crate) fn finish_projection(
                 let mut restored = crate::state::AgentState::from_json_str(state_json)?;
                 if context_from_events {
                     *restored.context_mut() = messages;
-                    if let Some(expected) = &state_digest {
-                        // The frame says which conversation it was written from. The digest covers
-                        // only the messages (the part a replay rebuilds); before realigning,
-                        // `restored.context` is exactly that rebuild.
-                        let actual = super::recorder::context_digest(restored.context())?;
-                        if actual != u64::from_str_radix(expected.trim(), 16).unwrap_or(actual) {
-                            return Err(journal_error(format!(
-                                "checkpoint state digest {expected} does not match the state \
-                                 rebuilt from the journal"
-                            )));
-                        }
-                    }
                 }
                 realign_tool_results(&mut restored, &results);
                 for extension in &extensions {
