@@ -10,6 +10,7 @@ use agentscope_core::{
     AgentEvent, AgentEventType, ChatUsage, ConfirmResult, ContentBlock, GenerateReason, Msg,
     ToolResultState, ToolUseBlock,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::adapter::strategy::context::AguiStreamContext;
@@ -473,10 +474,11 @@ impl AgentEventConverter for ToolResultEventConverter {
             }
             AgentEventType::ToolResultDataDelta => {
                 let tool_call_id = event_string_or_default(event, "tool_call_id");
-                if let Some(data) =
-                    event.data().fields.get("data").and_then(|value| {
-                        serde_json::from_value::<ContentBlock>(value.clone()).ok()
-                    })
+                if let Some(data) = event
+                    .data()
+                    .fields
+                    .get("data")
+                    .and_then(|value| ContentBlock::deserialize(value).ok())
                 {
                     context.append_tool_result_data(&tool_call_id, &data);
                 }

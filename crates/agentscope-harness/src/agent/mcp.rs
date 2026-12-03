@@ -123,7 +123,7 @@ impl McpServerRegistrar {
         let mut servers = Vec::new();
         for client_id in connected_clients {
             if let Some(client) = self.client_manager.get_client(&client_id).await {
-                servers.push(client.config.name.clone());
+                servers.push(client.config.name);
             }
         }
         servers
@@ -368,7 +368,7 @@ pub async fn try_bridge_mcp_tools_to_toolkit(
             // Clones captured by the (move) async handler closure; the originals
             // stay owned by the loop so we can still build the `McpTool` below.
             let h_server = server.clone();
-            let h_tool_name = tool_name.clone();
+            let h_tool_name = tool_name;
             let h_manager = std::sync::Arc::clone(&manager);
             let async_handler: Box<
                 dyn Fn(
@@ -406,7 +406,7 @@ pub async fn try_bridge_mcp_tools_to_toolkit(
                 })
             });
             let mut tool = agentscope_core::tool::McpTool::new(
-                server.clone(),
+                server,
                 registered_name,
                 description,
                 info.parameters,

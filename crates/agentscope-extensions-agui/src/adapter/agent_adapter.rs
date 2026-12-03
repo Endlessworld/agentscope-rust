@@ -17,6 +17,7 @@ use agentscope_core::agent::Extensions;
 use agentscope_core::tool::{ToolMergeMode, ToolRequestConfig, TOOL_REQUEST_CONFIG_CONTEXT_KEY};
 use agentscope_core::{Agent, AgentEvent, EventCategory, Msg, RuntimeContext, StreamOptions};
 use futures::stream::{self, StreamExt};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::adapter::config::AguiAdapterConfig;
@@ -544,7 +545,7 @@ pub fn resume_interrupts(runtime_context: &RuntimeContext) -> HashMap<String, In
     };
     map.iter()
         .filter_map(|(key, value)| {
-            serde_json::from_value::<Interrupt>(value.clone())
+            Interrupt::deserialize(value)
                 .ok()
                 .map(|interrupt| (key.clone(), interrupt))
         })

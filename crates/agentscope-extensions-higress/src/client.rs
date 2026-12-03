@@ -748,10 +748,11 @@ impl HigressMcpClientWrapper {
     /// [`with_options`](Self::with_options) has no endpoint of its own, so the
     /// pre-existing connection is reused as documented there.
     async fn ensure_reusable_endpoint(&self) -> Result<()> {
-        let (Some(existing), Some(own)) = (
-            self.connection.connected_server_url(&self.name).await,
-            self.server_config.url.clone(),
-        ) else {
+        let existing = self.connection.connected_server_url(&self.name).await;
+        let Some(existing) = existing else {
+            return Ok(());
+        };
+        let Some(own) = self.server_config.url.as_deref() else {
             return Ok(());
         };
         if existing != own {
@@ -801,7 +802,7 @@ impl HigressMcpClientWrapper {
     /// reach the model, as they do in Java (raw schema map, `putAll`).
     pub async fn list_tool_specs(&self) -> Result<Vec<(Tool, Value)>> {
         if self.enable_tool_search {
-            let query = self.tool_search_query.clone().unwrap_or_default();
+            let query = self.tool_search_query.as_deref().unwrap_or_default();
             tracing::info!(
                 "Tool search enabled, calling {} with query: '{}'",
                 TOOL_SEARCH_NAME,

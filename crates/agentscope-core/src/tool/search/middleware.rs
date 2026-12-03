@@ -184,54 +184,59 @@ fn refresh_search_results(
     let mut changed = false;
     let mut refreshed: Vec<Msg> = Vec::with_capacity(messages.len());
     for message in messages {
-        let mut content: Vec<ContentBlock> = Vec::with_capacity(message.content.len());
-        let mut message_changed = false;
-        for block in message.content.iter() {
-            let mut next = block.clone();
-            if let ContentBlock::ToolResult(result) = block {
-                if let Some(serde_json::Value::Array(matches)) = result.metadata.get(METADATA_TOOLS)
-                {
-                    let current: Vec<serde_json::Value> = matches
-                        .iter()
-                        .filter_map(|entry| entry.get("name").and_then(|name| name.as_str()))
-                        .filter_map(|name| eligible.get(name).map(|tool| describe_tool(tool)))
-                        .collect();
-                    if current.as_slice() != matches.as_slice() {
-                        let mut metadata: JsonMap = result.metadata.clone();
-                        metadata.insert(
-                            METADATA_TOOLS.to_string(),
-                            serde_json::Value::Array(current.clone()),
-                        );
-                        next = ContentBlock::ToolResult(ToolResultBlock {
-                            id: result.id.clone(),
-                            name: result.name.clone(),
-                            output: result.output.clone(),
-                            metadata,
-                            state: result.state,
-                        });
-                        message_changed = true;
-                    }
-                    if result.state == ToolResultState::Success
-                        && result.metadata.get(METADATA_MODE).and_then(|v| v.as_str())
-                            == Some(mode.as_str())
-                    {
-                        for entry in &current {
-                            if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
-                                loaded.insert(name.to_string());
-                            }
-                        }
+        // Materialized lazily: a message whose stored catalogue is still current keeps
+        // sharing `message.content` (an Arc bump), so untouched tool outputs — a tool result
+        // can carry a large `output` — are never copied. This hook runs over the whole
+        // history on every reasoning step.
+        let mut rewritten: Option<Vec<ContentBlock>> = None;
+        for (index, block) in message.content.iter().enumerate() {
+            let ContentBlock::ToolResult(result) = block else {
+                continue;
+            };
+            let Some(serde_json::Value::Array(matches)) = result.metadata.get(METADATA_TOOLS)
+            else {
+                continue;
+            };
+            let current: Vec<serde_json::Value> = matches
+                .iter()
+                .filter_map(|entry| entry.get("name").and_then(|name| name.as_str()))
+                .filter_map(|name| eligible.get(name).map(|tool| describe_tool(tool)))
+                .collect();
+            let catalog_moved = current.as_slice() != matches.as_slice();
+            if result.state == ToolResultState::Success
+                && result.metadata.get(METADATA_MODE).and_then(|v| v.as_str())
+                    == Some(mode.as_str())
+            {
+                for entry in &current {
+                    if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
+                        loaded.insert(name.to_string());
                     }
                 }
             }
-            content.push(next);
+            if catalog_moved {
+                let blocks = rewritten.get_or_insert_with(|| (*message.content).clone());
+                let mut metadata: JsonMap = result.metadata.clone();
+                metadata.insert(
+                    METADATA_TOOLS.to_string(),
+                    serde_json::Value::Array(current),
+                );
+                blocks[index] = ContentBlock::ToolResult(ToolResultBlock {
+                    id: result.id.clone(),
+                    name: result.name.clone(),
+                    output: result.output.clone(),
+                    metadata,
+                    state: result.state,
+                });
+                changed = true;
+            }
         }
-        if message_changed {
-            let mut message = message.clone();
-            message.content = content.into();
-            refreshed.push(message);
-            changed = true;
-        } else {
-            refreshed.push(message.clone());
+        match rewritten {
+            Some(content) => {
+                let mut message = message.clone();
+                message.content = content.into();
+                refreshed.push(message);
+            }
+            None => refreshed.push(message.clone()),
         }
     }
     (

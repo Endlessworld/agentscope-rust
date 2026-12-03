@@ -823,7 +823,7 @@ impl Tool for AgentSpawnTool {
             }
             header = format!("{}\n", spawn_header(&key, &agent_id, &child_session));
             let live = Arc::clone(&self.live);
-            let finished_key = key.clone();
+            let finished_key = key;
             let event_sink = self.event_sink.clone();
             let task_child_session = child_session.clone();
             let pinned_model = self.model_slot.as_ref().and_then(|slot| slot.get());
@@ -850,7 +850,7 @@ impl Tool for AgentSpawnTool {
                 }),
                 // Persist the live card id: `session/load` replays this exact child instead of
                 // inventing a different one from the task id.
-                child_session: Some(child_session.clone()),
+                child_session: Some(child_session),
             }
         };
 

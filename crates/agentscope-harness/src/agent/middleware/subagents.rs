@@ -191,7 +191,7 @@ impl Middleware for SubagentsMiddleware {
         let session = task_session_key(ctx);
         let repo = Arc::clone(&self.task_repository);
         let rc = ctx.clone();
-        let sid = session.clone();
+        let sid = session;
         let fut = async move {
             let pending = repo.find_pending_deliveries(&rc, &sid).await;
             let delivery_msg = if pending.is_empty() {

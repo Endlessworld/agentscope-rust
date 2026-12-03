@@ -158,8 +158,8 @@ impl Middleware for AsyncToolMiddleware {
         let async_registry_bg = async_registry.clone();
         let tool_calls_bg = tool_calls.clone();
         let session_bg = session_id.clone();
-        let user_bg = user_id.clone();
-        let agent_bg = agent_id.clone();
+        let user_bg = user_id;
+        let agent_bg = agent_id;
         let done_tx = done_tx.clone();
         tokio::spawn(async move {
             let mut stream = next(input);

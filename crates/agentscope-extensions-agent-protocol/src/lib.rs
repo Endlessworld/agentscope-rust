@@ -41,6 +41,7 @@ use agentscope_harness::agent::subagent::task::{TaskRecord, TaskStatus};
 use agentscope_harness::agent::HarnessAgent;
 use axum::response::IntoResponse;
 use futures::StreamExt;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Namespacing constants and reserved-key rules.
@@ -916,7 +917,7 @@ impl AgentProtocolTaskStore {
         let pending = record.pending_confirms.clone().unwrap_or_default();
         let confirm_results = to_confirm_results(&pending, &decisions);
 
-        let mut updated = record.clone();
+        let mut updated = record;
         updated.awaiting_confirm = false;
         updated.pending_confirms = None;
         updated.status = TaskStatus::Running;
@@ -1310,7 +1311,7 @@ fn agent_result_msg(event: &AgentEvent) -> Option<Msg> {
         return None;
     };
     let value = data.fields.get("result")?;
-    serde_json::from_value::<Msg>(value.clone()).ok()
+    Msg::deserialize(value).ok()
 }
 
 /// Whether a reply signals that the permission engine is asking the user.
@@ -1318,12 +1319,7 @@ fn is_permission_asking(msg: &Msg) -> bool {
     matches!(
         msg.metadata
             .get(Msg::METADATA_GENERATE_REASON)
-            .and_then(
-                |value| serde_json::from_value::<agentscope_core::message::GenerateReason>(
-                    value.clone()
-                )
-                .ok()
-            ),
+            .and_then(|value| agentscope_core::message::GenerateReason::deserialize(value).ok()),
         Some(agentscope_core::message::GenerateReason::PermissionAsking)
     )
 }

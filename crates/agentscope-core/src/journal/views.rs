@@ -111,10 +111,10 @@ impl TurnViews {
                     for value in data
                         .get("messages")
                         .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default()
+                        .into_iter()
+                        .flatten()
                     {
-                        let msg: Msg = serde_json::from_value(value)?;
+                        let msg: Msg = Msg::deserialize(value)?;
                         if !bucket.iter().any(|existing| existing.id == msg.id) {
                             bucket.push(msg);
                         }
@@ -130,8 +130,8 @@ impl TurnViews {
                 for value in data
                     .get("commandIds")
                     .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default()
+                    .into_iter()
+                    .flatten()
                 {
                     if let Some(id) = value.as_str() {
                         self.applied.insert(id.to_string());
@@ -210,7 +210,7 @@ pub(crate) fn apply_transcript_event(
             let Some(value) = data.get("message") else {
                 return Ok(());
             };
-            let msg: Msg = serde_json::from_value(value.clone())?;
+            let msg: Msg = Msg::deserialize(value)?;
             let is_output = event.event_type == "turn/output";
             if is_output || !messages.contains_key(&msg.id) {
                 if !messages.contains_key(&msg.id) {
@@ -514,7 +514,7 @@ fn message_of(event: &JournalEvent) -> Option<Msg> {
         return None;
     }
     let data = event.data().ok()?;
-    serde_json::from_value(data.get("message")?.clone()).ok()
+    Msg::deserialize(data.get("message")?).ok()
 }
 
 /// The conversation a checkpointed state carries; empty when it carries none.
@@ -599,11 +599,11 @@ pub(crate) fn apply_projection_event(
                     .map(str::to_string);
                 if !from_events {
                     *state_digest = None;
-                    if let Ok(restored) = crate::state::AgentState::from_json_str(json) {
+                    if let Ok(mut restored) = crate::state::AgentState::from_json_str(json) {
                         messages.clear();
                         message_ids.clear();
-                        for message in restored.context() {
-                            push_message(messages, message_ids, message.clone());
+                        for message in std::mem::take(restored.context_mut()) {
+                            push_message(messages, message_ids, message);
                         }
                     }
                 }
@@ -619,7 +619,7 @@ pub(crate) fn apply_projection_event(
             message_ids.clear();
             if let Some(values) = data.get("messages").and_then(|value| value.as_array()) {
                 for value in values {
-                    if let Ok(message) = serde_json::from_value::<Msg>(value.clone()) {
+                    if let Ok(message) = Msg::deserialize(value) {
                         push_message(messages, message_ids, message);
                     }
                 }
@@ -630,7 +630,7 @@ pub(crate) fn apply_projection_event(
         // `verification` key is the one tolerated case (Java guards with `!= null`).
         "verification/result" => {
             if let Some(value) = data.get("verification") {
-                let report: TaskVerification = serde_json::from_value(value.clone())?;
+                let report: TaskVerification = TaskVerification::deserialize(value)?;
                 match verifications.iter_mut().find(|known| known.id == report.id) {
                     // Same id committed again: the later fact wins, in place.
                     Some(known) => *known = report,
@@ -659,7 +659,7 @@ pub(crate) fn apply_projection_event(
             // the result commits no state). Folding it into the same recovery map as
             // `action/end` makes `restore()` answer the call even when the checkpoint does not.
             if let Some(value) = data.get("message") {
-                if let Ok(message) = serde_json::from_value::<Msg>(value.clone()) {
+                if let Ok(message) = Msg::deserialize(value) {
                     for result in message.tool_result_blocks() {
                         if let Some(id) = result.id.clone() {
                             results.insert(id, result.clone());
@@ -723,7 +723,7 @@ fn apply_uncertain_tool_event(
         // reconciliation for a settled call.
         "tool/result" => {
             if let Some(value) = data.get("message") {
-                if let Ok(message) = serde_json::from_value::<crate::message::Msg>(value.clone()) {
+                if let Ok(message) = crate::message::Msg::deserialize(value) {
                     for result in message.tool_result_blocks() {
                         if let Some(id) = result.id.as_deref() {
                             uncertain.remove(id);
@@ -815,7 +815,7 @@ pub fn committed_tool_results(
             }
             "tool/result" => {
                 if let Some(value) = data.get("message") {
-                    if let Ok(message) = serde_json::from_value::<Msg>(value.clone()) {
+                    if let Ok(message) = Msg::deserialize(value) {
                         for result in message.tool_result_blocks() {
                             if let Some(id) = result.id.clone() {
                                 results.insert(id, result.clone());

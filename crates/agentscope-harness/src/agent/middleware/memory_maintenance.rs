@@ -333,7 +333,7 @@ impl Middleware for MemoryMaintenanceMiddleware {
                     // Same rule as the flush: the sweep can call the model (consolidation), so it
                     // starts only once this turn's stream is finished. Spawning keeps the
                     // completion event immediate.
-                    let tail_handle = handle.clone();
+                    let tail_handle = handle;
                     let queue = maintenance_queue(&queue_key);
                     let start = futures::stream::once(async move {
                         tail_handle.spawn(async move {

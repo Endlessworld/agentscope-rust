@@ -1280,9 +1280,8 @@ impl ReActAgent {
         let mut cumulative =
             crate::agent::stream_options::CumulativeDelta::new(options.incremental());
         Box::pin(stream.filter_map(move |res| {
-            let opts = options.clone();
             let item = match res {
-                Ok(ev) if opts.should_stream(&ev) => Some(Ok(cumulative.adapt(ev))),
+                Ok(ev) if options.should_stream(&ev) => Some(Ok(cumulative.adapt(ev))),
                 Ok(_) => None,
                 Err(e) => Some(Err(e)),
             };
@@ -4520,7 +4519,7 @@ async fn run_acting_calls(
                         // opposite: the tool never ran, so it falls through to the retryable
                         // tool-error path below.
                         if matches!(e, Error::ActionObservation(_)) {
-                            results.fail(err_msg.clone());
+                            results.fail(err_msg);
                             emit_tool_result_end(
                                 &run.ctx.delta_tx,
                                 &call.id,
@@ -4680,7 +4679,7 @@ async fn run_acting_calls(
                             Err(e) => {
                                 let err_msg = e.to_string();
                                 if matches!(e, Error::ActionObservation(_)) {
-                                    results.fail(err_msg.clone());
+                                    results.fail(err_msg);
                                     emit_tool_result_end(
                                         &run.ctx.delta_tx,
                                         &effective_call.id,
@@ -5747,10 +5746,7 @@ mod tests {
             _tools: Vec<crate::model::ToolSchema>,
             options: GenerateOptions,
         ) -> BoxStream<'_, Result<ChatResponse>> {
-            self.seen_choices
-                .lock()
-                .unwrap()
-                .push(options.tool_choice.clone());
+            self.seen_choices.lock().unwrap().push(options.tool_choice);
             let responses = Arc::clone(&self.responses);
             Box::pin(futures::stream::once(async move {
                 let mut g = responses.lock().unwrap();
@@ -9143,10 +9139,7 @@ mod tests {
             _tools: Vec<crate::model::ToolSchema>,
             options: GenerateOptions,
         ) -> BoxStream<'_, Result<ChatResponse>> {
-            self.seen
-                .lock()
-                .unwrap()
-                .push(options.response_format.clone());
+            self.seen.lock().unwrap().push(options.response_format);
             Box::pin(futures::stream::once(async { Ok(text_response("done")) }))
         }
 

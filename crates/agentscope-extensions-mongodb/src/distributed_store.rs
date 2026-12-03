@@ -87,7 +87,7 @@ impl MongodbDistributedStore {
             let cascade_collection = sessions_collection.clone();
             MongodbAgentStateStore::builder()
                 .client(client.clone())
-                .collection(sessions_collection.clone())
+                .collection(sessions_collection)
                 .on_delete(Arc::new(
                     move |_user_id: Option<String>,
                           session_id: String|

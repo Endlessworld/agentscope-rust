@@ -588,9 +588,9 @@ pub(super) fn frame(store: &dyn RecordStore, lease: &Lease) -> Result<Frame> {
     Ok(Frame {
         definition: thread.definition.clone(),
         turn: turn.view(&lease.thread),
-        input: turn.input.clone(),
+        input: turn.input,
         checkpoint,
-        checkpoint_metadata: thread.checkpoint_metadata.clone(),
+        checkpoint_metadata: thread.checkpoint_metadata,
         tools,
         signals,
         now,

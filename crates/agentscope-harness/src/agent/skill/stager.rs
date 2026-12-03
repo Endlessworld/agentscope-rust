@@ -258,7 +258,7 @@ pub fn stage(
                     roots.insert(name, StageResult::None);
                     continue;
                 }
-                retained.push(staged_dir.clone());
+                retained.push(staged_dir);
                 roots.insert(
                     name,
                     StageResult::Cached {

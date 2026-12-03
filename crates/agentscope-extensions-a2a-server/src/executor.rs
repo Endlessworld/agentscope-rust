@@ -11,6 +11,8 @@ use agentscope_core::message::{
     ContentBlock, DataBlock, GenerateReason, HintBlock, JsonMap, Msg, MsgRole, Source, TextBlock,
     ThinkingBlock, ToolResultBlock,
 };
+use serde::Deserialize;
+
 /// Properties about agent execution.
 ///
 /// Mirrors Java `io.agentscope.core.a2a.server.executor.AgentExecuteProperties`.
@@ -159,7 +161,7 @@ impl AgentOutputProjector {
             AgentEvent::ToolResultDataDelta(data) if self.require_inner_message => {
                 self.streamed_output = true;
                 let source = data.fields.get("source").and_then(|value| {
-                    serde_json::from_value::<Source>(value.clone())
+                    Source::deserialize(value)
                         .ok()
                         .map(|source| ContentBlock::Data(DataBlock::new(source)))
                 });

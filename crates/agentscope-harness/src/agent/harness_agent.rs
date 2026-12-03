@@ -2778,7 +2778,7 @@ impl HarnessAgentBuilder {
         let mut overflow_compaction: Option<(Arc<ConversationCompactor>, CompactionConfig)> = None;
         let mut compaction_request: Option<Arc<AtomicBool>> = None;
         let mut compaction: Option<(Arc<ConversationCompactor>, CompactionConfig)> = None;
-        if let Some((compactor, cfg)) = compaction_pieces.clone() {
+        if let Some((compactor, cfg)) = compaction_pieces {
             let compaction_middleware = ConversationCompactionMiddleware::new(
                 Arc::clone(&compactor),
                 cfg.clone(),
@@ -2795,10 +2795,10 @@ impl HarnessAgentBuilder {
 
         // ---- Tool-result eviction ----
         if !self.disable_tool_result_eviction {
-            if let Some(cfg) = tool_result_eviction_config.clone() {
+            if let Some(cfg) = tool_result_eviction_config {
                 middleware.add(Box::new(
                     ToolResultEvictionMiddleware::new(Arc::clone(&filesystem), cfg)
-                        .with_never_evict(non_evictable_tools.clone()),
+                        .with_never_evict(non_evictable_tools),
                 ));
             }
         }
@@ -2859,7 +2859,7 @@ impl HarnessAgentBuilder {
                 // Registered before the chain clones the Arc: the registry keeps a
                 // weak reference, so the middleware unregisters itself when dropped.
                 TeamsMiddleware::register_wakeup(&teams);
-                toolkit.register_tool(Arc::new(TeamTool::new(client, context.clone())));
+                toolkit.register_tool(Arc::new(TeamTool::new(client, context)));
                 let as_middleware: Arc<dyn agentscope_core::middleware::Middleware> = teams;
                 middleware.add_arc(as_middleware);
             }
@@ -2876,8 +2876,8 @@ impl HarnessAgentBuilder {
         let mut ordered_skill_repos: Vec<Arc<dyn SkillRepository>> = compose_skill_repositories(
             self.project_global_skills_dir.clone(),
             &self.skill_repositories,
-            workspace_skills_dir.clone(),
-            workspace_namespace_dir.clone(),
+            workspace_skills_dir,
+            workspace_namespace_dir,
             self.disable_default_workspace_skills,
         );
 
@@ -2943,14 +2943,14 @@ impl HarnessAgentBuilder {
                     );
                 }
                 main_writable = Some(Arc::new(WorkspaceSkillRepository::new_writable(
-                    main_dir.clone(),
+                    main_dir,
                     "workspace-writable",
                 )));
                 ordered_skill_repos.push(Arc::clone(main_writable.as_ref().unwrap()));
             }
             let main_writable = main_writable.unwrap();
             let drafts_writable: Arc<dyn SkillRepository> = Arc::new(
-                WorkspaceSkillRepository::new_writable(drafts_dir.clone(), "workspace-drafts"),
+                WorkspaceSkillRepository::new_writable(drafts_dir, "workspace-drafts"),
             );
 
             // Persistent usage store (mirrors Java `new SkillUsageStore(filesystem)`).
@@ -3199,7 +3199,7 @@ impl HarnessAgentBuilder {
                 // inherit `agent_spawn`, since it is a leaf worker.
                 toolkit: toolkit.copy(),
                 toolkit_provider: ToolkitProviderSlot::default(),
-                inherited_middleware: inherited_middleware.clone(),
+                inherited_middleware,
                 cwd: self.cwd.clone(),
                 main_workspace: resolved_workspace.clone(),
                 max_iters: if self.max_iters > 0 {

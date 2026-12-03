@@ -172,7 +172,7 @@ impl SkillAuditLog {
     pub fn record(&self, name: &str, action: &str, reviewer: &str, detail: &str) {
         let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
         let entry = AuditEntry {
-            day_utc: day_utc.clone(),
+            day_utc,
             name: name.to_string(),
             action: action.to_string(),
             reviewer: reviewer.to_string(),

@@ -83,7 +83,7 @@ impl SandboxClient for DockerSandboxClient {
             exposed_ports: options.exposed_ports.clone(),
             network: options.network_mode.clone(),
             additional_run_args: options.additional_run_args.clone(),
-            volumes: options.volumes.clone(),
+            volumes: options.volumes,
             workspace_projection_hash: None,
             workspace_spec: Some(workspace_spec.clone()),
             metadata: std::collections::HashMap::new(),

@@ -175,7 +175,7 @@ impl SkillManageTool {
         }
         let (updated, replacements) = if replace_all {
             // Apply right-to-left so earlier byte offsets stay valid.
-            let mut s = existing.clone();
+            let mut s = existing;
             for m in found.matches.iter().rev() {
                 s.replace_range(m.start..m.end, new_string);
             }
@@ -191,7 +191,7 @@ impl SkillManageTool {
                 ));
             }
             let m = &found.matches[0];
-            let mut s = existing.clone();
+            let mut s = existing;
             s.replace_range(m.start..m.end, new_string);
             (s, 1)
         };

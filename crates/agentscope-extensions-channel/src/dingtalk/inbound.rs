@@ -68,12 +68,10 @@ impl DingTalkInboundMapper {
         let (peer, sender_id) =
             if conversation_type.as_deref() == Some("2") && conversation_id.is_some() {
                 let conversation_id = conversation_id.expect("checked above");
-                let sender = sender_staff_id
-                    .clone()
-                    .unwrap_or_else(|| conversation_id.clone());
+                let sender = sender_staff_id.unwrap_or_else(|| conversation_id.clone());
                 (Peer::group(conversation_id), sender)
             } else {
-                let peer_id = sender_staff_id.clone().or_else(|| conversation_id.clone());
+                let peer_id = sender_staff_id.or_else(|| conversation_id.clone());
                 match peer_id {
                     Some(id) if !id.trim().is_empty() => {
                         let sender = id.clone();

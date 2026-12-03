@@ -469,16 +469,15 @@ impl CallParts {
 
     /// The runtime context handed to the middlewares: the session scope of the agent state.
     fn runtime_context(&self) -> RuntimeContext {
-        let state = self
-            .state
-            .lock()
-            .map(|state| state.clone())
-            .unwrap_or_default();
+        let (session_id, user_id) = match self.state.lock() {
+            Ok(state) => (state.session_id.clone(), state.user_id.clone()),
+            Err(_) => (String::new(), None),
+        };
         let mut context = RuntimeContext::new().with_agent_id(self.name.clone());
-        if !state.session_id.is_empty() {
-            context = context.with_session_id(state.session_id.clone());
+        if !session_id.is_empty() {
+            context = context.with_session_id(session_id);
         }
-        if let Some(user_id) = state.user_id.clone() {
+        if let Some(user_id) = user_id {
             context = context.with_user_id(user_id);
         }
         context

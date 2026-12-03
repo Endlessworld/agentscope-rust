@@ -453,7 +453,7 @@ impl Filesystem for RemoteFilesystem {
             let key = item.key.clone();
             if key == norm_from || key.starts_with(&format!("{norm_from}/")) {
                 let new_key = format!("{norm_to}{}", &key[norm_from.len()..]);
-                self.store.put(&ns, &new_key, item.value.clone());
+                self.store.put(&ns, &new_key, item.value);
                 self.store.delete(&ns, &key);
                 found = true;
             }

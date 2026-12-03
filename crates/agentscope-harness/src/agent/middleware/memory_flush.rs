@@ -251,7 +251,7 @@ impl Middleware for MemoryFlushMiddleware {
                     //
                     // One tail per session at a time: two concurrent extractions would both
                     // read the same "today's ledger so far" and duplicate bullets.
-                    let tail_handle = handle.clone();
+                    let tail_handle = handle;
                     let start = futures::stream::once(async move {
                         tail_handle.spawn(async move {
                             let _serial = queue.lock().await;

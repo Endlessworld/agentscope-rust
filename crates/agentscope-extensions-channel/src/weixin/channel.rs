@@ -557,7 +557,7 @@ impl WeixinChannel {
             return Err(WeixinError::operation("iLink polling failed"));
         }
         let messages = inbox_messages(&response.messages());
-        let next_cursor = response.get_updates_buf.clone().unwrap_or_default();
+        let next_cursor = response.get_updates_buf.unwrap_or_default();
         if !self.state_store.accept_batch(
             &self.properties.account_id,
             session.lease(),

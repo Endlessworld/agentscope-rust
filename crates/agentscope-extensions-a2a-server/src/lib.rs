@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex};
 use agentscope_core::event::{AgentEvent, ConfirmResult};
 use agentscope_core::message::{ContentBlock, Msg, MsgRole};
 use futures::stream::BoxStream;
+use serde::Deserialize;
 
 use agentscope_extensions_a2a_client::client::SendResult;
 use agentscope_extensions_a2a_client::error::A2aError;
@@ -601,7 +602,7 @@ impl ServerMessageConvert {
             )
             .and_then(|raw| parse_msg_role(&raw))
             {
-                role_by_id.entry(msg_id.clone()).or_insert(role);
+                role_by_id.entry(msg_id).or_insert(role);
             }
         }
 
@@ -1303,7 +1304,7 @@ fn confirms_pending_tool_calls(messages: &[Msg], pending: Option<&Message>) -> b
     let confirmed: Vec<String> = messages
         .iter()
         .filter_map(|message| message.metadata.get(Msg::METADATA_CONFIRM_RESULTS))
-        .filter_map(|value| serde_json::from_value::<Vec<ConfirmResult>>(value.clone()).ok())
+        .filter_map(|value| Vec::<ConfirmResult>::deserialize(value).ok())
         .flatten()
         .filter_map(|result| result.tool_call.map(|call| call.id))
         .collect();
@@ -1890,7 +1891,7 @@ async fn next_resubscribe_item(
 fn resubscribe_params(request: &JsonRpcRequest) -> Result<(String, u64), JsonRpcError> {
     let params = request
         .params
-        .clone()
+        .as_ref()
         .filter(|p| !p.is_null())
         .ok_or_else(|| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "missing params"))?;
     let task_id = params
@@ -1915,10 +1916,10 @@ fn parse_params<T: serde::de::DeserializeOwned>(
 ) -> Result<T, JsonRpcError> {
     let params = request
         .params
-        .clone()
+        .as_ref()
         .filter(|p| !p.is_null())
         .ok_or_else(|| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "missing params"))?;
-    serde_json::from_value(params)
+    T::deserialize(params)
         .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()))
 }
 

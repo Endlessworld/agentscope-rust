@@ -1713,7 +1713,7 @@ impl KubernetesBackend {
                     return Ok(status);
                 }
                 if status.reason.is_some() {
-                    last_reason = status.reason.clone();
+                    last_reason = status.reason;
                 }
             }
             if tokio::time::Instant::now() >= deadline {

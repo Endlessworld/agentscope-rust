@@ -176,7 +176,7 @@ impl JevClient {
             return Err(JevError::protocol_with_http(
                 "System One response must not be null",
                 Some(response.status_code),
-                Some(response.body.clone()),
+                Some(response.body),
                 false,
             ));
         };
