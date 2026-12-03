@@ -19,7 +19,21 @@ const STATE_EVENTS: [&str; 3] = ["state/checkpoint", "migration/baseline", "stat
 /// Advertised through [`AdapterCapabilities::state_version`](agentscope_durable::harness_adapter::AdapterCapabilities)
 /// and frozen into the thread binding, so a checkpoint can be told apart from one written
 /// under a different state shape before it is decoded into this one.
-pub const STATE_VERSION: &str = "agentscope/state/1";
+///
+/// Deliberately **not** Java's `agentscope-thread-journal-v2`: the native journal is a
+/// per-harness implementation, and a checkpoint written here is not meant to be read by a Java
+/// host. The name says which implementation wrote it, so a peer refuses it by version instead
+/// of decoding a shape it does not know.
+pub const STATE_VERSION: &str = "agentscope-rust-journal-v1";
+
+/// The value earlier Rust builds shipped. Bindings created then still name it, so it stays
+/// readable under the current version instead of costing every existing thread a reset.
+pub const LEGACY_STATE_VERSION: &str = "agentscope/state/1";
+
+/// Which native journal this adapter writes, alongside [`STATE_VERSION`].
+///
+/// Java names its own `"agentscope-java"`; the pair is what a peer matches a binding against.
+pub const HARNESS_TYPE: &str = "agentscope-rust";
 
 /// Encodes a state snapshot as the checkpoint value of a commit.
 pub(crate) fn encode(state: &AgentState) -> Result<Value> {
@@ -34,7 +48,7 @@ pub(crate) fn encode(state: &AgentState) -> Result<Value> {
 /// from another version describes another shape, so decoding it as this one would silently
 /// misread it: it is refused instead, naming both versions.
 pub(crate) fn decode(value: &Value, state_version: &str) -> Result<AgentState> {
-    if state_version != STATE_VERSION {
+    if state_version != STATE_VERSION && state_version != LEGACY_STATE_VERSION {
         return Err(journal_error(format!(
             "Committed checkpoint was written under state version `{state_version}`, \
              which this adapter cannot restore (expected `{STATE_VERSION}`)"
@@ -110,4 +124,31 @@ fn context_from_events(data: &Value) -> bool {
     data.get("contextFromEvents")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_native_version_is_not_java_s() {
+        // The protocol is shared; the journal inside a checkpoint is not. If these ever matched,
+        // a host would decode our frames as its own.
+        assert_ne!(STATE_VERSION, "agentscope-thread-journal-v2");
+    }
+
+    #[test]
+    fn a_checkpoint_written_under_the_legacy_version_still_restores() {
+        let encoded = encode(&AgentState::default()).expect("encode");
+        decode(&encoded, LEGACY_STATE_VERSION).expect("the legacy version stays readable");
+        decode(&encoded, STATE_VERSION).expect("the current version restores");
+    }
+
+    #[test]
+    fn a_foreign_checkpoint_is_refused_by_version() {
+        let encoded = encode(&AgentState::default()).expect("encode");
+        let error = decode(&encoded, "agentscope-thread-journal-v2")
+            .expect_err("a foreign journal must not be decoded");
+        assert!(error.to_string().contains(STATE_VERSION), "{error}");
+    }
 }

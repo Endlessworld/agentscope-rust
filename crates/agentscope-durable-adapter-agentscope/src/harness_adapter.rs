@@ -235,6 +235,15 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         }
     }
 
+    fn harness_type(&self) -> &'static str {
+        crate::checkpoint::HARNESS_TYPE
+    }
+
+    /// A sandboxed tool runs outside this process: its handle is local, its effect is not.
+    fn external_tools(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, ctx: &HarnessContext) -> Result<()> {
         let lease = &ctx.lease;
         let backend = Arc::clone(&ctx.backend);

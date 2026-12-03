@@ -72,6 +72,24 @@ impl HarnessContext {
 pub trait HarnessAdapter: Send + Sync {
     fn capabilities(&self) -> AdapterCapabilities;
 
+    /// Which native journal this adapter writes (Java `NativeCheckpointCodec#harnessType`).
+    ///
+    /// The protocol is shared; the journal inside a checkpoint is not. A host reads a thread's
+    /// binding — `(harness, definitionVersion, stateVersion)` — and refuses one it does not
+    /// implement, instead of decoding a shape it cannot know.
+    fn harness_type(&self) -> &'static str {
+        "agentscope-rust"
+    }
+
+    /// Whether tools run outside the host process (Java `Capabilities#externalTools`).
+    ///
+    /// False means `execute` performs effects in-process through `ctx.executor`; true means the
+    /// effect leaves the process and only its durable record is local (a sandbox, a remote
+    /// deployment). A host uses this to know whether an interrupted run left anything outside.
+    fn external_tools(&self) -> bool {
+        false
+    }
+
     /// Advances the turn as far as it can go, committing along the way.
     ///
     /// Returning `Ok(())` means the turn reached a settled state (terminal, waiting or
