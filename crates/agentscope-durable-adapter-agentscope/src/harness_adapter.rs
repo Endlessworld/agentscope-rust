@@ -898,7 +898,7 @@ async fn delegate_once(
                 .delegate(
                     request_id,
                     request_id,
-                    agentscope_durable::DelegationTarget { child, input },
+                    agentscope_durable::DelegationTarget::new(child, input),
                 )
                 .await?;
             let link = view

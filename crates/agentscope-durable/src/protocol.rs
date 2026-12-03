@@ -79,8 +79,8 @@ fn compile(definition: &str) -> Result<jsonschema::Validator> {
 mod tests {
     use super::*;
     use crate::types::{
-        ExecutionRequest, ExecutionResult, SessionKey, SessionSpec, ThreadBinding, ThreadKey,
-        ThreadSpec, ToolCall,
+        DelegationTarget, ExecutionRequest, ExecutionResult, SessionKey, SessionSpec,
+        ThreadBinding, ThreadKey, ThreadSpec, ToolCall,
     };
 
     fn binding() -> ThreadBinding {
@@ -126,6 +126,19 @@ mod tests {
         let request = ExecutionRequest::new("exec-1", thread().key, "turn-1", call)
             .expect("execution request");
         validate("executionRequest", &value(&request)).expect("executionRequest");
+    }
+
+    #[test]
+    fn a_delegation_target_matches_the_contract() {
+        let target = DelegationTarget::new(thread(), json!({ "task": "x" }));
+        let value = value(&target);
+        assert_eq!(value["detached"], json!(false));
+        assert_eq!(
+            value["wakeOnCompletion"],
+            json!(true),
+            "a delegation wakes its parent unless it says otherwise"
+        );
+        validate("delegationTarget", &value).expect("delegationTarget");
     }
 
     #[test]

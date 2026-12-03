@@ -260,6 +260,33 @@ pub struct DelegationTarget {
     pub child: ThreadSpec,
     #[serde(default)]
     pub input: Value,
+    /// The parent does not wait for the child (`durable.v1` `delegationTarget.detached`).
+    #[serde(default)]
+    pub detached: bool,
+    /// Whether the child's completion wakes the parent
+    /// (`durable.v1` `delegationTarget.wakeOnCompletion`).
+    ///
+    /// A record written before the flag existed decodes as `true`: waking was the behaviour it
+    /// was relying on.
+    #[serde(default = "wake_by_default")]
+    pub wake_on_completion: bool,
+}
+
+fn wake_by_default() -> bool {
+    true
+}
+
+impl DelegationTarget {
+    /// A delegation that wakes the parent when the child finishes: the policy a caller wants
+    /// unless it says otherwise.
+    pub fn new(child: ThreadSpec, input: Value) -> Self {
+        Self {
+            child,
+            input,
+            detached: false,
+            wake_on_completion: true,
+        }
+    }
 }
 
 /// A cancellation before admission has no child; it never creates a runnable task.

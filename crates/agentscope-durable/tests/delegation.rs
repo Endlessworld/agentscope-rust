@@ -85,13 +85,13 @@ async fn a_delegation_links_the_parent_call_to_one_child() {
 
     let execution_id = format!("{}:call-1", lease.turn_id);
     let child_key = ThreadKey::new(thread.session.clone(), "child-1").expect("child key");
-    let target = DelegationTarget {
-        child: ThreadSpec {
+    let target = DelegationTarget::new(
+        ThreadSpec {
             key: child_key.clone(),
             binding,
         },
-        input: json!({ "task": "do it" }),
-    };
+        json!({ "task": "do it" }),
+    );
 
     let executor = DelegationExecutor::new(&backend, &lease);
     let view = executor

@@ -573,14 +573,14 @@ mod default_contract_tests {
                 &lease,
                 "exec",
                 "r1",
-                DelegationTarget {
-                    child: ThreadSpec {
+                DelegationTarget::new(
+                    ThreadSpec {
                         key: thread.clone(),
                         binding: ThreadBinding::new("harness-a", "def-1", "state-1")
                             .expect("binding"),
                     },
-                    input: Value::Null,
-                },
+                    Value::Null,
+                ),
             )
             .await
             .expect_err("no delegations");

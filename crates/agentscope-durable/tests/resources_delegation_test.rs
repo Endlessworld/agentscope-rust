@@ -297,13 +297,13 @@ async fn delegating() -> (TxnBackend, SessionKey, ThreadKey, Lease, String) {
 async fn a_delegation_records_the_child_and_replays_without_a_second_one() {
     let (backend, session, thread, lease, execution_id) = delegating().await;
     let child = ThreadKey::new(session, "child").expect("child key");
-    let target = DelegationTarget {
-        child: ThreadSpec {
+    let target = DelegationTarget::new(
+        ThreadSpec {
             key: child.clone(),
             binding: binding(),
         },
-        input: json!({ "task": "x" }),
-    };
+        json!({ "task": "x" }),
+    );
     let view = backend
         .delegate(&lease, &execution_id, "delegate-1", target.clone())
         .await
@@ -347,12 +347,14 @@ async fn a_delegation_records_the_child_and_replays_without_a_second_one() {
 #[tokio::test]
 async fn a_delegation_to_a_second_child_is_a_conflict() {
     let (backend, session, _thread, lease, execution_id) = delegating().await;
-    let target = |thread_id: &str| DelegationTarget {
-        child: ThreadSpec {
-            key: ThreadKey::new(session.clone(), thread_id).expect("child key"),
-            binding: binding(),
-        },
-        input: json!({ "task": "x" }),
+    let target = |thread_id: &str| {
+        DelegationTarget::new(
+            ThreadSpec {
+                key: ThreadKey::new(session.clone(), thread_id).expect("child key"),
+                binding: binding(),
+            },
+            json!({ "task": "x" }),
+        )
     };
     backend
         .delegate(&lease, &execution_id, "delegate-1", target("child-a"))

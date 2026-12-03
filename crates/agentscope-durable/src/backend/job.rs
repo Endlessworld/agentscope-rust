@@ -268,13 +268,13 @@ mod tests {
                 &lease,
                 &execution_id,
                 "delegate-1",
-                DelegationTarget {
-                    child: ThreadSpec {
+                DelegationTarget::new(
+                    ThreadSpec {
                         key: child,
                         binding,
                     },
-                    input: serde_json::json!({ "task": "x" }),
-                },
+                    serde_json::json!({ "task": "x" }),
+                ),
             )
             .await
             .expect("delegate");
