@@ -1636,6 +1636,26 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
 }
 
+/// Stand-in id for a tool call the provider delivered without one (#4167).
+///
+/// Gateways that drop `id` used to leave the block with an empty id: the
+/// assistant tool call and its tool result then could not be paired, and replaying
+/// the conversation sends `tool_call_id: ""`, which OpenAI rejects. The value is
+/// generated once, when the accumulated call is flushed, so the streaming events
+/// and the persisted message carry the same id.
+fn synthetic_tool_call_id() -> String {
+    format!("tool_call_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Returns the provider's call id, or a stand-in when the provider omitted it.
+fn resolve_tool_call_id(id: &str) -> String {
+    if id.trim().is_empty() {
+        synthetic_tool_call_id()
+    } else {
+        id.to_string()
+    }
+}
+
 /// A single SSE chunk from an OpenAI-compatible streaming response, decoded with
 /// an extra `reasoning_content` field so thinking deltas (e.g. DeepSeek/O1) can
 /// be surfaced incrementally. Serde ignores any other unknown fields.
@@ -2080,7 +2100,7 @@ impl StreamIncrementer {
                 ))));
             }
             blocks.push(ContentBlock::ToolUse(tool_use_block(
-                fragment.id.clone(),
+                resolve_tool_call_id(&fragment.id),
                 fragment.name.clone(),
                 &fragment.arguments,
                 fragment.thought_signature.clone(),
@@ -2306,7 +2326,7 @@ fn completion_to_response(
         }
         for call in message.tool_calls.iter().flatten() {
             blocks.push(ContentBlock::ToolUse(tool_use_block(
-                call.id.clone(),
+                resolve_tool_call_id(&call.id),
                 call.function.name.clone(),
                 &call.function.arguments,
                 call.function.thought_signature.clone(),
@@ -3414,6 +3434,91 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("without a name"), "{text}");
         assert!(text.contains("call_nameless"), "{text}");
+    }
+
+    #[test]
+    fn a_streamed_tool_call_without_an_id_gets_a_stand_in() {
+        // #4167: a gateway that drops `id` used to leave the block with an empty id, so the
+        // call could not be paired with its result and a replay sent `tool_call_id: ""`.
+        let chunk = |value: serde_json::Value| -> OpenAiStreamChunk {
+            serde_json::from_value(value).expect("valid chunk")
+        };
+        let mut inc = StreamIncrementer::default();
+        inc.accumulate(&chunk(serde_json::json!({
+            "id": "r-no-id",
+            "choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "function": {"name": "get_weather", "arguments": "{}"}
+            }]}}]
+        })));
+        inc.accumulate(&chunk(serde_json::json!({
+            "id": "r-no-id",
+            "choices": [{"delta": {"tool_calls": [{
+                "index": 1,
+                "function": {"name": "get_time", "arguments": "{}"}
+            }]}}]
+        })));
+
+        let final_resp = inc
+            .into_final()
+            .expect("tool calls flushed")
+            .expect("ok response");
+        let ids: Vec<&str> = final_resp
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::ToolUse(tool) => tool.id.as_str(),
+                other => panic!("expected ToolUse, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(
+            ids.iter().all(|id| id.starts_with("tool_call_")),
+            "stand-in ids expected, got {ids:?}"
+        );
+        assert_ne!(ids[0], ids[1], "two calls must not share a stand-in id");
+    }
+
+    #[test]
+    fn a_chunk_that_ends_one_call_and_starts_the_next_keeps_their_ids() {
+        // #4502: one chunk may carry the tail arguments of call A and the head of call B.
+        // The tail must land on A, not on the call the accumulator has moved on to.
+        let chunk = |value: serde_json::Value| -> OpenAiStreamChunk {
+            serde_json::from_value(value).expect("valid chunk")
+        };
+        let mut inc = StreamIncrementer::default();
+        inc.accumulate(&chunk(serde_json::json!({
+            "id": "r-mixed",
+            "choices": [{"delta": {"tool_calls": [{
+                "id": "call_a",
+                "function": {"name": "get_weather", "arguments": "{\"city\":"}
+            }]}}]
+        })));
+        inc.accumulate(&chunk(serde_json::json!({
+            "id": "r-mixed",
+            "choices": [{"delta": {"tool_calls": [
+                {"function": {"arguments": "\"Paris\"}"}},
+                {"id": "call_b", "function": {"name": "get_time", "arguments": "{}"}}
+            ]}}]
+        })));
+
+        let final_resp = inc
+            .into_final()
+            .expect("tool calls flushed")
+            .expect("ok response");
+        assert_eq!(final_resp.content.len(), 2, "A and B are two calls");
+        let (a, b) = match (&final_resp.content[0], &final_resp.content[1]) {
+            (ContentBlock::ToolUse(a), ContentBlock::ToolUse(b)) => (a, b),
+            other => panic!("expected two ToolUse blocks, got {other:?}"),
+        };
+        assert_eq!(a.id, "call_a");
+        assert_eq!(
+            a.input.get("city").and_then(|v| v.as_str()),
+            Some("Paris"),
+            "A's tail arguments must stay with A"
+        );
+        assert_eq!(b.id, "call_b");
+        assert_eq!(b.name, "get_time");
     }
 
     #[test]

@@ -41,6 +41,7 @@ fn add_tool_calls(message: &DashScopeMessage, blocks: &mut Vec<ContentBlock>) {
         let id = call
             .id
             .clone()
+            .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| synthetic_id("call", index));
 
         if !name.is_empty() {

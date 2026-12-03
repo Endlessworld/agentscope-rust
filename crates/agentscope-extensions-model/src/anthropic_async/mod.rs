@@ -460,7 +460,12 @@ impl AnthropicIncrementer {
             } => {
                 if let MessageContent::ToolUse(tu) = content_block {
                     let frag = self.tool_calls.entry(*index).or_default();
-                    frag.id = tu.id.clone();
+                    // A provider that omits the id must still get a stable one (#4167).
+                    frag.id = if tu.id.trim().is_empty() {
+                        format!("tool_call_{index}")
+                    } else {
+                        tu.id.clone()
+                    };
                     frag.name = tu.name.clone();
                     if !tu.input.is_null() {
                         frag.arguments = serde_json::to_string(&tu.input).unwrap_or_default();

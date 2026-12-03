@@ -270,7 +270,14 @@ impl AnthropicStreamIncrementer {
             "content_block_start" => {
                 if let Some(AnthropicContentBlock::ToolUse(t)) = &event.content_block {
                     let index = event.index.unwrap_or(self.tool_calls.len());
-                    let mut tool = ToolUseBlock::new(t.id.clone(), t.name.clone(), JsonMap::new());
+                    // A provider that omits the id must still get a stable one (#4167),
+                    // and the index-based stand-in matches `fragment_tool`.
+                    let id = if t.id.trim().is_empty() {
+                        format!("tool_call_{index}")
+                    } else {
+                        t.id.clone()
+                    };
+                    let mut tool = ToolUseBlock::new(id, t.name.clone(), JsonMap::new());
                     tool.content = Some(String::new());
                     self.tool_calls.insert(index, tool);
                 }
