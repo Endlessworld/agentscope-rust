@@ -1,6 +1,6 @@
 //! The queued executor: one effect, one durable record, no resend.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +21,8 @@ struct StubExecutor {
     query: ExecutionResult,
     starts: AtomicUsize,
     queries: AtomicUsize,
+    prepares: AtomicUsize,
+    prepare_fails: AtomicBool,
 }
 
 impl StubExecutor {
@@ -30,16 +32,33 @@ impl StubExecutor {
             query,
             starts: AtomicUsize::new(0),
             queries: AtomicUsize::new(0),
+            prepares: AtomicUsize::new(0),
+            prepare_fails: AtomicBool::new(false),
         }
     }
 
     fn starts(&self) -> usize {
         self.starts.load(Ordering::SeqCst)
     }
+
+    fn prepares(&self) -> usize {
+        self.prepares.load(Ordering::SeqCst)
+    }
+
+    fn fail_prepare(&self, fail: bool) {
+        self.prepare_fails.store(fail, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl Executor for StubExecutor {
+    fn prepare_start(&self, _request: &ExecutionRequest) -> DurableResult<()> {
+        self.prepares.fetch_add(1, Ordering::SeqCst);
+        if self.prepare_fails.load(Ordering::SeqCst) {
+            return Err(DurableError::unavailable("the channel is not ready"));
+        }
+        Ok(())
+    }
     async fn start(&self, _request: &ExecutionRequest) -> DurableResult<ExecutionResult> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         match &self.start {
@@ -241,4 +260,54 @@ async fn a_young_dispatch_is_left_alone() {
         0
     );
     assert_eq!(inner.queries.load(Ordering::SeqCst), 0);
+}
+
+/// Preparation happens before the marker, so a failure there leaves nothing to recover and the
+/// next attempt is a plain retry.
+#[tokio::test]
+async fn a_new_dispatch_prepares_before_the_marker_is_written() {
+    let store: Arc<dyn ExecutionStore> = Arc::new(MemoryExecutionStore::new());
+    let inner = Arc::new(StubExecutor::new(Some(pending()), unknown()));
+    inner.fail_prepare(true);
+    let queued = QueuedExecutor::new(Arc::clone(&inner) as Arc<dyn Executor>, Arc::clone(&store));
+
+    assert!(queued.start(&request()).await.is_err());
+    assert_eq!(inner.prepares(), 1);
+    assert!(
+        store.get("exec-1").expect("get").is_none(),
+        "a failed preparation writes no dispatch marker"
+    );
+    assert_eq!(inner.starts(), 0, "nothing was dispatched");
+
+    inner.fail_prepare(false);
+    assert_eq!(
+        queued.start(&request()).await.expect("retry").state,
+        ExecutionState::Pending
+    );
+    assert_eq!(inner.prepares(), 2, "the retry prepares again");
+    assert_eq!(inner.starts(), 1);
+}
+
+/// A dispatch that is already recorded is not prepared again: a revoked admission must not block
+/// cleaning up something that may already have happened.
+#[tokio::test]
+async fn a_recorded_dispatch_is_not_prepared_again() {
+    let store: Arc<dyn ExecutionStore> = Arc::new(MemoryExecutionStore::new());
+    let inner = Arc::new(StubExecutor::new(Some(pending()), unknown()));
+    let queued = QueuedExecutor::new(Arc::clone(&inner) as Arc<dyn Executor>, store);
+
+    queued.start(&request()).await.expect("first start");
+    assert_eq!(inner.prepares(), 1);
+
+    inner.fail_prepare(true);
+    assert_eq!(
+        queued.start(&request()).await.expect("second start").state,
+        ExecutionState::Pending,
+        "the recorded dispatch answers from the ledger"
+    );
+    assert_eq!(
+        inner.prepares(),
+        1,
+        "an existing dispatch bypasses the new-start check"
+    );
 }

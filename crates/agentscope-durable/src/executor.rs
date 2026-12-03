@@ -30,6 +30,23 @@ pub trait Executor: Send + Sync {
         ExecutorCapabilities::default()
     }
 
+    /// Read-only validation before the first dispatch marker. Never starts an effect.
+    ///
+    /// Called only for a *new* start: an execution that is already recorded bypasses this check,
+    /// so a revoked admission cannot block cleaning up something already dispatched.
+    fn validate_start(&self, _request: &ExecutionRequest) -> Result<()> {
+        Ok(())
+    }
+
+    /// Prepares infrastructure before the dispatch is recorded.
+    ///
+    /// May be retried after a crash, and must never start the tool itself — the marker is what
+    /// tells recovery the effect may have happened, so anything started here would be an effect
+    /// recovery cannot see. Defaults to [`validate_start`](Self::validate_start).
+    fn prepare_start(&self, request: &ExecutionRequest) -> Result<()> {
+        self.validate_start(request)
+    }
+
     /// Starts the effect. A failure here may still have produced the effect.
     async fn start(&self, request: &ExecutionRequest) -> Result<ExecutionResult>;
 

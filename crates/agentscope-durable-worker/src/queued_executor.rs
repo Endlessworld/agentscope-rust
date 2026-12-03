@@ -78,6 +78,12 @@ impl Executor for QueuedExecutor {
         self.inner.capabilities()
     }
 
+    /// Forwarded so a caller that prepares before its own dispatch marker reaches the executor
+    /// that actually needs the transport; `start` prepares through this, so it happens once.
+    fn prepare_start(&self, request: &ExecutionRequest) -> Result<()> {
+        self.inner.prepare_start(request)
+    }
+
     async fn start(&self, request: &ExecutionRequest) -> Result<ExecutionResult> {
         let existing = self.store.get(&request.execution_id)?;
         if let Some(record) = &existing {
@@ -105,6 +111,9 @@ impl Executor for QueuedExecutor {
             dispatched_at: now_millis(),
             result: None,
         };
+        // Before the marker: preparation may be retried (it writes nothing), while the marker
+        // means "may have happened, never resend". A failure here is therefore safely retryable.
+        self.prepare_start(request)?;
         // Written before the call: a crash after this point must never let a restart resend.
         self.store.put(&record)?;
         match self.inner.start(request).await {
@@ -163,6 +172,7 @@ impl Executor for QueuedExecutor {
             dispatched_at: now_millis(),
             result: None,
         };
+        self.prepare_start(request)?;
         self.store.put(&record)?;
         match self.inner.start_with_preview(request, preview).await {
             Ok(result) => match result.state {
