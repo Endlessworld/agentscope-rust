@@ -345,6 +345,15 @@ impl ContextPipeline {
             selected.retain(|item| item.placement == ContextItemPlacement::System);
         }
 
+        // The iteration-limit summary replays the conversation exactly like a reasoning
+        // request does, so it needs the same reductions: without them the one request that
+        // runs on the sessions that already ran long can only fail on the local budget
+        // (#4272). Task projections stay reasoning-only.
+        let reducible = matches!(
+            purpose,
+            ContextPurpose::Reasoning | ContextPurpose::Summary
+        );
+
         // 2. A duplicate source id would silently overwrite another provider's material.
         let mut seen: HashSet<String> = HashSet::new();
         for item in &selected {
@@ -362,7 +371,7 @@ impl ContextPipeline {
         // `with_materials` consumes and rebuilds the list, so handing it the owned list avoids
         // a deep copy of the whole conversation on every compile. The original is only needed
         // again if the budget-omission pass may rebuild the list.
-        let omission_candidates = if purpose == ContextPurpose::Reasoning {
+        let omission_candidates = if reducible {
             self.config.selection.omission_order(&selected)
         } else {
             Vec::new()
@@ -374,7 +383,7 @@ impl ContextPipeline {
             self.with_materials(base.as_ref().expect("base present").clone(), &selected)
         };
         agentscope_core::diag::mark("context:materials");
-        if purpose == ContextPurpose::Reasoning {
+        if reducible {
             if let Some(eviction) = &self.config.eviction {
                 let fs_ctx = call_context(&request);
                 let agent_name = request.agent_id.clone().unwrap_or_default();
@@ -413,7 +422,7 @@ impl ContextPipeline {
         // check, so optional material is dropped before a conversation is compacted.
         let mut observed_tokens = context_usage(&current, &tools, Some(model.model_name())).tokens;
 
-        if purpose == ContextPurpose::Reasoning && observed_tokens > limit {
+        if reducible && observed_tokens > limit {
             let order = omission_candidates;
             // Validate every candidate before touching the list: an eviction order that names
             // required/System material is a policy bug, not something to silently skip.
@@ -443,10 +452,13 @@ impl ContextPipeline {
                 }
                 selected.retain(|candidate| candidate.source_id != id);
                 transforms.push(format!("omitted_for_budget:{id}"));
-                current = self.project_task(
-                    self.with_materials(base.as_ref().expect("base present").clone(), &selected),
-                    task_state,
-                );
+                let rebuilt =
+                    self.with_materials(base.as_ref().expect("base present").clone(), &selected);
+                current = if purpose == ContextPurpose::Reasoning {
+                    self.project_task(rebuilt, task_state)
+                } else {
+                    rebuilt
+                };
                 local_estimate = self
                     .config
                     .policy

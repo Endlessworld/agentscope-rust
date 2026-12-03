@@ -1008,7 +1008,10 @@ fn find_message_based_cutoff(messages: &[Msg], keep_messages: usize) -> usize {
     if messages.len() <= keep_messages {
         return 0;
     }
-    messages.len() - keep_messages
+    // However small `keep_messages` is, the newest message always survives verbatim: a
+    // request reduced to a summary alone leaves the model no actionable message (and would
+    // swallow the iteration-limit summary's closing instruction, #4272).
+    (messages.len() - keep_messages).min(messages.len() - 1)
 }
 
 /// Adjusts the cutoff so ASSISTANT tool-call/TOOL-result pairs are never split.

@@ -4870,6 +4870,60 @@ fn emit_result_text_delta(run: &ActingBatch<'_>, call: &ToolUseBlock, rb: &ToolR
     }
 }
 
+/// Asks the model for one closing summary when the iteration budget is exhausted (#4272).
+///
+/// The request is built from a *clone* of the current conversation plus one instruction and is
+/// deliberately not written back into `state.context()`: the answer becomes this turn's reply,
+/// not another entry in the history. No events are emitted either, so a consumer only sees the
+/// final message. Any failure (poisoned lock, model error, blank answer) returns `None` and
+/// [`summarizing`] falls back to the fixed notice, so the behaviour is never worse than before.
+async fn summarize_at_iteration_limit(
+    core: &Arc<AgentCore>,
+    ctx: &crate::agent::RuntimeContext,
+    state: &AgentState,
+) -> Option<Msg> {
+    let model = core.model.lock().ok().map(|m| Arc::clone(&m))?;
+
+    let mut messages = state.context().to_vec();
+    messages.push(
+        Msg::builder()
+            .role(MsgRole::User)
+            .text_content(
+                "You have reached the maximum number of iterations. Summarize the current \
+                 situation directly, without calling any tools: what has been completed, what \
+                 remains to be done, and what the next step should be.",
+            )
+            .build(),
+    );
+
+    // Retry policy: one attempt only. This is a courtesy close-out, not the turn's work.
+    // Keep whatever execution config the agent already configured (timeouts in particular)
+    // and narrow it to a single attempt.
+    let mut options = core.generate_options_defaults.lock().ok()?.clone();
+    let mut config = options
+        .execution_config
+        .clone()
+        .unwrap_or_else(ExecutionConfig::model_defaults);
+    config.max_attempts = Some(1);
+    options.execution_config = Some(config);
+
+    let input = ModelCallInput::new(messages, Vec::new(), options, model);
+    let reply = model_call_impl(core, Some(ctx), input, false, |_| {})
+        .await
+        .ok()?;
+    let text = reply.text_content().trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        Msg::builder()
+            .role(MsgRole::Assistant)
+            .text_content(text)
+            .generate_reason(GenerateReason::MaxIterations)
+            .build(),
+    )
+}
+
 /// Produces the termination message when the maximum number of iterations is hit.
 ///
 /// Mirrors the Java `summarizing()`: handles pending tool calls that were not completed
@@ -4900,6 +4954,14 @@ async fn summarizing(
                 .build();
             state.context_mut().push(result_msg);
         }
+    }
+
+    // #4272: ask the model for a closing summary of where the task stands. The request is
+    // built from a clone of the context and never written back, so the summary joins the
+    // conversation only as the reply appended below.
+    if let Some(summary) = summarize_at_iteration_limit(core, ctx, state).await {
+        state.context_mut().push(summary.clone());
+        return Ok(summary);
     }
 
     let msg = Msg::builder()
@@ -7984,7 +8046,74 @@ mod tests {
         assert_eq!(reply.generate_reason(), GenerateReason::MaxIterations);
     }
 
-    /// A model that records every message list it is called with.
+    #[tokio::test]
+    async fn max_iterations_asks_the_model_for_a_summary() {
+        let model = Arc::new(MockModel::new(
+            "mock",
+            vec![
+                tool_use_response("c1", "nope", JsonMap::new()),
+                text_response("summary: did A, next B"),
+            ],
+        ));
+        let agent = ReActAgent::builder()
+            .name("t-max-iters-summary")
+            .model(model)
+            .max_iters(1)
+            .build()
+            .unwrap();
+        let reply = agent.call(vec![Msg::user("loop")]).await.unwrap();
+        assert_eq!(reply.text_content(), "summary: did A, next B");
+        assert_eq!(reply.generate_reason(), GenerateReason::MaxIterations);
+    }
+
+    /// Requests a tool on its first call, then fails every later call (the summary request).
+    struct ToolThenFailModel {
+        calls: Arc<Mutex<u32>>,
+    }
+
+    #[async_trait]
+    impl Model for ToolThenFailModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<crate::model::ToolSchema>,
+            _options: GenerateOptions,
+        ) -> BoxStream<'_, Result<ChatResponse>> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let first = *calls == 1;
+            drop(calls);
+            Box::pin(futures::stream::once(async move {
+                if first {
+                    Ok(tool_use_response("c1", "nope", JsonMap::new()))
+                } else {
+                    Err(Error::Model("summary unavailable".to_string()))
+                }
+            }))
+        }
+
+        fn model_name(&self) -> &str {
+            "tool-then-fail"
+        }
+    }
+
+    #[tokio::test]
+    async fn max_iterations_falls_back_when_the_summary_call_fails() {
+        let agent = ReActAgent::builder()
+            .name("t-max-iters-summary-fail")
+            .model(Arc::new(ToolThenFailModel {
+                calls: Arc::new(Mutex::new(0)),
+            }))
+            .max_iters(1)
+            .build()
+            .unwrap();
+        let reply = agent.call(vec![Msg::user("loop")]).await.unwrap();
+        assert_eq!(
+            reply.text_content(),
+            "Reached the maximum number of iterations; the task could not be completed."
+        );
+        assert_eq!(reply.generate_reason(), GenerateReason::MaxIterations);
+    }
     struct RecordingModel {
         seen: Arc<Mutex<Vec<Vec<Msg>>>>,
     }
@@ -11877,8 +12006,8 @@ mod tests {
 
         assert_eq!(
             *calls.lock().unwrap(),
-            0,
-            "acting at 2 leaves no reasoning budget, so the model is never asked"
+            1,
+            "acting at 2 leaves no reasoning budget; the model is only asked for the closing summary"
         );
         assert_eq!(
             *executions.lock().unwrap(),
