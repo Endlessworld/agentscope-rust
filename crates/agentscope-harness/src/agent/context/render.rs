@@ -170,6 +170,15 @@ pub fn material_message(placement: ContextItemPlacement, rendered: String) -> Ms
 /// The stable layout: one System message, then conversation, then transient state, then
 /// reference material.
 ///
+/// Whether a System source is expected to change between requests.
+///
+/// Only synthetic non-instruction projections qualify: caller-supplied system inputs and the
+/// harness instructions are the stable prefix a provider caches, and a compiled System message
+/// is handled before this runs.
+fn is_volatile_system(message: &Msg) -> bool {
+    synthetic(message) && reminder_kind(message) != Some(MessageKind::HarnessInstructions.as_str())
+}
+
 /// A single compiled System message keeps the provider-visible instruction prefix stable no
 /// matter how compaction rewrites the conversation.
 pub fn layout_messages(messages: Vec<Msg>) -> Vec<Msg> {
@@ -181,16 +190,34 @@ pub fn layout_messages(messages: Vec<Msg>) -> Vec<Msg> {
     if systems.len() == 1 && has_kind(systems[0], MessageKind::CompiledSystem) {
         ordered.push(systems[0].clone());
     } else if !systems.is_empty() {
-        let mut content: Vec<ContentBlock> = Vec::new();
+        // Split the merged System into a stable prefix and a volatile tail (#4518): session and
+        // middleware state change between requests, and merging them into the same text made
+        // every change invalidate whichever part the provider had cached.
+        let mut stable: Vec<ContentBlock> = Vec::new();
+        let mut volatile: Vec<ContentBlock> = Vec::new();
         let mut originals: Vec<Msg> = Vec::new();
         for message in &systems {
-            if !content.is_empty() {
-                content.push(ContentBlock::Text(TextBlock::new("\n\n")));
+            let segment = if is_volatile_system(message) {
+                &mut volatile
+            } else {
+                &mut stable
+            };
+            if !segment.is_empty() {
+                segment.push(ContentBlock::Text(TextBlock::new("\n\n")));
             }
-            content.extend(message.content.iter().cloned());
+            segment.extend(message.content.iter().cloned());
             if !has_kind(message, MessageKind::HarnessInstructions) {
                 originals.push((*message).clone());
             }
+        }
+        let stable_blocks = stable.len();
+        let volatile_present = !volatile.is_empty();
+        let mut content = stable;
+        if volatile_present {
+            if !content.is_empty() {
+                content.push(ContentBlock::Text(TextBlock::new("\n\n")));
+            }
+            content.extend(volatile);
         }
         // Union the sources' metadata before restoring the compiled marker: keeping only
         // `systems[0].metadata` dropped a later source's `_cache_control`, which silently
@@ -223,6 +250,15 @@ pub fn layout_messages(messages: Vec<Msg>) -> Vec<Msg> {
             ORIGINAL_SYSTEM_INPUTS.to_string(),
             serde_json::to_value(&originals).unwrap_or(serde_json::Value::Null),
         );
+        // An inherited count describes the sources' own layout, not this merge: drop it first
+        // and set it only when the merge really produced a stable prefix followed by a tail.
+        metadata.remove(Msg::METADATA_SYSTEM_CACHE_PREFIX_BLOCKS);
+        if volatile_present && stable_blocks > 0 {
+            metadata.insert(
+                Msg::METADATA_SYSTEM_CACHE_PREFIX_BLOCKS.to_string(),
+                serde_json::Value::from(stable_blocks as u64),
+            );
+        }
         ordered.push(
             Msg::builder()
                 .id("harness:system")
@@ -388,6 +424,54 @@ mod tests {
             routed[0].metadata.get(Msg::METADATA_REMINDER_KIND),
             Some(&Value::String(MessageKind::CompiledSystem.as_str().into())),
             "the compiled marker still wins over a source's reminder kind"
+        );
+    }
+
+    fn synthetic_system(id: &str, text: &str, kind: MessageKind) -> Msg {
+        let mut metadata = JsonMap::new();
+        metadata.insert(Msg::METADATA_SYNTHETIC.to_string(), Value::Bool(true));
+        metadata.insert(
+            Msg::METADATA_REMINDER_KIND.to_string(),
+            Value::String(kind.as_str().to_string()),
+        );
+        Msg::builder()
+            .id(id)
+            .role(MsgRole::System)
+            .content(vec![ContentBlock::Text(TextBlock::new(text))])
+            .metadata(metadata)
+            .build()
+    }
+
+    #[test]
+    fn layout_splits_a_stable_prefix_from_a_volatile_tail() {
+        // #4518: the merged System must expose which leading blocks a provider may cache, so a
+        // changing session/middleware segment does not invalidate the instruction prefix.
+        let routed = layout_messages(vec![
+            synthetic_system("s1", "instructions", MessageKind::HarnessInstructions),
+            synthetic_system("s2", "state", MessageKind::RuntimeMaterials),
+        ]);
+        assert_eq!(routed.len(), 1);
+        let system = &routed[0];
+        // stable text, separator, volatile text.
+        assert_eq!(system.content.len(), 3);
+        assert_eq!(system.system_cache_prefix_blocks(), Some(1));
+        // Only the non-instruction source stays re-expandable.
+        let originals = system.metadata[ORIGINAL_SYSTEM_INPUTS]
+            .as_array()
+            .expect("originals");
+        assert_eq!(originals.len(), 1);
+    }
+
+    #[test]
+    fn a_merge_without_a_volatile_tail_carries_no_cache_split() {
+        let routed = layout_messages(vec![
+            synthetic_system("s1", "a", MessageKind::HarnessInstructions),
+            synthetic_system("s2", "b", MessageKind::HarnessInstructions),
+        ]);
+        assert_eq!(
+            routed[0].system_cache_prefix_blocks(),
+            None,
+            "a single stable segment is cached as a whole"
         );
     }
 

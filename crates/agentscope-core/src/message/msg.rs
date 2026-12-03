@@ -100,6 +100,16 @@ impl Msg {
     /// record whose model no longer matches the live model.
     pub const METADATA_USAGE_MODEL: &'static str = "agentscope_usage_model";
 
+    /// Metadata key (unsigned integer) counting the leading `content` blocks that form the
+    /// stable prefix of a split System message.
+    ///
+    /// A layout that merges stable instructions with volatile runtime state emits one System
+    /// message whose first blocks never change and whose trailing blocks may change on every
+    /// request. A provider formatter puts its cache breakpoint after block `n - 1`; caching the
+    /// volatile tail would invalidate the prefix whenever that tail changes (#4518).
+    pub const METADATA_SYSTEM_CACHE_PREFIX_BLOCKS: &'static str =
+        "agentscope_system_cache_prefix_blocks";
+
     /// Creates a new message with a randomly generated ID and the current timestamp.
     pub fn new(
         id: impl Into<String>,
@@ -341,6 +351,17 @@ impl Msg {
         let mut msg = self.clone();
         msg.metadata = new_metadata;
         msg
+    }
+
+    /// The number of leading content blocks forming the stable prefix of a split System message.
+    ///
+    /// `None` means the whole message is equally stable (or the layout did not split it), so a
+    /// formatter may cache the message as a whole.
+    pub fn system_cache_prefix_blocks(&self) -> Option<usize> {
+        self.metadata
+            .get(Self::METADATA_SYSTEM_CACHE_PREFIX_BLOCKS)
+            .and_then(|value| value.as_u64())
+            .map(|count| count as usize)
     }
 
     /// Returns a copy of this message with the given content blocks.

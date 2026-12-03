@@ -99,15 +99,59 @@ pub fn extract_system_message(messages: &[Msg]) -> Option<String> {
 /// Wraps the system prompt into the request `system` field, marking it for
 /// prompt caching when requested.
 pub fn system_prompt(text: &str, fmt: &ChatFormatOptions) -> SystemPrompt {
-    if fmt.cache_control {
-        SystemPrompt::Blocks(vec![AnthropicTextBlock {
-            text: text.to_string(),
-            cache_control: Some(fmt.marker()),
-            citations: None,
-        }])
-    } else {
-        SystemPrompt::Text(text.to_string())
+    system_prompt_blocks(std::slice::from_ref(&text.to_string()), None, fmt)
+}
+
+/// Wraps a split system prompt, putting the cache breakpoint on the stable prefix only.
+///
+/// `prefix_blocks` is the number of leading blocks that do not change between requests
+/// ([`Msg::system_cache_prefix_blocks`]). `None` caches the message as a whole (the previous
+/// behaviour); `Some(0)` caches nothing, because everything after the breakpoint is volatile
+/// and a breakpoint there would be invalidated by the next request (#4518).
+pub fn system_prompt_blocks(
+    blocks: &[String],
+    prefix_blocks: Option<usize>,
+    fmt: &ChatFormatOptions,
+) -> SystemPrompt {
+    if !fmt.cache_control {
+        return SystemPrompt::Text(blocks.join("\n"));
     }
+    let prefix = prefix_blocks.unwrap_or(blocks.len()).min(blocks.len());
+    SystemPrompt::Blocks(
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(index, text)| AnthropicTextBlock {
+                text: text.clone(),
+                cache_control: (index + 1 == prefix).then(|| fmt.marker()),
+                citations: None,
+            })
+            .collect(),
+    )
+}
+
+/// Builds the request `system` field from the leading System message, honouring its split.
+fn system_field(messages: &[Msg], fmt: &ChatFormatOptions) -> Option<SystemPrompt> {
+    let first = messages.first()?;
+    if first.role != MsgRole::System {
+        return None;
+    }
+    let blocks: Vec<String> = first
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(t) => Some(t.text.clone()),
+            _ => None,
+        })
+        .collect();
+    if blocks.iter().all(|text| text.trim().is_empty()) {
+        return None;
+    }
+    Some(system_prompt_blocks(
+        &blocks,
+        first.system_cache_prefix_blocks(),
+        fmt,
+    ))
 }
 
 /// Converts a media [`Source`] into an Anthropic image source.
@@ -867,7 +911,7 @@ fn assemble_request(
         max_tokens: pick_u32(|o| o.max_tokens).unwrap_or(super::credential::DEFAULT_MAX_TOKENS),
         messages: anthropic_messages,
         stream: stream.then_some(true),
-        system: system_text.as_deref().map(|text| system_prompt(text, fmt)),
+        system: system_field(messages, fmt),
         tools: tools_field,
         tool_choice,
         temperature: pick_f64(|o| o.temperature),
@@ -1762,6 +1806,46 @@ mod tests {
         };
         apply_extra_body_params(&mut body, &[&extra]);
         assert_eq!(body["metadata"]["user_id"], serde_json::json!("u"));
+    }
+
+    #[test]
+    fn a_split_system_puts_the_breakpoint_on_its_stable_prefix() {
+        // #4518: caching the volatile tail would invalidate the prefix whenever it changes.
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            Msg::METADATA_SYSTEM_CACHE_PREFIX_BLOCKS.to_string(),
+            serde_json::json!(1),
+        );
+        let system = Msg::builder()
+            .role(MsgRole::System)
+            .content(vec![
+                ContentBlock::Text(TextBlock::new("stable")),
+                ContentBlock::Text(TextBlock::new("volatile")),
+            ])
+            .metadata(metadata)
+            .build();
+        let field = system_field(
+            &[system],
+            &ChatFormatOptions {
+                cache_control: true,
+                cache_ttl: None,
+            },
+        )
+        .expect("system field");
+        match field {
+            SystemPrompt::Blocks(blocks) => {
+                assert_eq!(blocks.len(), 2);
+                assert!(
+                    blocks[0].cache_control.is_some(),
+                    "the stable prefix carries the breakpoint"
+                );
+                assert!(
+                    blocks[1].cache_control.is_none(),
+                    "the volatile tail must not be cached"
+                );
+            }
+            other => panic!("expected blocks, got {other:?}"),
+        }
     }
 
     #[test]
