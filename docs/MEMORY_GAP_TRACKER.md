@@ -178,7 +178,7 @@ cargo test -p agentscope-extensions-acp --features alloc-stats --test acp_live_m
 |---|---:|---:|---:|
 | turn 0 `live` | 17.45MB | **1.07MB** | −16.38MB |
 | turn 19 `live` | 18.11MB | **1.73MB** | −16.38MB |
-| **每轮 `live` 增量** | +0.66MB | **+0.66MB** | **0** |
+| **20 轮累计 `live` 增量** | +0.66MB | **+0.66MB** | **0** |
 | `peak_live` | 25.36MB | 26.10MB | +0.74MB（噪声） |
 | `djournal:facts` | 45.0MB | **37.8MB**（37764.7KB） | −16.1% |
 | `djournal:read` | 27.4MB（27424.8KB） | **2.0MB**（1992.0KB） | −92.7% |
@@ -191,7 +191,7 @@ cargo test -p agentscope-extensions-acp --features alloc-stats --test acp_live_m
 
 **结论**
 
-1. **逐轮行为无回归**：每轮 `live` 增量 **+0.66MB** 与基线完全一致；`acp:settle`、`checkpoint:payload` **逐字节相同**（9276.3KB / 5336.7KB）；20 轮全部 `EndTurn`，无 `Refusal`。
+1. **逐轮行为无回归**：20 轮累计 `live` 增量 **+0.66MB（≈33KB/轮）** 与基线完全一致；`acp:settle`、`checkpoint:payload` **逐字节相同**（9276.3KB / 5336.7KB）；20 轮全部 `EndTurn`，无 `Refusal`。
 2. **基线整体下移 16.38MB 归因目录索引化**：`live` 起点 17.41MB ≈ 旧 JSON 解析常驻 **17.27MB**；索引化后 `ensure_loaded()` 仅 **+778KB**，与本次 1.07MB 吻合。`peak_live` 基本持平（受进程初始化主导）。
 3. **clone 级清理在该口径下不可测，且符合预期**：`reasoning:provider` 152KB/轮 vs 147KB/轮（噪声内）；整轮总量噪声（`flush:done` ±5%）远大于 clone 影响量级（R12 已定量为总量的 0.22%）。**验证 clone 改动应看局部窗口或单测计数，不要用 20 轮总量。**
 4. **待归因**：`djournal:facts` 45.0→37.8MB、`djournal:read` 27.4→2.0MB 与 clone 改动无关（未触碰 durable），需 A/B 才能区分 SQLite 文档缓存 / 压实策略 / 后端配置；`djournal:encode` 出现 3876.7KB（L26 记录为 0），未归因。
@@ -347,7 +347,7 @@ cargo test -p agentscope-extensions-acp --features alloc-stats --test acp_live_m
 
 | 日期 | 内容 |
 |---|---|
-| 2026-12-03 | **catalog 索引化后首次 20 轮复测（§1.8）**：SQLite + P 帧 + `DIAG_TURNS=20`，20 轮全 `EndTurn`。`live` turn0 17.45→**1.07MB**、turn19 18.11→**1.73MB**，**每轮增量 +0.66MB 与基线一致**；`peak_live` 25.36→26.10MB。`acp:settle` **9276.3KB**、`checkpoint:payload` **5336.7KB** 与基线逐字节一致（测量装置稳定）。`djournal:facts` 45.0→37.8MB、`djournal:read` 27.4→2.0MB（待 A/B 归因，与 clone 改动无关）。clone 级清理在该口径不可测（`reasoning:provider` 152 vs 147KB/轮，噪声内）。 |
+| 2026-12-03 | **catalog 索引化后首次 20 轮复测（§1.8）**：SQLite + P 帧 + `DIAG_TURNS=20`，20 轮全 `EndTurn`。`live` turn0 17.45→**1.07MB**、turn19 18.11→**1.73MB**，**20 轮累计增量 +0.66MB 与基线一致**；`peak_live` 25.36→26.10MB。`acp:settle` **9276.3KB**、`checkpoint:payload` **5336.7KB** 与基线逐字节一致（测量装置稳定）。`djournal:facts` 45.0→37.8MB、`djournal:read` 27.4→2.0MB（待 A/B 归因，与 clone 改动无关）。clone 级清理在该口径不可测（`reasoning:provider` 152 vs 147KB/轮，噪声内）。 |
 | 2026-12-03 | **P 帧落地（L32 / R20）**：打开 `CHECKPOINT_PREFIX_FRAMES`；`checkpoint::decode_frame` + `execution_host::open` 走投影拼回 `message/*`；`reclaim_payloads` 保留最新 + 最近 full。真实会话 I 帧 279.8KB → P 帧 2.2KB（−99.2%）。新增 3 个用例（P 帧恢复、three_process 断言、payloads_to_keep 单测）。验证：core 614 / harness 764 / durable 99 lib / adapter 全绿 / acp lib 184 |
 | 2026-12-03 | **真实会话抽样修正 checkpoint 结论（§1.7 / R20）**：`durable.db`（569MB）中消息数 >50 的 17 个会话、41 个样本，I 帧平均 **279.8KB**、P 帧 **2.2KB**、context 占 **99.23%**；非 context 字段 1.6–4.8KB（`permission_context` 851B 为固定项）；转义膨胀 1.006–1.170。据此修正 R7 收益（~6%，非 +2–3MB/轮）、X8 依据；新增 R20（P 帧已实现、开关 `recorder.rs:84` 关闭、阻塞项是 `execution_host.rs:87-96` 的恢复路径）。 |
 | 2026-11-20 | **prune 保留幂等标记（L31）**：`compact::prune` 只删 `event:*`，不再删 `event-id:*`；被剪事件重放为 no-op，同 id 异内容仍 conflict；新增 `prune_tests::a_pruned_event_keeps_its_id_marker_so_a_replay_cannot_resurrect_it`。20 轮 ACP `jentries=357 < EVENT_RETENTION=1024`，未触发裁剪，基线不变；代价是每个已提交事件保留一个 digest 标记。验证：durable 78 lib + 20 targets / sqlite 5 / 契约 11 / acp lib 138 / fmt 干净 |

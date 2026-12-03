@@ -29,7 +29,7 @@ use agent_client_protocol::v1::schema::{
     SetSessionTitleRequest, SetSessionTitleResponse, StopReason, SystemPrompt, SystemPromptMode,
     TextContent, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
-use agent_client_protocol::{Agent, Client, ConnectTo, DynConnectTo, Stdio};
+use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo, DynConnectTo};
 
 use agentscope_core::model::Model;
 use agentscope_extensions_model::OpenAiChatModel;
@@ -1175,8 +1175,26 @@ impl AcpCodingAgent {
     }
 
     /// Assembles and runs the ACP agent over stdio until the connection closes.
+    ///
+    /// Deliberately not SDK's `Stdio`: that transport uses `blocking::Unblock::new(...)`, and
+    /// `Unblock` with `cap: None` preallocates an 8 MB in-memory pipe per direction
+    /// (`blocking`'s `pipe(8 * 1024 * 1024)`), which then stays resident for the whole process.
+    /// That single allocation is what lifts the served process from ~3 MB to ~12 MB commit
+    /// before any session exists. This path keeps the exact same `ByteStreams` line protocol
+    /// (SDK's non-debug `Stdio` branch is `ByteStreams::new(stdout, stdin)`) and only shrinks
+    /// the pipe capacity, so the wire format and EOF handling are unchanged.
+    ///
+    /// The capacity is a backpressure bound, not a message-size limit: `Unblock` fills the pipe
+    /// and parks until the reader drains it, so oversized messages are chunked rather than
+    /// rejected. 256 KB keeps that chunking negligible even for multi-megabyte base64 payloads
+    /// while still giving back ~7.75 MB of the 8 MB the SDK would reserve per direction.
     pub async fn run_stdio(self) -> agent_client_protocol::Result<()> {
-        self.run_with_transport(Stdio::new()).await
+        const PIPE_CAPACITY: usize = 256 * 1024;
+        let transport = ByteStreams::new(
+            blocking::Unblock::with_capacity(PIPE_CAPACITY, std::io::stdout()),
+            blocking::Unblock::with_capacity(PIPE_CAPACITY, std::io::stdin()),
+        );
+        self.run_with_transport(transport).await
     }
 
     /// Assembles the full ACP agent (all request handlers) and connects it to

@@ -13,6 +13,9 @@ categories.workspace = true
 
 [dependencies]
 base64.workspace = true
+# Direct dep (also pulled in by agent-client-protocol): `run_stdio` builds the stdio transport
+# with `Unblock::with_capacity` so the pipe is 256 KB instead of the 8 MB default.
+blocking = "1.6"
 agentscope-core = { workspace = true }
 agentscope-durable = { workspace = true, optional = true }
 agentscope-durable-adapter-agentscope = { workspace = true, optional = true }

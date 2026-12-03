@@ -298,6 +298,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.9",
  "base64 0.22.1",
+ "blocking",
  "chrono",
  "futures",
  "libmimalloc-sys",
