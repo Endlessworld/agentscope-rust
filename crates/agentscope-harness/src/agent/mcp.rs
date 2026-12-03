@@ -257,7 +257,7 @@ where
 /// Effective propagation for a tool is the logical AND of:
 /// this registration-level decision (fixed when the tool is bridged), the tool's own
 /// switch, and the connection-level switch read live on every call.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct McpMetaPropagationOptions {
     /// Client-wide default for every tool bridged from a server; `None` leaves the
     /// per-tool default (`true`).
@@ -265,6 +265,23 @@ pub struct McpMetaPropagationOptions {
     /// Per-tool overrides keyed by the remote tool name (before any prefix). A later
     /// entry for the same name overwrites the earlier one.
     pub tool_overrides: Vec<(String, bool)>,
+    /// Ordered result-metadata customizers, applied to every tool bridged by this
+    /// registration (Java `McpClientBuilder.resultCustomizers`).
+    ///
+    /// Empty by default: the server's raw `_meta` map stays hidden from the model-facing
+    /// result metadata unless a customizer copies the entries it wants to expose.
+    pub result_customizers:
+        Vec<std::sync::Arc<dyn crate::agent::mcp_content::McpToolResultCustomizer>>,
+}
+
+impl std::fmt::Debug for McpMetaPropagationOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpMetaPropagationOptions")
+            .field("propagate_meta", &self.propagate_meta)
+            .field("tool_overrides", &self.tool_overrides)
+            .field("result_customizers", &self.result_customizers.len())
+            .finish()
+    }
 }
 
 impl McpMetaPropagationOptions {
@@ -339,6 +356,7 @@ pub async fn try_bridge_mcp_tools_to_toolkit(
     options: &McpMetaPropagationOptions,
 ) -> Result<usize> {
     let client_ids = manager.connected_clients().await;
+    let result_customizers = options.result_customizers.clone();
     let mut registered = 0usize;
     let mut bridged_names: Vec<String> = Vec::new();
     for client_id in client_ids {
@@ -370,6 +388,10 @@ pub async fn try_bridge_mcp_tools_to_toolkit(
             let h_server = server.clone();
             let h_tool_name = tool_name;
             let h_manager = std::sync::Arc::clone(&manager);
+            // Model-facing name (with the prefix) and the connection's customizers, both
+            // captured so the result can carry `METADATA_MCP_RESULT_META`.
+            let h_registered_name = registered_name.clone();
+            let h_customizers = result_customizers.clone();
             let async_handler: Box<
                 dyn Fn(
                         &agentscope_core::tool::McpTool,
@@ -387,20 +409,48 @@ pub async fn try_bridge_mcp_tools_to_toolkit(
                 let manager = std::sync::Arc::clone(&h_manager);
                 let server = h_server.clone();
                 let tool_name = h_tool_name.clone();
+                // Captured by value: the `Fn` closure may run more than once.
+                let registered_name = h_registered_name.clone();
+                let customizers = h_customizers.clone();
                 Box::pin(async move {
                     // The connection-level switch is applied inside the manager
                     // (`call_tool_with_meta`), which reads it live on every call, so
                     // disabling a connection takes effect immediately for
                     // already-bridged tools. The per-tool decision is already ANDed in
                     // by `McpTool::call` via `with_propagate_meta`.
+                    let context_args = args.clone();
                     let raw = serde_json::Value::Object(args);
                     match manager
                         .call_tool_by_server_with_meta(&server, &tool_name, raw, meta)
                         .await
                     {
-                        Ok(value) => Ok(crate::agent::mcp_content::convert_call_tool_result_value(
-                            &tool_name, &value,
-                        )),
+                        Ok(value) => {
+                            let mut block =
+                                crate::agent::mcp_content::convert_call_tool_result_value(
+                                    &tool_name, &value,
+                                );
+                            // Customizer-produced metadata only; the server's raw `_meta`
+                            // stays hidden unless one asks for it (#4266/#4409).
+                            if !customizers.is_empty() {
+                                if let Ok(result) = serde_json::from_value::<
+                                    rust_mcp_sdk::schema::CallToolResult,
+                                >(value.clone())
+                                {
+                                    if let Some(metadata) =
+                                        crate::agent::mcp_content::customized_result_metadata(
+                                            &customizers,
+                                            &registered_name,
+                                            &tool_name,
+                                            &context_args,
+                                            &result,
+                                        )
+                                    {
+                                        block.metadata.extend(metadata);
+                                    }
+                                }
+                            }
+                            Ok(block)
+                        }
                         Err(e) => Err(e),
                     }
                 })

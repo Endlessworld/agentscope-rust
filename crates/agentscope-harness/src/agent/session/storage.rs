@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::agent::ThreadKey;
 use agentscope_core::journal::{
-    AtomicJournalStorage, StorageValue, ThreadJournal, ThreadJournalStore,
+    AtomicJournalStorage, Head, StorageValue, ThreadJournal, ThreadJournalStore,
 };
 use async_trait::async_trait;
 
@@ -413,6 +413,22 @@ impl WorkspaceThreadJournalStore {
         false
     }
 
+    /// Whether `prefix` carries a journal head this store cannot decode.
+    ///
+    /// A value that parses as a [`Head`] belongs to this store; one that does not was written
+    /// by someone else (another workspace, or a foreign format). Discovery skips those:
+    /// listing the directory would offer a session that opens as a fresh, empty journal
+    /// beside history nobody can read (#4310).
+    ///
+    /// Only a head that *is* readable and does not decode counts. A read failure is not
+    /// evidence of a foreign writer — a transient storage error must not hide a session.
+    async fn has_foreign_head(&self, storage: &WorkspaceJournalStorage, prefix: &str) -> bool {
+        match storage.read(&format!("{prefix}/head.json")).await {
+            Ok(Some(value)) => serde_json::from_slice::<Head>(&value.bytes).is_err(),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
     /// Collects the session keys directly under `user_path` into `keys`.
     async fn collect_sessions(
         &self,
@@ -423,6 +439,13 @@ impl WorkspaceThreadJournalStore {
         keys: &mut Vec<ThreadKey>,
     ) -> crate::Result<()> {
         for session_path in storage.list_dirs(user_path).await? {
+            if self.has_foreign_head(storage, &session_path).await {
+                tracing::warn!(
+                    path = %session_path,
+                    "skipping a journal directory whose head this store cannot decode (#4310)"
+                );
+                continue;
+            }
             let Some(session_id) = decode_component(session_path.rsplit('/').next().unwrap_or(""))
             else {
                 continue;
@@ -1126,6 +1149,42 @@ mod tests {
             .exists(&ctx, &format!("{}/head.json", key.storage_path()))
             .await
             .unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn discovery_skips_a_directory_written_by_someone_else() {
+        // #4310: a head this store cannot decode belongs to another writer. Listing it would
+        // offer a session that opens as a fresh, empty journal beside history nobody can
+        // read — or, worse, aborts recovery on a workspace it does not own.
+        let dir = temp_dir("foreign_head");
+        let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::new(dir.clone()));
+        let ctx = RuntimeContext::new().with_user_id("alice");
+        let ours = ThreadKey::new(Some("alice"), "agent", "ours").unwrap();
+        let foreign = ThreadKey::new(Some("alice"), "agent", "foreign").unwrap();
+        let store = WorkspaceThreadJournalStore::new(Arc::clone(&fs));
+
+        let log = store.open(&ours, &ctx).await.unwrap();
+        let writer = log
+            .acquire("run-1", std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        log.commit(&writer, "b1", 0, &[event(1, "run/start")])
+            .await
+            .unwrap();
+        log.release(&writer).await.unwrap();
+
+        // A readable head that is not a `Head` of this store (another workspace/version).
+        fs.write(
+            &ctx,
+            &format!("{}/head.json", foreign.storage_path()),
+            r#"{"formatVersion":"agentscope-java","seq":3}"#,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(store.list(&ctx).await.unwrap(), vec![ours]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

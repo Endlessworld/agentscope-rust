@@ -7,7 +7,7 @@
 //! tool call: a result the model can read is always produced.
 
 use agentscope_core::message::{
-    AudioBlock, Base64Source, ContentBlock, ImageBlock, Source, TextBlock, ToolResultBlock,
+    AudioBlock, Base64Source, ContentBlock, ImageBlock, JsonMap, Source, TextBlock, ToolResultBlock,
 };
 use rust_mcp_sdk::schema::{
     CallToolResult, ContentBlock as McpContentBlock, EmbeddedResource, EmbeddedResourceResource,
@@ -100,6 +100,76 @@ pub fn convert_call_tool_result_value(
     }
 }
 
+/// Result-block metadata key carrying the map produced by the connection's customizers.
+///
+/// Mirrors Java `McpTool.METADATA_MCP_RESULT_META`. The server's raw `_meta` is never copied
+/// here automatically: only what a customizer puts in the map reaches the result block's
+/// metadata (and, from there, the emitted `ToolResultEndEvent`).
+pub const METADATA_MCP_RESULT_META: &str = "io.agentscope/mcpResultMeta";
+
+/// Everything a [`McpToolResultCustomizer`] sees about one completed MCP tool call.
+pub struct McpToolResultContext<'a> {
+    /// Model-facing name of the tool, including any registration-time prefix.
+    pub tool_name: &'a str,
+    /// Name the MCP server exposes for the same tool.
+    pub remote_tool_name: &'a str,
+    /// Arguments that were actually sent to the server.
+    pub arguments: &'a JsonMap,
+    /// The result's raw `_meta` map, empty when the server sent none.
+    pub result_meta: &'a JsonMap,
+    /// The raw result, including when the server flagged it as an error.
+    pub result: &'a CallToolResult,
+}
+
+/// Hook shaping the metadata a completed MCP tool call exposes on its result block.
+///
+/// Mirrors Java `McpToolResultCustomizer`: customizers run in registration order, each seeing
+/// the map produced so far, so a later one can override or remove an earlier entry. Null values
+/// are dropped before the map is attached. Customizers must be lightweight; they run on the
+/// calling task for every completion, error results included.
+pub trait McpToolResultCustomizer: Send + Sync {
+    /// Adjusts the accumulated result metadata for one MCP tool call.
+    fn customize(&self, context: &McpToolResultContext<'_>, metadata: &mut JsonMap);
+}
+
+/// Runs `customizers` for one result and returns the block metadata to attach.
+///
+/// `None` when the connection registers none: the server's raw `_meta` deliberately stays
+/// hidden unless a customizer asks for it (Java parity).
+pub fn customized_result_metadata(
+    customizers: &[std::sync::Arc<dyn McpToolResultCustomizer>],
+    tool_name: &str,
+    remote_tool_name: &str,
+    arguments: &JsonMap,
+    result: &CallToolResult,
+) -> Option<JsonMap> {
+    if customizers.is_empty() {
+        return None;
+    }
+    let empty = JsonMap::new();
+    let context = McpToolResultContext {
+        tool_name,
+        remote_tool_name,
+        arguments,
+        result_meta: result.meta.as_ref().unwrap_or(&empty),
+        result,
+    };
+    let mut customized = JsonMap::new();
+    for customizer in customizers {
+        // Run against a copy so a customizer cannot leave a half-written map behind.
+        let mut candidate = customized.clone();
+        customizer.customize(&context, &mut candidate);
+        customized = candidate;
+    }
+    customized.retain(|_, value| !value.is_null());
+    let mut metadata = JsonMap::new();
+    metadata.insert(
+        METADATA_MCP_RESULT_META.to_string(),
+        serde_json::Value::Object(customized),
+    );
+    Some(metadata)
+}
+
 /// Renders one embedded resource: text keeps its body, media blobs become the matching
 /// block, everything else becomes a short description of what was omitted.
 fn embedded_resource_blocks(resource: &EmbeddedResource) -> Vec<ContentBlock> {
@@ -172,6 +242,57 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn customizers_shape_the_exposed_result_metadata() {
+        // #4266/#4409: only what a customizer copies reaches the result block; the server's
+        // raw `_meta` stays hidden, and no customizer means no metadata key at all.
+        struct TraceOnly;
+        impl McpToolResultCustomizer for TraceOnly {
+            fn customize(&self, context: &McpToolResultContext<'_>, metadata: &mut JsonMap) {
+                if let Some(trace) = context.result_meta.get("traceId") {
+                    metadata.insert("trace.id".to_string(), trace.clone());
+                }
+            }
+        }
+        // A later customizer sees the earlier map and can drop what it wrote.
+        struct DropSecret;
+        impl McpToolResultCustomizer for DropSecret {
+            fn customize(&self, _context: &McpToolResultContext<'_>, metadata: &mut JsonMap) {
+                metadata.insert("secret".to_string(), serde_json::Value::Null);
+            }
+        }
+
+        let result = result_from(serde_json::json!({
+            "content": [{ "type": "text", "text": "ok" }],
+            "_meta": { "traceId": "t-1", "secret": "hide" }
+        }));
+        let customizers: Vec<std::sync::Arc<dyn McpToolResultCustomizer>> = vec![
+            std::sync::Arc::new(TraceOnly),
+            std::sync::Arc::new(DropSecret),
+        ];
+        let metadata =
+            customized_result_metadata(&customizers, "srv__tool", "tool", &JsonMap::new(), &result)
+                .expect("a configured customizer always produces the key");
+        let exposed = metadata
+            .get(METADATA_MCP_RESULT_META)
+            .and_then(|value| value.as_object())
+            .expect("the map is attached under the Java-compatible key");
+        assert_eq!(exposed.get("trace.id"), Some(&serde_json::json!("t-1")));
+        assert!(
+            !exposed.contains_key("secret"),
+            "a null value is removed before the metadata is attached: {exposed:?}"
+        );
+        assert!(
+            !exposed.contains_key("traceId"),
+            "the raw `_meta` is not copied automatically: {exposed:?}"
+        );
+
+        // No customizer ⇒ the server's `_meta` never reaches the model-facing metadata.
+        assert!(
+            customized_result_metadata(&[], "tool", "tool", &JsonMap::new(), &result).is_none()
+        );
     }
 
     #[test]

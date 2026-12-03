@@ -199,10 +199,44 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// One projected file: its bytes and the permission bits it carries in the source tree.
+struct ProjectionFile {
+    content: Vec<u8>,
+    /// Unix permission bits. On a non-unix host the mode is [0o644](DEFAULT_FILE_MODE),
+    /// which keeps the archive byte-identical to what this code always produced there.
+    mode: u32,
+}
+
+/// Permission bits used when the host cannot report unix modes (and for new files).
+const DEFAULT_FILE_MODE: u32 = 0o644;
+
+/// Reads the unix permission bits of `path`, falling back to [`DEFAULT_FILE_MODE`].
+fn source_file_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o7777)
+            .unwrap_or(DEFAULT_FILE_MODE)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        DEFAULT_FILE_MODE
+    }
+}
+
+fn read_projection_file(path: &Path) -> Result<ProjectionFile> {
+    Ok(ProjectionFile {
+        content: std::fs::read(path).map_err(Error::Io)?,
+        mode: source_file_mode(path),
+    })
+}
+
 /// Projection result used at sandbox start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionPayload {
-    /// Deterministic hash over projected file paths and bytes.
+    /// Deterministic hash over projected file paths, modes and bytes.
     pub hash: String,
     /// Tar archive containing projected files.
     pub tar_bytes: Vec<u8>,
@@ -222,7 +256,7 @@ impl WorkspaceProjectionApplier {
             return Ok(None);
         }
 
-        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut files: BTreeMap<String, ProjectionFile> = BTreeMap::new();
         for entry in &projections {
             let source_root = entry.source_root.trim();
             if source_root.is_empty() {
@@ -238,10 +272,7 @@ impl WorkspaceProjectionApplier {
                     continue;
                 }
                 if resolved.is_file() {
-                    files.insert(
-                        normalize_path(root),
-                        std::fs::read(&resolved).map_err(Error::Io)?,
-                    );
+                    files.insert(normalize_path(root), read_projection_file(&resolved)?);
                 } else if resolved.is_dir() {
                     collect_dir_files(&source_root, &resolved, &mut files)?;
                 }
@@ -253,16 +284,19 @@ impl WorkspaceProjectionApplier {
         }
 
         let mut hasher = sha2::Sha256::new();
-        for (rel, content) in &files {
+        for (rel, file) in &files {
             hasher.update(rel.as_bytes());
             hasher.update([0u8]);
-            hasher.update(content);
+            // The mode is part of the projection: an executable helper that loses `+x` is a
+            // different payload than the same bytes without it.
+            hasher.update(file.mode.to_le_bytes());
+            hasher.update(&file.content);
         }
         let hash = hex_lower(&hasher.finalize());
 
         let mut tar_bytes = Vec::new();
-        for (rel, content) in &files {
-            append_ustar_file(&mut tar_bytes, rel, content);
+        for (rel, file) in &files {
+            append_ustar_file(&mut tar_bytes, rel, &file.content, file.mode);
         }
         // Two zero blocks terminate the archive.
         tar_bytes.extend_from_slice(&[0u8; 1024]);
@@ -291,7 +325,11 @@ fn collect_projection_entries(
     }
 }
 
-fn collect_dir_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+fn collect_dir_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, ProjectionFile>,
+) -> Result<()> {
     let entries = std::fs::read_dir(dir).map_err(Error::Io)?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -301,7 +339,7 @@ fn collect_dir_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>
             let rel = path.strip_prefix(root).unwrap_or(&path);
             out.insert(
                 normalize_path(&rel.to_string_lossy()),
-                std::fs::read(&path).map_err(Error::Io)?,
+                read_projection_file(&path)?,
             );
         }
     }
@@ -323,11 +361,11 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Appends a minimal ustar header + content for a regular file.
-fn append_ustar_file(out: &mut Vec<u8>, name: &str, content: &[u8]) {
+fn append_ustar_file(out: &mut Vec<u8>, name: &str, content: &[u8], mode: u32) {
     let mut header = [0u8; 512];
     let (prefix, base) = split_ustar_name(name);
     write_field(&mut header[0..100], base);
-    write_octal(&mut header[100..108], 0o644);
+    write_octal(&mut header[100..108], mode as u64);
     write_octal(&mut header[108..116], 0);
     write_octal(&mut header[116..124], 0);
     write_octal(&mut header[124..136], content.len() as u64);
@@ -422,7 +460,7 @@ mod tests {
 
         // Build an archive with an escaping entry.
         let mut archive = Vec::new();
-        append_ustar_file(&mut archive, "../escape.txt", b"evil");
+        append_ustar_file(&mut archive, "../escape.txt", b"evil", 0o644);
         archive.extend_from_slice(&[0u8; 1024]);
 
         let err = WorkspaceArchiveExtractor::extract_tar_bytes(&dir, &archive).unwrap_err();
@@ -437,13 +475,40 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut archive = Vec::new();
-        append_ustar_file(&mut archive, "sub/hello.txt", b"hello world");
+        append_ustar_file(&mut archive, "sub/hello.txt", b"hello world", 0o644);
         archive.extend_from_slice(&[0u8; 1024]);
 
         WorkspaceArchiveExtractor::extract_tar_bytes(&dir, &archive).unwrap();
         let content = std::fs::read_to_string(dir.join("sub/hello.txt")).unwrap();
         assert_eq!(content, "hello world");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projection_preserves_the_source_file_mode() {
+        // #4276: the projection used to write a fixed 0o644, so an executable helper arrived
+        // in the sandbox without `+x` and the workspace snapshot lost its permissions.
+        use std::os::unix::fs::PermissionsExt;
+        let src = std::env::temp_dir().join(format!("asr_proj_mode_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        let script = src.join("bin/run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let entry = WorkspaceProjectionEntry {
+            ephemeral: false,
+            source_root: src.to_string_lossy().to_string(),
+            include_roots: vec!["bin".to_string()],
+        };
+        let spec = LayoutSpec::new().entry("project", entry);
+        let payload = WorkspaceProjectionApplier::build(&spec).unwrap().unwrap();
+
+        // The ustar mode field is the 8-byte octal field at offset 100.
+        let mode = std::str::from_utf8(&payload.tar_bytes[100..107]).unwrap();
+        assert_eq!(mode, "0000755");
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     #[test]
