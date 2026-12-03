@@ -18,6 +18,7 @@ use crate::error::{DurableError, ErrorCode, Result};
 use crate::event_filter::EventStreamOptions;
 use crate::executor::{Executor, ExecutorRegistry};
 use crate::harness_adapter::{EventSink, HarnessAdapter, HarnessContext};
+use crate::job::{JobCommand, JobFilter, JobPage, JobView};
 use crate::now_millis;
 use crate::session_backend::SessionBackend;
 use crate::types::*;
@@ -660,6 +661,21 @@ impl DurableRuntime {
         Ok(())
     }
 
+    /// Requests cancellation of a job's child turn and answers the job as it now stands.
+    ///
+    /// Idempotent: the command identity is derived from the job, so a repeat is a replay of the
+    /// first request, and a cancel that arrives after the child turn settled answers the settled
+    /// job instead of an error.
+    ///
+    /// Only the durable intent is recorded here. A job's turn is executed by whichever worker
+    /// owns its child thread and observes the cancellation at its next boundary; claiming that
+    /// thread here would fence the worker actually running the job.
+    pub async fn cancel_job(&self, session: &SessionKey, job_id: &str) -> Result<JobView> {
+        self.backend
+            .command_job(session, JobCommand::cancel(job_id)?)
+            .await
+    }
+
     /// Best-effort external cancellation: the durable intent is already recorded, so nothing
     /// here may fail the command. An executor that cannot cancel answers `UNKNOWN`.
     async fn cancel_effects(&self, thread: &ThreadKey, turn_id: &str) {
@@ -866,6 +882,22 @@ impl DurableRuntime {
         limit: usize,
     ) -> Result<TurnPage> {
         self.backend.turns(thread, cursor, limit).await
+    }
+
+    /// One delegated child turn, addressed by the id its delegation record carries.
+    pub async fn job(&self, session: &SessionKey, job_id: &str) -> Result<JobView> {
+        self.backend.job(session, job_id).await
+    }
+
+    /// The session's jobs, filtered and paged in delegation record order.
+    pub async fn list_jobs(
+        &self,
+        session: &SessionKey,
+        filter: &JobFilter,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<JobPage> {
+        self.backend.jobs(session, filter, cursor, limit).await
     }
 
     pub async fn history(

@@ -6,6 +6,7 @@
 //! could disagree with them.
 
 use super::*;
+use crate::job::JobAction;
 
 /// How many delegation records one scan reads before it looks at them.
 const SCAN: usize = 100;
@@ -80,14 +81,14 @@ pub(super) fn command(
     command: JobCommand,
 ) -> Result<JobView> {
     command.validate()?;
-    let job = job(store, session, &command.job_id)?;
+    let current = job(store, session, &command.job_id)?;
     match command.action {
         JobAction::Cancel => {
             turn::control(
                 store,
-                &job.child.thread,
+                &current.child.thread,
                 ControlCommand {
-                    turn_id: job.child.turn_id.clone(),
+                    turn_id: current.child.turn_id.clone(),
                     request_id: command.request_id,
                     kind: ControlKind::Cancel,
                     target: None,
@@ -132,7 +133,10 @@ fn view(job_id: &str, link: &DelegationLink, turn: &TurnData) -> Result<JobView>
 fn updated_at(turn: &TurnData) -> i64 {
     let mut latest = turn.admitted_at;
     for run in turn.runs.values() {
-        latest = latest.max(run.ended_at.unwrap_or(run.started_at.unwrap_or(run.prepared_at)));
+        latest = latest.max(
+            run.ended_at
+                .unwrap_or(run.started_at.unwrap_or(run.prepared_at)),
+        );
     }
     for step in turn.steps.values() {
         latest = latest.max(step.ended_at.unwrap_or(step.started_at));

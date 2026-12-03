@@ -8,6 +8,7 @@ pub(crate) mod branch;
 pub(crate) mod commit;
 pub(crate) mod compact;
 pub(crate) mod identity;
+pub(crate) mod job;
 pub mod local;
 pub(crate) mod model;
 pub(crate) mod query;
@@ -25,6 +26,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::event_filter::EventStreamOptions;
+use crate::job::{JobCommand, JobFilter, JobPage, JobView};
 use crate::session_backend::{BackendCapabilities, SessionBackend};
 use crate::store::memory::InMemoryStore;
 use crate::store::{RecordStore, Txn};
@@ -975,6 +977,24 @@ impl SessionBackend for TxnBackend {
         target: DelegationTarget,
     ) -> Result<DelegationView> {
         branch::delegate(self.store.as_ref(), lease, execution_id, request_id, target)
+    }
+
+    async fn job(&self, session: &SessionKey, job_id: &str) -> Result<JobView> {
+        job::job(self.store.as_ref(), session, job_id)
+    }
+
+    async fn jobs(
+        &self,
+        session: &SessionKey,
+        filter: &JobFilter,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<JobPage> {
+        job::jobs(self.store.as_ref(), session, filter, cursor, limit)
+    }
+
+    async fn command_job(&self, session: &SessionKey, command: JobCommand) -> Result<JobView> {
+        job::command(self.store.as_ref(), session, command)
     }
 
     async fn restore(&self, restoration: Restoration) -> Result<ThreadView> {

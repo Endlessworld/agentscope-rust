@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::event_filter::EventStreamOptions;
+use crate::job::{JobCommand, JobFilter, JobPage, JobView};
+use crate::session_push::SessionEventPush;
 use crate::types::*;
 use crate::wakeups::Wakeups;
 use crate::{DurableError, Result};
@@ -49,6 +51,15 @@ pub trait SessionBackend: Send + Sync {
     /// A host that subscribes is told a thread may have work as soon as a commit or an
     /// admission lands; a backend with no channel keeps the host on its interval scan.
     fn wakeups(&self) -> Option<Arc<dyn Wakeups>> {
+        None
+    }
+
+    /// The push channel this backend publishes committed events to, if it has one.
+    ///
+    /// A reader that subscribes is told a session's log moved as soon as a commit lands; what it
+    /// then renders is the page it reads from its own cursor, so a backend with no channel keeps
+    /// the reader on its polling interval and answers the same events.
+    fn session_event_push(&self) -> Option<Arc<dyn SessionEventPush>> {
         None
     }
 
@@ -256,6 +267,34 @@ pub trait SessionBackend: Send + Sync {
         Err(DurableError::unavailable(
             "backend cannot record delegations",
         ))
+    }
+
+    /// One delegated child turn, addressed by the id its delegation record carries.
+    ///
+    /// The default answers `UNAVAILABLE`: a backend that cannot read delegation records cannot
+    /// tell a job from an unknown id, and answering "missing" would be a guess about data it
+    /// never stored.
+    async fn job(&self, _session: &SessionKey, _job_id: &str) -> Result<JobView> {
+        Err(DurableError::unavailable("backend cannot report jobs"))
+    }
+
+    /// The jobs of one session, filtered and paged.
+    ///
+    /// A job lives inside a session — the delegation record and the child turn are both written
+    /// in that scope — so a listing is always scoped to one.
+    async fn jobs(
+        &self,
+        _session: &SessionKey,
+        _filter: &JobFilter,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<JobPage> {
+        Err(DurableError::unavailable("backend cannot report jobs"))
+    }
+
+    /// Applies one command to a job and answers the job as it now stands.
+    async fn command_job(&self, _session: &SessionKey, _command: JobCommand) -> Result<JobView> {
+        Err(DurableError::unavailable("backend cannot command jobs"))
     }
 
     /// Installs a settled baseline prepared by a native adapter into an existing idle thread.

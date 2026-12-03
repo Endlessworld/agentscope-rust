@@ -15,11 +15,13 @@ pub mod event_filter;
 pub mod execution_store;
 pub mod executor;
 pub mod harness_adapter;
+pub mod job;
 mod json;
 pub mod preview;
 pub mod runtime;
 pub mod session;
 pub mod session_backend;
+pub mod session_push;
 pub mod store;
 pub mod tool_binding;
 pub mod traffic;
@@ -35,10 +37,14 @@ pub use execution_store::{
 };
 pub use executor::{Executor, ExecutorCapabilities, ExecutorRegistry, DEFAULT_EXECUTOR};
 pub use harness_adapter::{AdapterCapabilities, EventSink, HarnessAdapter, HarnessContext};
+pub use job::{JobAction, JobCommand, JobFilter, JobPage, JobView};
 pub use preview::{emit_preview, Preview, PreviewSink};
 pub use runtime::{DurableRuntime, TickOutcome};
 pub use session::DurableSession;
 pub use session_backend::{BackendCapabilities, SessionBackend};
+pub use session_push::{
+    CommittedLog, LocalSessionEventPush, SessionEventPush, SessionEventWatch, DEFAULT_PUSH_CAPACITY,
+};
 pub use tool_binding::{MapCatalog, ToolBinding, ToolCatalog};
 pub use types::*;
 pub use wakeups::{LocalWakeups, SubscriptionId, Wakeup, WakeupReason, WakeupSink, Wakeups};

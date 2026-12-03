@@ -134,9 +134,14 @@ pub(crate) fn restore_part(request_id: &str) -> String {
     format!("restore:{}", hash(request_id))
 }
 
+/// The part prefix every delegation record shares; the rest of the key is the job id.
+pub(crate) fn delegation_prefix() -> String {
+    "delegation:".to_string()
+}
+
 /// The lineage one registered delegation produced, keyed by its request id.
 pub(crate) fn delegation_part(request_id: &str) -> String {
-    format!("delegation:{}", hash(request_id))
+    format!("{}{}", delegation_prefix(), hash(request_id))
 }
 
 /// Root record of one session.
