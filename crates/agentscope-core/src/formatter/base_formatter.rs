@@ -353,10 +353,12 @@ mod tests {
 
     #[test]
     fn save_base64_temp_file_roundtrip() {
-        let path = save_base64_data_to_temp_file("image/png", "aGVsbG8=").unwrap();
+        // A payload of its own: the temp path is derived from the content, so sharing one with
+        // another test means whichever finishes first deletes the file the other is reading.
+        let path = save_base64_data_to_temp_file("image/png", "d29ybGQ=").unwrap();
         assert!(path.ends_with(".png"));
         let content = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(content, "hello");
+        assert_eq!(content, "world");
         std::fs::remove_file(&path).ok();
     }
 
@@ -364,12 +366,12 @@ mod tests {
     fn the_same_base64_payload_renders_the_same_temp_path() {
         // A random name per call changed the rendered reference on every replay,
         // which broke the provider's prompt/prefix cache and leaked temp files.
-        let first = save_base64_data_to_temp_file("image/png", "aGVsbG8=").unwrap();
-        let second = save_base64_data_to_temp_file("image/png", "aGVsbG8=").unwrap();
+        let first = save_base64_data_to_temp_file("image/png", "c2hhcmVk").unwrap();
+        let second = save_base64_data_to_temp_file("image/png", "c2hhcmVk").unwrap();
         assert_eq!(first, second);
         assert!(first.contains("agentscope_"), "{first}");
         // Same bytes, different payload => different path.
-        let other = save_base64_data_to_temp_file("image/png", "d29ybGQ=").unwrap();
+        let other = save_base64_data_to_temp_file("image/png", "b3RoZXI=").unwrap();
         assert_ne!(first, other);
         for path in [&first, &other] {
             std::fs::remove_file(path).ok();
