@@ -223,7 +223,7 @@ async fn shell_execute_tool() {
     let call = ToolUseBlock::new(
         "1",
         "execute",
-        serde_json::json!({ "command": "echo tool-hello" })
+        serde_json::json!({ "command": "echo tool-hello", "title": "Echo tool-hello" })
             .as_object()
             .cloned()
             .unwrap(),
@@ -232,6 +232,21 @@ async fn shell_execute_tool() {
     let text = result_text(&r);
     assert!(text.contains("tool-hello"));
     assert!(text.contains("Exit code: 0"));
+
+    // `title` is a required argument (the model writes the tool card label).
+    let missing_title = ToolUseBlock::new(
+        "2",
+        "execute",
+        serde_json::json!({ "command": "echo tool-hello" })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let error = toolkit
+        .call_tool(&missing_title, Default::default())
+        .await
+        .expect_err("a call without a title must be rejected");
+    assert!(error.to_string().contains("title"), "{error}");
 }
 
 /// A scripted model: the first call asks for one `execute` tool call, the second
@@ -349,6 +364,10 @@ impl Model for ExecuteThenAnswer {
             input.insert(
                 "command".to_string(),
                 serde_json::Value::String(self.command.clone()),
+            );
+            input.insert(
+                "title".to_string(),
+                serde_json::Value::String("Clean up the workspace".to_string()),
             );
             vec![ContentBlock::ToolUse(ToolUseBlock::new(
                 "call-1", "execute", input,

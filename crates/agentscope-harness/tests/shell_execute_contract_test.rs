@@ -234,7 +234,7 @@ async fn latency_probe() {
     let call = ToolUseBlock::new(
         "latency-tool",
         "execute",
-        tool_args(serde_json::json!({"command": "echo 3"})),
+        tool_args(serde_json::json!({"command": "echo 3", "title": "Warm echo"})),
     );
     let mut tool_samples = Vec::new();
     for _ in 0..20 {

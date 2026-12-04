@@ -83,6 +83,41 @@ pub(crate) fn human_title(name: &str) -> String {
     }
 }
 
+/// Longest model-provided tool title forwarded to clients.
+///
+/// Tools may take an optional `title` argument (a short human-readable label the
+/// model writes for the UI, e.g. "Run workspace tests"); longer values are
+/// truncated so a chatty model cannot blow up the client's card header.
+const MAX_TOOL_TITLE_CHARS: usize = 40;
+
+/// Short title the model generated for this call (`{"title": "..."}`), if any.
+fn model_title(raw_input: Option<&serde_json::Value>) -> Option<String> {
+    let title = raw_input?.get("title")?.as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    if title.chars().count() <= MAX_TOOL_TITLE_CHARS {
+        return Some(title.to_string());
+    }
+    let mut out: String = title.chars().take(MAX_TOOL_TITLE_CHARS - 1).collect();
+    out.push('…');
+    Some(out)
+}
+
+/// Title for a tool call: the model's short title when the arguments carry one,
+/// else the humanized tool name (e.g. `read_file` → "Read File").
+pub(crate) fn tool_title(name: &str, raw_input: Option<&serde_json::Value>) -> String {
+    model_title(raw_input).unwrap_or_else(|| human_title(name))
+}
+
+/// `tool_title` for arguments accumulated as a (possibly partial) JSON string.
+fn title_from_json_str(name: &str, raw_input: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw_input) {
+        Ok(v) => tool_title(name, Some(&v)),
+        Err(_) => human_title(name),
+    }
+}
+
 /// Builds the ID-addressed `SessionUpdate::CompactionUpdate` for a completed
 /// context compaction (capability-gated on `session.compaction`).
 ///
@@ -523,7 +558,8 @@ pub fn tool_call_start(
     kind: ToolKind,
     raw_input: Option<serde_json::Value>,
 ) -> SessionNotification {
-    let mut tc = ToolCall::new(id, human_title(&name))
+    let title = tool_title(&name, raw_input.as_ref());
+    let mut tc = ToolCall::new(id, title)
         .name(name)
         .kind(kind)
         .status(ToolCallStatus::Pending);
@@ -558,7 +594,7 @@ pub(crate) fn tool_call_update_for_permission(
     raw_input: Option<serde_json::Value>,
 ) -> ToolCallUpdate {
     let mut fields = ToolCallUpdateFields::new()
-        .title(human_title(name))
+        .title(tool_title(name, raw_input.as_ref()))
         .kind(tool_kind_for(name))
         .status(ToolCallStatus::Pending)
         .raw_input(raw_input.clone());
@@ -575,7 +611,7 @@ pub(crate) fn tool_call_update_for_permission(
 /// streams `raw_input` plus the `locations` derived from it.
 fn input_fields(name: &str, raw_input: &str) -> ToolCallUpdateFields {
     ToolCallUpdateFields::new()
-        .title(human_title(name))
+        .title(title_from_json_str(name, raw_input))
         .kind(tool_kind_for(name))
         .raw_input(json_value_from(raw_input.to_string()))
         .locations(non_empty(locations_from(raw_input)))
@@ -596,7 +632,7 @@ fn result_fields(
     let mut content = content_from(raw_output);
     content.extend(diffs_from(metadata));
     ToolCallUpdateFields::new()
-        .title(human_title(name))
+        .title(title_from_json_str(name, raw_input))
         .kind(tool_kind_for(name))
         .status(status)
         .raw_input(json_value_from(raw_input.to_string()))
@@ -1419,6 +1455,32 @@ mod tests {
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_model_provided_title_wins_over_the_tool_name() {
+        let with_title =
+            serde_json::json!({"command": "cargo test", "title": "  Run workspace tests  "});
+        assert_eq!(
+            tool_title("execute", Some(&with_title)),
+            "Run workspace tests"
+        );
+        // No title argument (older calls, read_file, ...) keeps the humanized name.
+        let without = serde_json::json!({"command": "cargo test"});
+        assert_eq!(tool_title("execute", Some(&without)), "Execute");
+        assert_eq!(tool_title("read_file", None), "Read File");
+        // A partial delta is not JSON yet, so the title falls back until the
+        // complete arguments arrive in the terminal update.
+        assert_eq!(title_from_json_str("execute", "{\"title\":\"ca"), "Execute");
+        assert_eq!(
+            title_from_json_str("execute", "{\"title\":\"Build\"}"),
+            "Build"
+        );
+        // Over-long titles are truncated to keep the card header readable.
+        let long = serde_json::json!({"title": "x".repeat(80)});
+        let truncated = tool_title("execute", Some(&long));
+        assert_eq!(truncated.chars().count(), MAX_TOOL_TITLE_CHARS);
+        assert!(truncated.ends_with('…'));
     }
 
     #[test]
