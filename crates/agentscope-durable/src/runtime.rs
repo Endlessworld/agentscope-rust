@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -56,6 +57,8 @@ impl TickOutcome {
         match status {
             TurnStatus::Succeeded | TurnStatus::Failed => Self::Settled,
             TurnStatus::Cancelled => Self::Cancelled,
+            // The queued turn ended without running; nothing is left to run for it.
+            TurnStatus::Converted => Self::Settled,
             TurnStatus::Waiting => Self::Waiting,
             TurnStatus::Paused | TurnStatus::Pausing => Self::Paused,
             // Still runnable (or a cancellation is in flight); the next tick picks it up.
@@ -89,6 +92,32 @@ enum Recovery {
 }
 
 /// Drives durable turns one step at a time against a [`SessionBackend`].
+/// One turn that a session-wide cancellation accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelTarget {
+    pub thread_id: String,
+    pub turn_id: String,
+    /// The status the turn held when the command was accepted.
+    pub status: TurnStatus,
+}
+
+/// The aggregate answer of [`DurableRuntime::cancel_active_turns`].
+///
+/// A repeated `request_id` answers the first sweep: the turns it cancelled are terminal by then,
+/// so a fresh scan could no longer name them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTurnCancellation {
+    pub request_id: String,
+    /// The thread the sweep was narrowed to, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// When the sweep was accepted, in milliseconds since the epoch.
+    pub accepted_at: i64,
+    pub targets: Vec<CancelTarget>,
+}
+
 pub struct DurableRuntime {
     backend: Arc<dyn SessionBackend>,
     owner: String,
@@ -96,6 +125,8 @@ pub struct DurableRuntime {
     executors: Arc<ExecutorRegistry>,
     adapters: Arc<HashMap<String, Arc<dyn HarnessAdapter>>>,
     events: Arc<Mutex<Option<EventSink>>>,
+    /// Answers of finished session-wide cancellations, by `<session>:<requestId>`.
+    cancellations: Arc<Mutex<HashMap<String, ActiveTurnCancellation>>>,
 }
 
 /// A clone shares the sink, the adapters and the executor registry: a host that moves a runtime
@@ -109,6 +140,7 @@ impl Clone for DurableRuntime {
             executors: Arc::clone(&self.executors),
             adapters: Arc::clone(&self.adapters),
             events: Arc::clone(&self.events),
+            cancellations: Arc::clone(&self.cancellations),
         }
     }
 }
@@ -122,6 +154,7 @@ impl DurableRuntime {
             executors: Arc::new(ExecutorRegistry::new(Arc::new(UnconfiguredExecutor))),
             adapters: Arc::new(HashMap::new()),
             events: Arc::new(Mutex::new(None)),
+            cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -873,6 +906,145 @@ impl DurableRuntime {
                 },
             )
             .await?;
+        Ok(())
+    }
+
+    /// Rewrites the input of a turn no worker has started yet.
+    ///
+    /// The revision is the *input* revision, not the turn revision: a host that read the input
+    /// must not overwrite an edit it has not seen.
+    pub async fn edit_queued_input(
+        &self,
+        thread: &ThreadKey,
+        request_id: &str,
+        turn_id: &str,
+        expected_input_revision: u64,
+        input: Value,
+    ) -> Result<CommandReceipt> {
+        self.backend
+            .control(
+                thread,
+                ControlCommand {
+                    turn_id: turn_id.to_string(),
+                    request_id: request_id.to_string(),
+                    kind: ControlKind::EditQueued,
+                    target: None,
+                    value: input,
+                    expected_revision: expected_input_revision,
+                },
+            )
+            .await
+    }
+
+    /// Moves a queued turn's input onto the active turn as a steer and ends the source turn.
+    ///
+    /// The target must be the active turn: a steer is folded in before the target's next
+    /// reasoning boundary, which only a turn a worker is executing reaches.
+    pub async fn convert_queued_to_steer(
+        &self,
+        thread: &ThreadKey,
+        request_id: &str,
+        source_turn_id: &str,
+        target_turn_id: &str,
+        expected_input_revision: u64,
+    ) -> Result<CommandReceipt> {
+        self.backend
+            .control(
+                thread,
+                ControlCommand {
+                    turn_id: source_turn_id.to_string(),
+                    request_id: request_id.to_string(),
+                    kind: ControlKind::SteerQueued,
+                    target: Some(target_turn_id.to_string()),
+                    value: Value::Null,
+                    expected_revision: expected_input_revision,
+                },
+            )
+            .await
+    }
+
+    /// Cancels every non-terminal turn of a session's threads.
+    ///
+    /// `scope` narrows the sweep to one thread id; `None` sweeps every thread the session owns.
+    /// Queued turns are included: leaving one behind would start it after the sweep. The same
+    /// `request_id` answers the first sweep, because the turns it cancelled are terminal by then
+    /// and a second scan could not name them again.
+    pub async fn cancel_active_turns(
+        &self,
+        session: &SessionKey,
+        request_id: &str,
+        scope: Option<&str>,
+    ) -> Result<ActiveTurnCancellation> {
+        let cache_key = format!("{}:{}", session.storage_key(), request_id);
+        if let Some(recorded) = self
+            .cancellations
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned())
+        {
+            return Ok(recorded);
+        }
+        let mut targets = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .backend
+                .threads(session, cursor.as_deref(), SESSION_FORK_PAGE)
+                .await?;
+            for thread in &page.items {
+                let thread_key = thread.definition.key.clone();
+                if scope.is_some_and(|wanted| wanted != thread_key.thread_id) {
+                    continue;
+                }
+                self.cancel_thread_turns(&thread_key, request_id, &mut targets)
+                    .await?;
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let recorded = ActiveTurnCancellation {
+            request_id: request_id.to_string(),
+            scope: scope.map(str::to_string),
+            accepted_at: now_millis(),
+            targets,
+        };
+        if let Ok(mut cache) = self.cancellations.lock() {
+            cache.insert(cache_key, recorded.clone());
+        }
+        Ok(recorded)
+    }
+
+    /// Walks one thread's turns and cancels each unfinished one.
+    async fn cancel_thread_turns(
+        &self,
+        thread: &ThreadKey,
+        request_id: &str,
+        targets: &mut Vec<CancelTarget>,
+    ) -> Result<()> {
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .backend
+                .turns(thread, cursor.as_deref(), SESSION_FORK_PAGE)
+                .await?;
+            for turn in page.items.iter().filter(|turn| !turn.status.terminal()) {
+                // One sweep id still has to name each command it issues; the derived identity is
+                // stable, so a retried sweep replays the recorded receipt instead of duplicating.
+                let command_id = format!("{request_id}:{}", turn.turn_id);
+                self.cancel(thread, &turn.turn_id, &command_id).await?;
+                targets.push(CancelTarget {
+                    thread_id: thread.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    status: turn.status,
+                });
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
         Ok(())
     }
 

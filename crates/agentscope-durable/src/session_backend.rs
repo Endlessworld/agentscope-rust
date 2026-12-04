@@ -175,6 +175,28 @@ pub trait SessionBackend: Send + Sync {
 
     // ---- tools ----
     async fn execution(&self, thread: &ThreadKey, execution_id: &str) -> Result<ToolExecution>;
+
+    /// One page of the bytes an accepted execution produced.
+    ///
+    /// `offset` counts bytes from the start of the output, not characters, and a page never
+    /// carries more than the backend's own cap, so a reader concatenates the pages it asked for
+    /// in order. `turn_id` scopes the read the way the contract's request does: an execution id
+    /// is unique within a session, so the turn is what says which of its records is meant.
+    ///
+    /// The default answers `UNAVAILABLE`: a backend that keeps no tool output must not answer an
+    /// empty page, because an empty page is indistinguishable from an output that ended exactly
+    /// at `offset`.
+    async fn tool_output(
+        &self,
+        _thread: &ThreadKey,
+        _turn_id: &str,
+        _execution_id: &str,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<OutputPage> {
+        Err(DurableError::unavailable("backend keeps no tool output"))
+    }
+
     async fn begin_dispatch(&self, lease: &Lease, execution_id: &str) -> Result<ToolExecution>;
     async fn accept_result(
         &self,

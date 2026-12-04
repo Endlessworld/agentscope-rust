@@ -141,6 +141,7 @@ version = "0.2.0"
 dependencies = [
  "agentscope-durable-sqlite",
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "jsonschema",
  "libc",

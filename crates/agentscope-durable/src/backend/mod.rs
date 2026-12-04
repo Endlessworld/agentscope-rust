@@ -906,6 +906,24 @@ impl SessionBackend for TxnBackend {
         tools::execution(self.store.as_ref(), thread, execution_id)
     }
 
+    async fn tool_output(
+        &self,
+        thread: &ThreadKey,
+        turn_id: &str,
+        execution_id: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<OutputPage> {
+        tools::tool_output(
+            self.store.as_ref(),
+            thread,
+            turn_id,
+            execution_id,
+            offset,
+            len,
+        )
+    }
+
     async fn begin_dispatch(&self, lease: &Lease, execution_id: &str) -> Result<ToolExecution> {
         tools::begin_dispatch(self.store.as_ref(), lease, execution_id)
     }

@@ -18,6 +18,9 @@ async-trait.workspace = true
 futures.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+# A tool-output page carries bytes on the wire, so the base64 encoding is the same one the
+# contract's `outputPage` definition is written against.
+base64.workspace = true
 # The `durable.v1` contract is validated against the schema document Java ships, so this
 # crate needs the same validator core already uses (no remote `$ref` resolution).
 jsonschema.workspace = true

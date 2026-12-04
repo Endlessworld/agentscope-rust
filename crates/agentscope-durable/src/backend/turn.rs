@@ -215,8 +215,83 @@ pub(super) fn control(
         // Set when this control makes the turn terminal: the settled prefix then has one more
         // candidate at its head, and the record is written by this same transaction.
         let mut settles = false;
+        // Set by the queued-input commands so the receipt can name what moved.
+        let mut source_turn_id: Option<String> = None;
+        let mut input_revision: Option<u64> = None;
         let now = txn.now();
         match command.kind {
+            // Queued-input commands address a turn no worker has started yet. Once a claim is
+            // held the input is being executed, and rewriting it would desynchronise the request
+            // the caller was promised.
+            ControlKind::EditQueued => {
+                require_unstarted(&turn, "Editing queued input")?;
+                // These two commands carry the *input* revision, not the turn revision.
+                if turn.input_revision != command.expected_revision {
+                    return Err(DurableError::conflict("Input revision changed"));
+                }
+                turn.input = command.value.clone();
+                turn.input_revision += 1;
+                turn.revision += 1;
+                source_turn_id = Some(turn.turn_id.clone());
+                input_revision = Some(turn.input_revision);
+                append_event(
+                    txn,
+                    &mut state,
+                    thread_key,
+                    &turn.turn_id,
+                    None,
+                    None,
+                    &format!("turn.input_edit.{}", command.request_id),
+                    "turn.input_edited",
+                    json!({ "inputRevision": turn.input_revision }),
+                )?;
+            }
+            ControlKind::SteerQueued => {
+                require_unstarted(&turn, "Moving a queued input")?;
+                if turn.input_revision != command.expected_revision {
+                    return Err(DurableError::conflict("Input revision changed"));
+                }
+                let target_id = command.target.clone().unwrap_or_default();
+                json::text(&target_id, "target turnId")?;
+                if target_id == turn.turn_id {
+                    return Err(DurableError::conflict(
+                        "A Turn cannot be steered with its own input",
+                    ));
+                }
+                // Only the active turn can absorb the input: a steer is folded in at the next
+                // reasoning boundary of the turn a worker is executing.
+                let mut target = current_turn(txn, &thread)?
+                    .filter(|current| current.turn_id == target_id)
+                    .ok_or_else(|| DurableError::conflict("Target Turn is not the active Turn"))?;
+                if target.status.terminal() {
+                    return Err(DurableError::conflict("Target Turn is terminal"));
+                }
+                let signal = Signal::new(
+                    command.request_id.clone(),
+                    "input:steer",
+                    turn.input.clone(),
+                )?;
+                accept_signal(txn, &mut state, thread_key, &mut target, signal)?;
+                save_turn(txn, &target)?;
+                // The source never runs: its input lives on as the target's steer.
+                turn.status = TurnStatus::Converted;
+                turn.next_attempt_at = 0;
+                turn.revision += 1;
+                settles = true;
+                source_turn_id = Some(turn.turn_id.clone());
+                input_revision = Some(turn.input_revision);
+                append_event(
+                    txn,
+                    &mut state,
+                    thread_key,
+                    &turn.turn_id,
+                    None,
+                    None,
+                    &format!("turn.convert.{}", command.request_id),
+                    "turn.converted",
+                    json!({ "targetTurnId": target_id }),
+                )?;
+            }
             // Input adjustment is only meaningful for the turn a worker is executing: it is
             // folded in before the next reasoning boundary of *that* turn.
             ControlKind::Steer | ControlKind::Inject => {
@@ -368,6 +443,8 @@ pub(super) fn control(
             operation: format!("{:?}", command.kind).to_uppercase(),
             status: status.to_string(),
             cursor: Some(cursor_of(&state, state.sequence)),
+            source_turn_id,
+            input_revision,
         };
         store_json(txn, &command_part(&identity), &CommandRecord { digest })?;
         store_json(txn, &control_receipt_part(&command.request_id), &receipt)?;
@@ -387,6 +464,16 @@ pub(super) fn control(
 fn expect_revision(turn: &TurnData, expected: u64) -> Result<()> {
     if turn.revision != expected {
         return Err(DurableError::conflict("Revision changed"));
+    }
+    Ok(())
+}
+
+/// Rejects a command that only makes sense before a worker claims the turn.
+fn require_unstarted(turn: &TurnData, what: &str) -> Result<()> {
+    if turn.status != TurnStatus::Queued || turn.epoch != 0 {
+        return Err(DurableError::conflict(format!(
+            "{what} requires an unstarted Turn"
+        )));
     }
     Ok(())
 }

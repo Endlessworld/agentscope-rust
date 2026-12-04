@@ -349,6 +349,12 @@ pub(crate) struct TurnData {
     pub next_attempt_at: i64,
     #[serde(default)]
     pub input: Value,
+    /// How many times the input was edited while the turn was still queued.
+    ///
+    /// `serde(default)` keeps every scope written before queued edits existed readable: such a
+    /// turn has never been edited, which is what it truthfully has.
+    #[serde(default)]
+    pub input_revision: u64,
     pub admitted_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<DelegationParent>,
@@ -404,6 +410,7 @@ impl TurnData {
             failed_epoch: None,
             next_attempt_at: now,
             input,
+            input_revision: 0,
             admitted_at: now,
             parent: None,
             last_run_id: None,

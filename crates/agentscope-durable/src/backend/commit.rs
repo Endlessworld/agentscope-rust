@@ -205,6 +205,8 @@ fn status_event(status: TurnStatus) -> &'static str {
         TurnStatus::Cancelling | TurnStatus::Cancelled => "turn.cancelled",
         TurnStatus::Succeeded => "turn.succeeded",
         TurnStatus::Failed => "turn.failed",
+        // The queued turn never ran; its input moved to the active turn as a steer.
+        TurnStatus::Converted => "turn.converted",
     }
 }
 

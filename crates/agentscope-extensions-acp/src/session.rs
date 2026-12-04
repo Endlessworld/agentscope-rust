@@ -947,6 +947,9 @@ pub(crate) fn turn_status_name(status: TurnStatus) -> &'static str {
         TurnStatus::Waiting => "waiting",
         TurnStatus::Queued => "queued",
         TurnStatus::Running | TurnStatus::Cancelling => "running",
+        // The turn never ran: its input moved onto the active turn. From the client's point of
+        // view it ended without a result, which is what `cancelled` means here.
+        TurnStatus::Converted => "cancelled",
     }
 }
 
@@ -967,6 +970,8 @@ pub(crate) fn queued_status_name(status: TurnStatus) -> &'static str {
         TurnStatus::Succeeded => "completed",
         TurnStatus::Failed => "failed",
         TurnStatus::Cancelled => "cancelled",
+        // A converted turn is gone from the queue: it never ran and will not run.
+        TurnStatus::Converted => "cancelled",
     }
 }
 

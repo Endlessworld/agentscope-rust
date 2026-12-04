@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::error::{DurableError, Result};
 use crate::event_filter::EventStreamOptions;
 use crate::harness_adapter::{settle_turn, EventSink};
-use crate::runtime::{DurableRuntime, TickOutcome};
+use crate::runtime::{ActiveTurnCancellation, DurableRuntime, TickOutcome};
 use crate::session_backend::SessionBackend;
 use crate::types::{
     CommandReceipt, EventPage, HistoryPage, Interaction, Lease, ModelCallPage, Signal, ThreadKey,
@@ -150,6 +150,55 @@ impl DurableSession {
     ) -> Result<CommandReceipt> {
         self.runtime
             .inject(&self.thread, turn_id, request_id, text)
+            .await
+    }
+
+    /// Rewrites the input of a turn no worker has started yet.
+    pub async fn edit_queued_input(
+        &self,
+        request_id: &str,
+        turn_id: &str,
+        expected_input_revision: u64,
+        input: Value,
+    ) -> Result<CommandReceipt> {
+        self.runtime
+            .edit_queued_input(
+                &self.thread,
+                request_id,
+                turn_id,
+                expected_input_revision,
+                input,
+            )
+            .await
+    }
+
+    /// Moves a queued turn's input onto the active turn as a steer.
+    pub async fn convert_queued_to_steer(
+        &self,
+        request_id: &str,
+        source_turn_id: &str,
+        target_turn_id: &str,
+        expected_input_revision: u64,
+    ) -> Result<CommandReceipt> {
+        self.runtime
+            .convert_queued_to_steer(
+                &self.thread,
+                request_id,
+                source_turn_id,
+                target_turn_id,
+                expected_input_revision,
+            )
+            .await
+    }
+
+    /// Cancels every non-terminal turn of this session, or of `scope` alone when it is set.
+    pub async fn cancel_active_turns(
+        &self,
+        request_id: &str,
+        scope: Option<&str>,
+    ) -> Result<ActiveTurnCancellation> {
+        self.runtime
+            .cancel_active_turns(&self.thread.session, request_id, scope)
             .await
     }
 

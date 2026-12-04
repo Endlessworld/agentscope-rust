@@ -342,6 +342,7 @@ pub struct OutputPage {
     pub data: String,
     pub size: u64,
     pub terminal: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Required by the contract and nullable there, so a page without a hole still writes `null`.
+    #[serde(default)]
     pub gap: Option<String>,
 }

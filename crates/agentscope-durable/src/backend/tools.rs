@@ -1,8 +1,13 @@
 //! Run/step facts and tool execution records.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde_json::json;
 
 use super::*;
+
+/// Longest slice one tool-output page carries, however much the caller asks for.
+pub(super) const MAX_TOOL_OUTPUT_PAGE: usize = 64 * 1024;
 
 pub(super) fn prepare_run(
     store: &dyn RecordStore,
@@ -204,6 +209,76 @@ pub(super) fn execution(
             .map(ToolData::view)
             .ok_or_else(|| DurableError::not_found("Execution does not exist"))
     })
+}
+
+/// Reads one page of the bytes an accepted execution produced.
+///
+/// The record keeps the result, not the provider's raw stream: a string result is its own text,
+/// any other result is its compact JSON encoding, and `offset` counts those bytes (never
+/// characters) so concatenating pages in order reproduces the output exactly. `offset` past the
+/// end is `INVALID` rather than an empty page — a reader must not mistake the stream's end for a
+/// hole it opened by skipping ahead. `offset == size` answers the honest empty page that says the
+/// read is over.
+///
+/// `gap` stays `None`: nothing ever prunes an execution record, so a page can never be missing
+/// from the middle of a live stream.
+pub(super) fn tool_output(
+    store: &dyn RecordStore,
+    thread: &ThreadKey,
+    turn_id: &str,
+    execution_id: &str,
+    offset: u64,
+    len: usize,
+) -> Result<OutputPage> {
+    with_session(store, &thread.session, |txn| {
+        let (owner, turn, _) = find_tool(txn, execution_id)?;
+        if owner.definition.key != *thread {
+            return Err(DurableError::not_found(
+                "Execution belongs to another thread",
+            ));
+        }
+        if turn.turn_id != turn_id {
+            return Err(DurableError::not_found(
+                "Execution does not belong to this turn",
+            ));
+        }
+        let tool = turn
+            .tools
+            .get(execution_id)
+            .ok_or_else(|| DurableError::not_found("Execution does not exist"))?;
+        let bytes = output_bytes(tool.result.as_ref())?;
+        let size = bytes.len() as u64;
+        if offset > size {
+            return Err(DurableError::invalid(
+                "Offset does not identify an output page",
+            ));
+        }
+        let end = offset
+            .saturating_add(len.clamp(1, MAX_TOOL_OUTPUT_PAGE) as u64)
+            .min(size);
+        Ok(OutputPage {
+            offset,
+            next_offset: end,
+            data: STANDARD.encode(&bytes[offset as usize..end as usize]),
+            size,
+            // The contract makes a terminal page end exactly at `size`, so a partially read
+            // page of a settled execution is not terminal.
+            terminal: end == size
+                && tool
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result.state.concluded()),
+            gap: None,
+        })
+    })
+}
+
+fn output_bytes(result: Option<&ExecutionResult>) -> Result<Vec<u8>> {
+    match result.map(|result| &result.result) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(text)) => Ok(text.clone().into_bytes()),
+        Some(other) => Ok(serde_json::to_vec(other)?),
+    }
 }
 
 pub(super) fn begin_dispatch(

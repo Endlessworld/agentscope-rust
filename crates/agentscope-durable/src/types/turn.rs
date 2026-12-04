@@ -19,11 +19,16 @@ pub enum TurnStatus {
     Succeeded,
     Failed,
     Cancelled,
+    /// A queued turn whose input was moved to the active turn as a steer.
+    Converted,
 }
 
 impl TurnStatus {
     pub fn terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Converted
+        )
     }
 }
 
@@ -256,6 +261,10 @@ impl Signal {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ControlKind {
     Steer,
+    /// Moves an unstarted turn's input to the active turn as a steer.
+    SteerQueued,
+    /// Replaces an unstarted turn's input at its current input revision.
+    EditQueued,
     Inject,
     Withdraw,
     Cancel,
@@ -288,7 +297,19 @@ pub struct CommandReceipt {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// The unstarted turn a queued command moved, when it moved one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn_id: Option<String>,
+    /// The source turn's input revision after the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_revision: Option<u64>,
 }
+
+/// What one `cancelActiveTurns` stopped, in queue order.
+///
+/// Defined next to [`DurableRuntime::cancel_active_turns`](crate::runtime::DurableRuntime::cancel_active_turns)
+/// because the sweep and its answer are one operation; re-exported from the crate root.
+pub use crate::runtime::{ActiveTurnCancellation, CancelTarget};
 
 /// Moves a committed checkpoint into another thread; the target must be idle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
