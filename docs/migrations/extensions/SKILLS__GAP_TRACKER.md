@@ -1,7 +1,7 @@
 # SKILLS 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **SKILLS** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-skills\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-skills\`
 > **Java 子模块**：skill-git-repository, skill-mysql-repository, skill-postgresql-repository
 > **Rust 目标**：`crates/agentscope-extensions-skills/`（波次 C）
 
@@ -18,9 +18,9 @@
 | Java 规模（2026-10-22 静态实测） | 主代码 **3529 物理行 / 3197 非空行**；测试 **3432 物理行 / 2813 非空行**（原记「~3177 / ~2813」是**非空行口径**，与实测一致，非「偏低」，见 history/SKILLS__MIGRATION_HISTORY.md） |
 | Java 类数（静态实测） | 主代码 3 文件 / 3 顶层类 + 6 嵌套类 = **9 个类型**；测试 3 文件 / 12 个嵌套测试类 / **192 个 `@Test`**（git 23 + mysql 61 + pg 108） |
 | Rust crate | `crates/agentscope-extensions-skills` |
-| Rust 规模（2026-10-28 实测） | 8 个 `.rs` / **5304 物理行** / **93 个 `#[test]`**（git 35 / mysql 26 / postgresql 18 / repository 4 / sql 5 / util 5；0 个 `#[tokio::test]`、0 doc-test）；依赖收敛到 5 个（见 history/SKILLS__MIGRATION_HISTORY.md） |
+| Rust 规模（2026-12-04 第二轮静态计数，未运行 cargo） | `src/` **12 个 `.rs` / 8098 物理行（7410 非空行）**，`tests/` 2 个 feature 门控集成目标 / 303 物理行（274 非空行）；`rg -c '#\[(tokio::)?test\]'` 逐文件求和 **168**（`src` 166：`git` 49 / `mysql` 36 / `postgresql` 27 / `sql` 11 / `util` 10 / `driver/{mod,mysql,pg_tls,postgres}` 8+6+4+7 / `repository` 8；`tests/` 2）。旧记 166 漏计两个集成目标；历史实测 138/150/154/146 passed 见 §4.1 |
 | 迁移波次 | C |
-| 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 125 passed / 0 failed（默认 + 双驱动）/ 123（`postgres-driver`）/ 118（`mysql-driver`））—— §3.2 的 P1-01~P1-11 与 P2 全部关闭（P2-01 落为 trait 方法、P2-09 保留 `Result`、P0-01 归 jdbc crate 且已落地），P1-09 测试覆盖已收口。历史见 history/SKILLS__MIGRATION_HISTORY.md。**2026-10-31 round-1**：新增 10 条离线用例（driver 3 / repository 1 / git 3 / postgresql 3），计数待主智能体重测。**2026-10-31 round-2**：关闭 `SKILLS-04`（git 同步单飞 + `clone_count` 观测）、`SKILLS-05`（开场围栏尾随空白）、`SKILLS-07`（MySQL 资源单批写入 + 行数校验），并修 `SyncBridge` drop 期 tokio panic（`Option<Runtime>` + `shutdown_background`）；实测 128（默认）/ 138（`postgres-driver`）/ 133（`mysql-driver`）passed，0 failed。**2026-11-01 round-4**：关闭 `SKILLS-08`（`skill_content` 只存正文 + 资源表排除 `SKILL.md`）、`SKILLS-09`（真库集成测试，`AGENTSCOPE_TEST_PG_URL` / `AGENTSCOPE_TEST_MYSQL_URL` 门控）、`SKILLS-11`（`HarnessAgentBuilder::skill_repository` 真实装配路径用例）；`SKILLS-01` 复核确认；`SKILLS-03` 阻塞（需根 `[workspace.dependencies]` 加 rustls feature）。**2026-11-01 round-5**：关闭 `SKILLS-03`（驱动 TLS：新增完全 opt-in 的 `postgres-tls` / `mysql-tls` feature，**未改根 `Cargo.toml`**，TLS 依赖在本 crate 直接按具体版本声明）。实测 **138（默认）/ 150（`postgres-driver`）/ 154（`postgres-driver,postgres-tls`）/ 146（`mysql-driver`）/ 146（`mysql-driver,mysql-tls`）**passed，0 failed；P1 全清零。
+| 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 125 passed / 0 failed（默认 + 双驱动）/ 123（`postgres-driver`）/ 118（`mysql-driver`））—— §3.2 的 P1-01~P1-11 与 P2 全部关闭（P2-01 落为 trait 方法、P2-09 保留 `Result`、P0-01 归 jdbc crate 且已落地），P1-09 测试覆盖已收口。历史见 history/SKILLS__MIGRATION_HISTORY.md。**2026-10-31 round-1**：新增 10 条离线用例（driver 3 / repository 1 / git 3 / postgresql 3），计数待主智能体重测。**2026-10-31 round-2**：关闭 `SKILLS-04`（git 同步单飞 + `clone_count` 观测）、`SKILLS-05`（开场围栏尾随空白）、`SKILLS-07`（MySQL 资源单批写入 + 行数校验），并修 `SyncBridge` drop 期 tokio panic（`Option<Runtime>` + `shutdown_background`）；实测 128（默认）/ 138（`postgres-driver`）/ 133（`mysql-driver`）passed，0 failed。**2026-11-01 round-4**：关闭 `SKILLS-08`（`skill_content` 只存正文 + 资源表排除 `SKILL.md`）、`SKILLS-09`（真库集成测试，`AGENTSCOPE_TEST_PG_URL` / `AGENTSCOPE_TEST_MYSQL_URL` 门控）、`SKILLS-11`（`HarnessAgentBuilder::skill_repository` 真实装配路径用例）；`SKILLS-01` 复核确认；`SKILLS-03` 阻塞（需根 `[workspace.dependencies]` 加 rustls feature）。**2026-11-01 round-5**：关闭 `SKILLS-03`（驱动 TLS：新增完全 opt-in 的 `postgres-tls` / `mysql-tls` feature，**未改根 `Cargo.toml`**，TLS 依赖在本 crate 直接按具体版本声明）。实测 **138（默认）/ 150（`postgres-driver`）/ 154（`postgres-driver,postgres-tls`）/ 146（`mysql-driver`）/ 146（`mysql-driver,mysql-tls`）**passed，0 failed；P1 全清零。**2026-12-04 静态复核**：`src/` 12 文件 / 7410 行 / 166 个测试属性（非实测 passed）；`rg 'SKILLS-(0[1-9]|1\d)' ` 的 11 条（SKILLS-01…SKILLS-11）均已落地并有代码证据（`driver/mod.rs` SyncBridge、`postgresql.rs::verify_schema_exists`、`driver/pg_tls.rs`、`git.rs::sync_lock`、`git.rs::split_frontmatter`、`mysql.rs::insert_resources` 批处理、`util::skill_body`、`tests/*_integration.rs`、`git.rs::check_git_available`、`repository.rs` 装配用例）；Java `agentscope-extensions-skills` 在 2026-11-21 之后无新提交。
 
 > 执行记录见 [history/SKILLS__MIGRATION_HISTORY.md](./history/SKILLS__MIGRATION_HISTORY.md)。
 
@@ -117,6 +117,8 @@
 - 唯一需补的衔接点：`RepoBackedSkillRepository` 应覆写 `skill_dir`（P1-08），否则 harness 的 `load_skill_through_path` 对非文件系统仓库无效。**2026-10-26 已完成**：trait 新增 `skill_dir`，git 透出真实目录，SQL 后端由适配器落盘缓存（见 history/SKILLS__MIGRATION_HISTORY.md）。
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
+
+> **2026-12-04 第二轮复核补录**：Java 侧 `agentscope-extensions-skills` 在 `a4306d63d` / `5154934f1` 等新提交中无改动；SKILLS-01…11 均已关闭并有代码证据（§3.5.1 / §1 当前状态行）。静态计数更新为 168，无新增缺口。
 
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-skills` 三子模块 + core 侧 `skill/repository/AgentSkillRepository.java`、`skill/util/{SkillUtil,MarkdownSkillParser,SkillFileSystemHelper}.java` 消费面）；Rust 工作树 HEAD `d7f5218`，crate 内 `git status` 干净。
 > 本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**；历史 `P0-01 / P1-xx / P2-xx` 编号不再复用。

@@ -1,7 +1,7 @@
 # JUDGE 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **JUDGE** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-judge\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-judge\`
 > **Java 子模块**：`agentscope-extensions-jev`（68 类）、`agentscope-extensions-openai-decisions`（8 类）
 > **Rust 目标**：`crates/agentscope-extensions-judge/`
 > **建立缘由**：本模块此前**未在 rollup 与 `EXTENSIONS_MIGRATION_PLAN.md` 登记**；2026-10-22 经 §4.5 裁定 4 **纳入迁移范围**。本文件为首次建立（静态复核基线，未编译验证）。
@@ -19,7 +19,7 @@
 | Java 子模块 | `jev`（System One 判定框架，68 类）、`openai-decisions`（OpenAI 决策 API 客户端，8 类） |
 | Java 规模（实测 2026-10-22，非空行） | 主代码 **12469**（jev 11674 + openai-decisions 795）/ 测试 **4035**（15 文件 / **140 个 `@Test`**） |
 | Rust crate | `crates/agentscope-extensions-judge` |
-| Rust 规模（2026-11-01 重测：`src` **66** 个文件 / **32461** 行 / **426** 个测试；另 `tests/runtime_integration.rs` 1 文件 / 430 行 / 5 个集成用例；`#[ignore]` 共 **0** 个） | **2026-11-01 实测 426 passed / 0 failed**（Round 2 新增 4 例）+ 5 个集成用例全绿 |
+| Rust 规模（2026-12-04 第二轮静态复核：`src` **68** 个 `.rs` / **32,951** 行 / **427** 个测试属性；另 `tests/runtime_integration.rs` 1 文件 / 5 个集成用例；`#[ignore]` **0**；静态计数 `rg -c '#\[(tokio::)?test\]'`，未跑 cargo；旧记 66/32461/426 已过时） | **2026-11-01 实测 426 passed / 0 failed**（Round 2 新增 4 例）+ 5 个集成用例全绿 |
 | 是否注册 workspace | **是**（`Cargo.toml` 的 `crates/agentscope-extensions-judge`） |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 392 passed / 0 failed，另 5 个集成用例）—— jev 语义（中间件 hook / @Tool / `StoreJevContextArchive` / `JevPhaseRouting` / `JevResponseMiddleware` / `JevCodeReviewer` 六阶段驱动 / `JevStageRouter` / supervision 结果分类 / `JevGuardrail::screen` / `JevConfirmedCalls`）与 openai-decisions（三个中间件 + `DecisionSupport`）均已迁移；`browser` 子包与 **JEV** `example` 子包为「已完成（设计决定，不迁移）」（见 history/JUDGE__MIGRATION_HISTORY.md 已拆分订正：openai-decisions 的 `example/` **不是**示例，已按其真实运行时语义迁移） |
 
@@ -48,6 +48,10 @@
 
 > `Cargo.toml` 依赖：`serde` / `serde_json` / `thiserror` / `async-trait` / `tokio` / **`reqwest`（workspace 0.13）** / `futures`（runner 的 `buffered` 顺序并发）/ `sha2`（`FileJevContextArchive` 的 SHA-256 内容寻址）；均走 workspace。`reqwest` 只经 `http::JudgeHttpTransport` seam 触达，单测全离线。`agentscope-core` / `agentscope-harness` 自 **2026-10-30** 起以 path 依赖声明（仅 `jev::runtime` 使用：`BaseStore` 归档、`Tool`、`Middleware`，见 history/JUDGE__MIGRATION_HISTORY.md）；其余模块仍只用本地缝。
 >
+> **静态复核（2026-12-04 第二轮）**：`src` **68** 个 `.rs` / **32,951** 行 / **427** 个 `#[test]`+`#[tokio::test]` 属性 / `#[ignore]` **0**；`tests/runtime_integration.rs` **5** 例（与 §1 的 426 实测差值 1，属静态属性计数与运行时用例计数口径差异，无新增缺口）。符号抽检均在：`src/jev/runtime/selection.rs:365/718/1056`（三中间件）、`runtime/tools.rs:492 register_jev_tools`（§3.5.2 记 :496，行号漂移）、`src/jev/confirm_guard.rs:63`、`src/jev/screening.rs:34`、`src/jev/execution.rs:159 Observer`、`src/jev/application/stage_router.rs:31/55/84`。
+>
+> **Java 新提交（2026-11-17，`5a7e8e533fe5fc047e153235bfdf952498`）**：`JevClient.Builder.endpointPath(String)` 新增（空白拒绝、前导 `/` 归一、base URL 已含路径不重复）。Rust 已对齐：`src/jev/client.rs:49/273/315`（字段/builder/校验）、`src/jev/mod.rs:148/174`（URL 拼接与 `normalize_endpoint_path`，沿用逐字文案 `endpointPath must not be blank`）；用例 `jev::client::tests::endpoint_path_matches_java_normalization`、`jev::mod::tests::system_one_url_matches_java_normalization`。Java 侧 Spring Boot `agentscope.jev.endpoint-path` 属性属 Java 框架专属，Rust 无对应适配层，不迁（见 JUDGE-X11）。
+>
 > 执行记录见 [history/JUDGE__MIGRATION_HISTORY.md](./history/JUDGE__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
@@ -58,11 +62,11 @@
 |---|---|---|---|---|
 | `<root>`（Answer/Question/Choice/Score/SystemOne/JevClient 等） | 18 | 1451 | `jev/dto.rs`、`jev/mod.rs`、`jev/client.rs`、**`jev/judge.rs`（`JevJudge`，2026-10-28 补）**（+ `http.rs` seam） | **已完成** |
 | `application`（Planner/Selector/Context/CustomerSupport/DraftPipeline/MemoryGate/Rag/StageRouter/Supervisor/TeamPlanner） | 10 | 950 | `jev/application/{selector,planners,draft_pipeline,stage_router}.rs` | **基本完成**（9 完整 + `JevStageRouter` 骨架） |
-| `browser`（Navigator/ReadTool/Session/PlaywrightSession） | 4 | 1056 | 无 | **设计决定（不迁移）**（2026-10-29 确认；**待汇总方最终确认**）——依据：引入 Playwright 浏览器自动化运行时（Node 驱动 + 真实浏览器）与「纯 Rust 离线可测 crate」定位冲突；保留 trait 扩展点由宿主实现 |
+| `browser`（Navigator/ReadTool/Session/PlaywrightSession） | 4 | 1056 | 无 | **设计决定（不迁移）**（2026-10-29 确认；2026-10-31 汇总方已正式化，见 §4.3.1 JUDGE-D01；旧记「待汇总方最终确认」作废）——依据：引入 Playwright 浏览器自动化运行时（Node 驱动 + 真实浏览器）与「纯 Rust 离线可测 crate」定位冲突；保留 trait 扩展点由宿主实现 |
 | `context`（CompactionTranscript/FileJevContextArchive/JevContextArchive/JevContextCompactor/StoreJevContextArchive） | 5 | 903 | `jev/context/**` | **基本完成**（4 完整 + `StoreJevContextArchive` 骨架） |
 | `evaluation`（Evaluator/JevEvaluationRunner/JevEvaluator 等） | 12 | 1828 | `jev/evaluation/**` | **基本完成**（11 完整 + 中间件 `onAgent/onModelCall` 骨架，`TraceCapture` 已全量） |
 | `evidence` | 3 | 744 | `jev/evidence/**` | **基本完成**（2 完整 + `JevEvidenceTool` 投影已迁、`@Tool` 注册待 seam） |
-| `example`（**仅 JEV**） | 4 | 1130 | 无 | **设计决定（不迁移）**（2026-10-29 确认；**待汇总方最终确认**）——依据：示例代码非运行链路，且依赖 harness 中间件装配点（`JevModelRouterMiddleware` 等），与主干解耦。**openai-decisions 的 `example/` 不在此列**，已迁（见 history/JUDGE__MIGRATION_HISTORY.md） |
+| `example`（**仅 JEV**） | 4 | 1130 | 无 | **设计决定（不迁移）**（2026-10-29 确认；2026-10-31 汇总方已正式化，见 §4.3.1/§3.3；旧记「待汇总方最终确认」作废）——依据：示例代码非运行链路，且依赖 harness 中间件装配点（`JevModelRouterMiddleware` 等），与主干解耦；其中三个中间件的运行时语义已按 JUDGE-01 裁迁入 `jev::runtime::selection`，不影响本设计决定。**openai-decisions 的 `example/` 不在此列**，已迁（见 history/JUDGE__MIGRATION_HISTORY.md） |
 | `integration` | 3 | 607 | `jev/integration/**` | **基本完成**（`JevKnowledge` 完整；工具/中间件为投影 + 骨架） |
 | `review` | 4 | 1332 | `jev/review.rs` + `jev/code_review.rs` | **基本完成**（`ReviewRegions`/`JevReviewInput` 完整；`JevCodeReviewer` 定义层 + 驱动骨架、`JevCodeReviewTool` 骨架） |
 | `routing` | 2 | 818 | `jev/routing/**` | **基本完成**（`JevRouteCatalog` 完整；`JevPhaseRouting` 纯 helper + 骨架） |
@@ -227,7 +231,8 @@
 | JUDGE-X07 | 静态工具类 → 模块函数 | `src/jev/routing/catalog.rs` 把 Java `JevRouteCatalog` 的静态成员摊平为 `Quota`/`Effort`/`Price`/`Candidate`/`Route`/`Snapshot` 类型 + `excluded()`/`effort()` 自由函数 | Java `JevRouteCatalog` 是纯静态工具类（`public static String excluded(...)`），无实例状态 | Rust 无静态方法宿主：自由函数 + 类型更符合 module 组织，调用点（`src/jev/routing/phase_routing.rs` 的 `excluded`/`effort` 引用）可 `use` 到最小集合；语义与签名一一对应 |
 | JUDGE-X08 | 工具注册 | 显式 `register_jev_tools(&Toolkit, JevToolConfig)`（`src/jev/runtime/tools.rs:496`），按 `JevToolConfig` 的 `with_evidence/with_knowledge/with_code_review` 选择性装配 | Java `JevEvidenceTool`/`JevKnowledgeTool`/`JevCodeReviewTool` 以注解式 `@Tool` 方法暴露，由框架扫描注册 | harness/core 无注解扫描机制，显式注册表更可测（`register_jev_tools_wires_every_configured_tool` 断言装配结果）；未注册的工具不会静默出现 |
 | JUDGE-X09 | 分层边界 | 一个 crate 两顶层模块：`jev`（纯逻辑 + 子包）+ `openai_decisions`；**仅** `jev::runtime` 依赖 `agentscope-core`/`agentscope-harness`（见 `Cargo.toml` 注释与 `src/jev/runtime/mod.rs` 模块文档） | Java 中 DTO/纯逻辑与 `MiddlewareBase`/`Tool` 实现混在同一包（如 `jev/example/` 直接 `implements MiddlewareBase`） | 纯逻辑层零框架依赖 ⇒ 392 个单测可离线秒级运行，宿主绑定集中在一处；副作用：Java 的 `example/` 包在本 crate 无对应目录，其运行时代码被拆到 `jev::runtime` 与 `openai_decisions::middleware`（JEV 三中间件已入 `jev::runtime::selection`，见 `JUDGE-01`） |
-| JUDGE-X10 | `JevStageRouter` 的阶段传递 | `src/jev/application/stage_router.rs:39 Phase{name,goal}` + `:55 JevStageRouter::resolve` 直接走 `JevPhaseRouting` 的 `EXPLICIT_PHASE` 分支 | Java `JevStageRouter.begin` 先 `ctx.put("jev.stage", stage)` 再 `router.onAgent(..., Flux.empty())`，随后两个 hook 全部委托 `JevModelRouterMiddleware` | 显式传递 `Phase` 比隐式 context key 更难误用（未知阶段 fail-closed 为 `EXPLICIT_TARGET_UNAVAILABLE`）；等价于 Java 的「配置了 `JevPhaseRouting` 的 advanced 模式」，legacy 模式差异见 `JUDGE-01` |
+| JUDGE-X10 | `JevStageRouter` 的阶段传递 | `src/jev/application/stage_router.rs:39 Phase{name,goal}` + `:84 JevStageRouter::resolve` 直接走 `JevPhaseRouting` 的 `EXPLICIT_PHASE` 分支（旧记 `:55` 为结构体行，2026-12-04 第二轮更正） | Java `JevStageRouter.begin` 先 `ctx.put("jev.stage", stage)` 再 `router.onAgent(..., Flux.empty())`，随后两个 hook 全部委托 `JevModelRouterMiddleware` | 显式传递 `Phase` 比隐式 context key 更难误用（未知阶段 fail-closed 为 `EXPLICIT_TARGET_UNAVAILABLE`）；等价于 Java 的「配置了 `JevPhaseRouting` 的 advanced 模式」，legacy 模式差异见 `JUDGE-01` |
+| JUDGE-X11 | `JevClient.endpointPath` 与 Spring Boot 属性 | `src/jev/client.rs:49 endpoint_path`、`:273 builder.endpoint_path`、`:315 normalize_endpoint_path`；`src/jev/mod.rs:148 system_one_url_with_path` / `:174 normalize_endpoint_path`；逐字文案 `endpointPath must not be blank` | Java `5a7e8e533` 新增 `JevClient.Builder.endpointPath(String)` + Spring Boot `agentscope.jev.endpoint-path` 属性 + `JevAutoConfiguration` 接线 | 请求 URL 层已对齐（含 base URL 尾路径去重、`/v1`+`/v1/...` 合并）；Spring Boot starter 是 Java 框架注入层，Rust 用 builder 显式配置即可，不引入同义的属性注入机制（与 JUDGE-X07 的「静态工具 → 模块函数」同类） |
 
 ## 5. 执行约定（所有会话必须遵守）
 

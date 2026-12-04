@@ -12,8 +12,8 @@ AgentScope 的**原生异步 Rust 实现**。以 `agentscope-core`（智能体�
   rust-mcp-sdk · axum · rusqlite
 - **规模**：40 个 crate（1 个门面 `agentscope-rs` + 1 个过程宏 + 2 个骨架 + 10 个 durable 运行时 +
   26 个 extensions），另加 1 个 `xtask` 构建工具；线性依赖，无循环
-- **进度**：`docs/MIGRATION_GAP_TRACKER.md`、`docs/extensions/EXTENSIONS_GAP_TRACKER.md`、
-  `docs/ACP_AGENT__GAP_TRACKER.md`、`docs/DURABLE_INFORMATION_MODEL_TRACKER.md`
+- **进度**：`docs/migrations/MIGRATION_GAP_TRACKER.md`、`docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md`、
+  `docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`、`docs/rust/durable/DURABLE_INFORMATION_MODEL_TRACKER.md`
   （各模块另有独立 tracker，为单一事实来源）
 
 ## 核心能力
@@ -23,7 +23,7 @@ AgentScope 的**原生异步 Rust 实现**。以 `agentscope-core`（智能体�
 - ReAct 循环、流式事件（32 种 `AgentEvent`）、结构化输出、串行门与优雅关闭
 - run 级控制（`AgentRun` / `RunControl`）、中断恢复与 pending tool 修复
 - 双轨会话：`SessionLogStore`（journal）+ 事件日志，可换后端（本地 / SQLite / BaseStore）；
-  0.2.0 起事件与头部格式为 **v2**（0.1.x 会话不可读，见 `docs/MIGRATION_0.2.0.md`）
+  0.2.0 起事件与头部格式为 **v2**（0.1.x 会话不可读，见 `docs/rust/release-0.2.0/MIGRATION_0.2.0.md`）
 - 可恢复执行：durable 运行时提供跨进程租约、崩溃原子结算、多宿主围栏（FileStore / SQLite / Postgres）
 
 **模型层**
@@ -165,7 +165,7 @@ agentscope-rust/
   `extensions-*`，适配层（`-adapter-agentscope` / `-jdbc` / `-sqlite` …）按需组合。
 - **`agentscope-extensions-*`**：一般依赖 `core`（多数还需要 `harness` 的 `BaseStore` /
   `Sandbox` / `SkillRepository` 等 trait），少数依赖其它扩展（如 `mysql` → `jdbc`、`nacos` → `a2a-*`）。
-  确需新增跨模块引用时，先在 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` 记「跨模块需求」并获裁定。
+  确需新增跨模块引用时，先在 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` 记「跨模块需求」并获裁定。
 - **`agentscope-harness`**：装配层，不反向依赖任何 `extensions-*`（`extensions-model` 除外）或 durable crate。
 - **禁止循环引用**：依赖图必须保持 DAG；出现循环时把公共抽象下沉到 core。
 
@@ -182,7 +182,7 @@ agentscope-harness = "0.2.0"
 ```
 
 > `0.2.0` 是**硬切换**版本：会话格式升到 v2、`session` → `journal` / `thread` 全量重命名、
-> 删除 `AgentSession` / `SessionAnswer` / `controlplane`。升级前先读 [`docs/MIGRATION_0.2.0.md`](docs/MIGRATION_0.2.0.md)。
+> 删除 `AgentSession` / `SessionAnswer` / `controlplane`。升级前先读 [`docs/rust/release-0.2.0/MIGRATION_0.2.0.md`](docs/rust/release-0.2.0/MIGRATION_0.2.0.md)。
 
 ### 从源码构建
 
@@ -309,7 +309,7 @@ cargo xtask acp upx sqlite --profile embedded    # UPX 打包 + 完整性校验�
 
 - 默认 feature `rusqlite` + `durable`：前者启用工作区 SQLite 索引，后者提供默认的 durable turn 驱动；
   `lite` 关闭 rusqlite，`--no-default-features` 才会连 durable 一起关掉
-- `embedded` profile：`opt-level="z"` + fat LTO + `strip`（详见 `docs/EMBEDDED_SIZE.md`）
+- `embedded` profile：`opt-level="z"` + fat LTO + `strip`（详见 `docs/rust/embedded-size/EMBEDDED_SIZE.md`）
 
 > 若编译报 `os error 112`（磁盘空间不足），先清 `target/debug/incremental` 与 `target/debug/deps/*.pdb` 再重试。
 
@@ -317,18 +317,19 @@ cargo xtask acp upx sqlite --profile embedded    # UPX 打包 + 完整性校验�
 
 | 路径 | 说明 |
 | --- | --- |
-| `docs/MIGRATION_PLAN.md` | 迁移方案：可行性、依赖映射、技术难点、测试策略 |
-| `docs/MIGRATION_GAP_TRACKER.md` | core / harness 迁移进度与缺口清单 |
-| `docs/MIGRATION_0.2.0.md` | 0.2.0 迁移须知：会话格式 v2 硬切、重命名/删除的 API、升级与回退 |
-| `docs/extensions/EXTENSIONS_MIGRATION_PLAN.md` | 26 个扩展 crate 的迁移编排与回执约定 |
-| `docs/extensions/*__GAP_TRACKER.md` | 各扩展模块的进度 tracker（单一事实来源） |
-| `docs/DURABLE_MIGRATION_PLAN.md` · `docs/DURABLE_API_DESIGN.md` | durable 运行时的 D1–D7 决策、里程碑与 API |
-| `docs/DURABLE_MIGRATION_REVIEW.md` · `docs/DURABLE_INFORMATION_MODEL_TRACKER.md` | durable 发布后审查、数据形状与内存/写放大台账 |
-| `docs/DURABLE_JDBC.md` · `docs/DURABLE_SQLITE.md` | Postgres / SQLite 后端：表结构、pragma、迁移与限制 |
-| `docs/ACP_TURN_DRIVER_DESIGN.md` | ACP 的 `TurnDriver` 双驱动设计与落地状态 |
-| `docs/JAVA_BUG_PARITY.md` | Java 未关闭 Bug 的 Rust 侧比对与修复台账 |
+| `docs/migrations/MIGRATION_PLAN.md` | 迁移方案：可行性、依赖映射、技术难点、测试策略 |
+| `docs/migrations/MIGRATION_GAP_TRACKER.md` | core / harness 迁移进度与缺口清单 |
+| `docs/rust/release-0.2.0/MIGRATION_0.2.0.md` | 0.2.0 迁移须知：会话格式 v2 硬切、重命名/删除的 API、升级与回退 |
+| `docs/migrations/extensions/EXTENSIONS_MIGRATION_PLAN.md` | 26 个扩展 crate 的迁移编排与回执约定 |
+| `docs/migrations/extensions/*__GAP_TRACKER.md` | 各扩展模块的进度 tracker（单一事实来源） |
+| `docs/migrations/DURABLE_MIGRATION_PLAN.md` · `docs/migrations/extensions/DURABLE_API_DESIGN.md` | durable 运行时的 D1–D7 决策、里程碑与 API |
+| `docs/migrations/DURABLE_MIGRATION_REVIEW.md` · `docs/rust/durable/DURABLE_INFORMATION_MODEL_TRACKER.md` | durable 发布后审查、数据形状与内存/写放大台账 |
+| `docs/rust/durable/DURABLE_JDBC.md` · `docs/rust/durable/DURABLE_SQLITE.md` | Postgres / SQLite 后端：表结构、pragma、迁移与限制 |
+| `docs/rust/acp-turn-driver/ACP_TURN_DRIVER_DESIGN.md` | ACP 的 `TurnDriver` 双驱动设计与落地状态 |
+| `docs/migrations/JAVA_BUG_PARITY.md` | Java 未关闭 Bug 的 Rust 侧比对与修复台账 |
+| `docs/README.md` | 文档目录结构与归属规则（迁移文档 / Rust 专有文档） |
 | `docs/ENVIRONMENT.md` | 全部环境变量参考 |
-| `docs/ACP_AGENT_PLAN.md` · `docs/ACP_AGENT__GAP_TRACKER.md` | ACP 编程智能体的设计与进度 |
+| `docs/migrations/extensions/ACP_AGENT_PLAN.md` · `docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md` | ACP 编程智能体的设计与进度 |
 | `crates/agentscope-extensions-acp/README.md` | ACP 运行说明（驱动模式 / skills / 环境变量） |
 | `.agents/context/` | 跨会话项目上下文（画像、状态、ADR、经验教训） |
 

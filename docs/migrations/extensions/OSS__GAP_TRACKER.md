@@ -1,7 +1,7 @@
 # OSS 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **OSS** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-oss\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-oss\`
 > **Java 子模块**：(单模块)
 > **Rust 目标**：`crates/agentscope-extensions-oss/`（波次 B）
 
@@ -18,6 +18,7 @@
 | Java 规模（2026-10-22 实测） | 主代码 **795 行 / 5 个类**（`OssAgentStateStore` 314、`OssBaseStore` 268、`OssDistributedStore` 77、`OssRemoteSnapshotClient` 81、`OssSnapshotSpec` 55；含空行/注释共 880 行）；测试 **290 行 / 2 个类 / 20 个 `@Test`**（137+153；含空行/注释共 336 行） |
 | Rust crate | `crates/agentscope-extensions-oss` |
 | Rust 规模（2026-10-22 实测；**用例（2026-10-29 静态计数）：默认 64（`tests/` 62 + `src/guard.rs` 内联 2）+ 1 doc-test / `--features s3` 75 + 2 doc-test**） | `src/` **8 文件 1210 行 / 非空 1064 行**（base_store 265、client 224、distributed_store 131、error 53、guard 65、lib 52、snapshot 128、state_store 292）；`tests/` **5 文件 525 行 / 非空 446 行**；用例 **41 个 `#[test]`/`#[tokio::test]` + 1 个 `no_run` doc-test = 42**（2026-10-22 口径，非现行），`src/` 内 `cfg(test)` 命中 **0** |
+| Rust 规模（2026-12-04 第二轮静态计数，未运行 cargo） | `src/` **9** 个 `.rs` / **3145** 物理行（**2850** 非空行）、`tests/` **14** 个 `.rs` / **3377** 物理行（**2938** 非空行）；`rg -c '#\[(tokio::)?test\]'` 逐文件求和 **131**（`tests/` 124 + `src` 内联 7：`s3.rs` 5、`guard.rs` 2）。旧记「13 个 tests 文件 / 132」为前轮快照，以本行为准；各 feature 实测 88/128 见 §4.1 |
 | 迁移波次 | B |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 64 passed / 0 failed（默认，+1 doc-test）/ 75（`--features s3`，+2 doc-test））—— 契约 5/5 齐全，`DistributedStore` 五槽已可完整产出（§4.2-1 已关闭）；真实剩余见 §4.1；**2026-10-31 全量复核新增：生产阻断 1 项（OSS-01，已修复，见 §3.5）+ P1 3 项（OSS-02/03/04）+ 待裁定 2 项（OSS-09/10），见 §3.5**；**2026-10-31 Round 2：OSS-02/03/04 三条 P1 已全部落地（真 CAS + 条件写 seam + 超时/重试），OSS-09 随根 MSRV 1.85.0 关闭，实测默认 82 passed / 0 failed（+1 doc-test）、`--features s3` 107 passed / 0 failed（+2 doc-test）**；**2026-11-01 Round 4：OSS-05/06/07/08 全部落地（批量删除、按页有界 search、multipart 上传、S3×store 组合测试），实测默认 88 passed / 0 failed（+1 doc-test）、`--features s3` 128 passed / 0 failed（+2 doc-test）**。 |
 
@@ -48,7 +49,7 @@
 ### 3.1 骨架与依赖（P0）
 | 缺口项 | Java 参考 | 执行状态 | 交接信息/说明 |
 |---|---|---|---|
-| crate 骨架 + Cargo 依赖 | pom.xml | 已完成 | 依赖仅写入本 crate `Cargo.toml`；未改根 `[workspace.dependencies]`，未改 core/harness。feature 现仅 `s3`（`rust-s3` 0.38 optional，裁定 8，见 history/OSS__MIGRATION_HISTORY.md）。**冗余依赖（2026-10-29 复核仍未清理）**：`futures`、`chrono`、`serde` 声明但零引用（`chrono` 命中均为注释里的 synchronous 子串），建议清理（P2-1） |
+| crate 骨架 + Cargo 依赖 | pom.xml | 已完成 | 依赖仅写入本 crate `Cargo.toml`；未改根 `[workspace.dependencies]`，未改 core/harness。feature 现仅 `s3`（`rust-s3` 0.38 optional，裁定 8，见 history/OSS__MIGRATION_HISTORY.md）。**冗余依赖已清理（2026-12-04 复核）**：原记「`futures`、`chrono`、`serde` 声明但零引用（P2-1）」——现行 `Cargo.toml` 已无这三项，依赖为 core/harness/`serde_json`/`thiserror`/`async-trait`/可选 `tokio`/`tracing`/可选 `rust-s3`/可选 `md5` |
 | `OssClient` 后端抽象 + `InMemoryOssClient` | `OSS` (SDK) | 已完成 | `client.rs`；put/get/exists/delete/list_page/list_all/shutdown；key 前缀归一 + snapshotId 校验辅助。**分页已补齐（history/OSS__MIGRATION_HISTORY.md-2）**：新增 `InMemoryOssClient::with_page_size(n)` / `page_size()`，`list_page` 受页帽约束（`max_keys=0` → 空页且 `truncated=false`）；`tests/pagination.rs` 13 用例覆盖首页/续传/最后一页/精确边界/空结果/`list_all` 多页聚合 |
 | `OssAgentStateStore` | `OssAgentStateStore` | 已完成 | 实现 `AgentStateStore`（save/save_list/get/get_list/exists/delete/list_session_ids/close）；`__anon__` 默认用户；三后缀 `.json`/`.list.json`/`.list.hash`。**per-key `delete_key` 已落地（history/OSS__MIGRATION_HISTORY.md-1）**（crate 固有方法，仿 MONGODB 先例，不改 core trait） |
 | `OssStore`（`BaseStore`） | `OssBaseStore` | 已完成 | 实现 `BaseStore`（get/put/put_if_version/search/delete）；`search` 按 key 排序分页、排除 `.version`；key 去前导 `/`；**错误传播已对齐（history/OSS__MIGRATION_HISTORY.md-3）**：新增固有方法 `search_strict -> OssResult<Vec<StoreItem>>`（列表 key 不在 namespace prefix 下 / item JSON 损坏 → `OssError::Backend`/`Json`，对齐 Java 抛 `RuntimeException`），trait `search` 委托它并在错误时返回空页 + `tracing::error!`（不再静默伪造 item key） |
@@ -70,6 +71,8 @@
 | **lib 内联单测** | — | **风格差异（非缺口）** | `src/` 内 `#[cfg(test)]`/`mod tests` 命中 **2 处**（`src/guard.rs`）；`s3` feature 下另有 `src/s3.rs` 4 个内联用例（合计 6）。**history/OSS__MIGRATION_HISTORY.md 结论并维持**：不构成独立阻塞项；P1-2a 要求的**分页构造器**已于 history/OSS__MIGRATION_HISTORY.md-2 补齐 |
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
+
+> **2026-12-04 第二轮复核补录**：Java `a4306d63d`（2026-11-13）只改了 `OssAgentStateStoreTest#getSingleState_returnsValue_whenExists` 的断言（用 `AgentState.toJson()` 往返并断言 `userId`/`sessionId`/`threadId`），生产代码无新提交。Rust `agentscope_core::state::AgentState`（`crates/agentscope-core/src/state/agent_state.rs:14`）当前无 `thread_id` 字段；本 crate 的 `src/state_store.rs:126`/`:180` 为 `serde_json::Value` 透明往返，不会丢字段，但 Rust 侧 `AgentState` 与 Java threadId 的对齐属 core 层议题，非 OSS 模块缺口（跨模块观察，留给主 agent）。OSS-01…10 状态不变（均已关闭/设计决定）。
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.2 历史清单保持原样未重新编号**。
 > 编号规则：`OSS-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `OSS-D<NN>` / `OSS-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。

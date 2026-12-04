@@ -1,7 +1,7 @@
 # HIGRESS 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **HIGRESS** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-higress\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-higress\`
 > **Java 子模块**：（单模块）
 > **Rust 目标**：`crates/agentscope-extensions-higress/`（波次 C）
 
@@ -17,6 +17,7 @@
 | Java 子模块 | （单模块） |
 | Java 规模（静态复核实测） | 主代码 **1050 行** / 测试 **1016 行**（非空行；含空行分别 1146 / 1252）；rollup 记的 1071 / 971 与实测不符，见 history/HIGRESS__MIGRATION_HISTORY.md 勘误 |
 | Rust crate | `crates/agentscope-extensions-higress` |
+| Rust 规模（2026-12-04 第二轮静态计数，未运行 cargo） | `src/` **4** 个 `.rs`（`client` / `lib` / `search_result` / `toolkit`）/ **3840** 物理行（**3502** 非空行）；无 `tests/` 目录；`rg -c '#\[(tokio::)?test\]'` 求和 **69**（`client.rs` 46 / `toolkit.rs` 14 / `search_result.rs` 9）+ 1 个 `no_run` doc-test，与 §1「Round 4：69 passed + 1 doc」一致 |
 | 迁移波次 | C |
 | 当前状态 | **已完成**（P1/P2 清零；2026-11-01 实测 65 passed / 0 failed，另 1 doc-test）—— P1-1 ~ P1-4 已关闭；P2-4/P2-5/P2-6/P2-7 已落地，P2-2 定性为「设计决定（不迁移）」，P2-8 转跨模块需求。**Round 2（2026-10-31）**：HIGRESS-02（P1）、HIGRESS-06、HIGRESS-07 关闭（详见 §3.5.1 / §4.1.2）。**Round 3（2026-11-01）**：HIGRESS-03（P1）、HIGRESS-05（P2）关闭（harness 提供 `convert_call_tool_result` 与 `McpToolInfo.title/output_schema` 后本 crate 改为直接委托，详见 §3.5.1 对应行与 §4.1.3）；余 HIGRESS-01 为下一轮项（§4.2 第 6 条）。**Round 4（2026-11-01）**：HIGRESS-01（P1）、HIGRESS-04（P2）关闭，§3.5.1 缺口表清零（实测 69 passed / 0 failed，详见 §4.1.4）。见 history/HIGRESS__MIGRATION_HISTORY.md |
 
@@ -67,6 +68,8 @@
 | 【校正】本 crate 原无 `#[cfg(test)]` | — | 已修复 | 已补齐离线用例；2026-10-28 实测 `#[test]` 30 + `#[tokio::test]` 27 = **57**，另有 1 个 doc test（`registration()` 示例，`no_run` 编译通过）；无 `#[ignore]`、无 `#[should_panic]` |
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
+
+> **2026-12-04 第二轮复核补录**：Java `agentscope-extensions-higress` 在 `85fa9a602` / `1d8f9dc04` / `a4306d63d` / `5154934f1` 等新提交中无改动；HIGRESS-01…07 与 HIGRESS-08…17 全部关闭/设计决定（§3.5.1 / §3.5.2），无新缺口。静态计数 69（未跑 cargo）。§4.2 第 7 条「HIGRESS-02 残余（harness 侧不读 `propagate_meta`）」已过时——harness `mcp_client_manager.rs:569` 的 `call_tool_with_meta` 现已在 `:579`/`:593` 读 `client.config.propagate_meta` 并于 `:601` 置 `meta=None`，见该条更正。
 
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-higress`，主代码 4 类 / 1050 行）；Rust `crates/agentscope-extensions-higress`（4 个 .rs / ≈3.1k 行，其中测试占大半）。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`HIGRESS-NN`（状态取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `HIGRESS-DNN` / `HIGRESS-XNN` 系列。编号本模块内唯一、单调递增，不复用历史编号。
@@ -162,9 +165,9 @@
 2. **汇总方（信息共享 / 待裁定项）**：Java `McpClientWrapper` 无 Rust 等价基类，本模块以 `McpClientManager` + server 名委托实现；若其它 C 波次模块（CONTROLPLANE/STUDIO 等）也需 MCP 客户端包装，建议统一抽象后再收敛。**【已裁定并实施：HIGRESS-07，2026-10-31 Round 2】**harness 已提供 `agent::McpToolSource` + `McpClientSource`（`mcp.rs:399`/`424`），本 crate 已改用共享端口，其它 C 波次模块可直接复用，无需再自建。
 3. 真实端到端联调（连真实 Higress 网关）需 `McpClientManager` 建立连接；本 crate 已把 `HigressClientConfig` 转换成 `McpServerConfig`。**【2026-10-28 已修复】**`build(&self, manager)` 现在会调用 `wrapper.initialize()`，经 `HigressMcpTransport::connect_server` 真实创建并 connect 底层 client（`transport_type`/`timeout`/`initialization_timeout` 全部投影进 `McpConnectRequest`），失败向上返回且 `initialized` 保持 false；对应测试 `initialize_connects_and_records_full_config`（断言 manager 里能查到 client id、transport/timeout 全量透传）、`initialize_propagates_connection_failure`、`initialize_applies_initialization_timeout`、`initialize_is_idempotent_and_only_connects_once`。原「`build()` 不建连」的 P0-1 已关闭。
 4. **【2026-10-28 已完成】** 已引入 `trait HigressMcpTransport`（`list_tools` / `call_tool_by_server(…, meta)` 等），由 `McpClientManager` 实现；`HigressMcpClientWrapper::with_transport` 允许注入替身，P1-4 与 `HigressToolkit` 测试因此可离线覆盖（见 history/HIGRESS__MIGRATION_HISTORY.md）。
-5. **P2 收口（2026-10-31）**：P2-4 / P2-5 / P2-6 / P2-7 已闭环；P2-2 定性「设计决定（不迁移）」；**P2-8 仍为跨模块需求**（harness `McpServerConfig` 无 `transport` 字段，`mcp_client_manager.rs:533` 的 `is_sse_url` 靠 URL 含 `/sse` 嗅探，本 crate 无法在不改 harness 的前提下显式指定传输），已记入回执「跨模块需求」，待汇总方裁定。其余旧条目（① ② ③ ④ ⑤ ⑥ ⑦）见 history/HIGRESS__MIGRATION_HISTORY.md 逐条状态。另：`rust-mcp-sdk` 已上提 workspace（见第 1 条）；MCP 客户端包装抽象是否跨 C 波次统一仍为第 2 条的**待裁定项**。
+5. **P2 收口（2026-10-31）**：P2-4 / P2-5 / P2-6 / P2-7 已闭环；P2-2 定性「设计决定（不迁移）」；~~**P2-8 仍为跨模块需求**~~ → **已完成（2026-10-31 Round 2，HIGRESS-06）**：harness `McpServerConfig` 已增 `transport` 字段（`mcp_client_manager.rs:133` + `plan_transport`），本 crate `to_server_config` 已投影显式传输，原「靠 URL 含 `/sse` 嗅探」的残余已消除。其余旧条目（① ② ③ ④ ⑤ ⑥ ⑦）见 history/HIGRESS__MIGRATION_HISTORY.md 逐条状态。另：`rust-mcp-sdk` 已上提 workspace（见第 1 条）；MCP 客户端包装抽象已由 HIGRESS-07 上提 harness（第 2 条已关）。
 6. ~~**HIGRESS-01（P1，跨模块形态 / 待下一轮）**~~ → **已完成（2026-11-01 Round 4）**：注册链路经 harness `McpToolSource::list_tools` 返回 `rust_mcp_sdk::schema::Tool`，其 `ToolInputSchema` 为封闭结构，根级 `$defs`/`additionalProperties`/布尔子 schema 在到达本 crate 前即丢失。本轮按当时提出的方案落地：本 crate 内为 Higress 客户端旁路该端口（新增 `HigressMcpClientWrapper::list_tool_specs()`，原始 `Value` 取自 `HigressToolInfo.input_schema` / `McpToolInfo.parameters`），`tool_parameters` 改为「原始 schema 全量拷贝 → 删 preset 键 → 归一化」，**未改 harness**（详见 §3.5.1 该行与 §4.1.4）。残留：通用 `McpToolSource` 路径（非 Higress 源）仍只能拿到封闭结构，根级关键字在 `list_tools` 端口层丢失——若需彻底解决须由 harness 暴露原始 schema（跨模块，见回执）。**【2026-11-01 裁定：不改 harness】**依据：`rust-mcp-sdk` 的 `ToolInputSchema` 为类型化封闭结构，未建模的根级关键字在反序列化阶段即被丢弃，harness 侧既无原始 JSON 可取（非「harness 不愿暴露」），故无法通过增字段解决；需要根级关键字的模块各自旁路（本 crate 走 `HigressMcpClientWrapper::list_tool_specs`）。若未来出现第二个需要旁路的 MCP 源，再评估在 harness 统一保留原始 schema。
-7. **HIGRESS-02 残余（harness 侧）**：`McpClientManager::call_tool_with_meta`（`mcp_client_manager.rs:474`）不读 `client.config.propagate_meta`；本 crate 已在 wrapper 层门控（`call_tool_with_meta`），但经 `McpClientSource` 直连管理器的调用方仍会无视该开关。建议 harness 在该入口按 `config.propagate_meta` 置 `meta=None`，语义即与 Java `McpTool.java:281` 完全等价。
+7. ~~**HIGRESS-02 残余（harness 侧）**~~ → **已完成（2026-12-04 第二轮复核，未改代码）**：`crates/agentscope-harness/src/agent/mcp_client_manager.rs:569` 的 `call_tool_with_meta` 现已在 `:579`/`:593` 读取 `client.config.propagate_meta`，并于 `:601` 在关闭时把 `meta` 置 `None`（另有 `propagate_meta()` / `set_propagate_meta()` 访问器 `:682`/`:692`），即经 `McpClientSource` 直连管理器的调用方也遵守连接级开关，与 Java `McpTool.java:281` 等价。旧记「`:474` 不读 config」为过时快照；本 crate 的 wrapper 层门控保留（双保险），无残余动作。
 8. ~~**HIGRESS-03 / HIGRESS-05（跨模块阻塞，本轮未实施）**~~ → **已完成（2026-11-01 Round 3）**：harness 已提供 `mcp_content::convert_call_tool_result`（`mcp_content.rs:31`）与 `McpToolInfo.title/output_schema`（`mcp_client_manager.rs:49`/`54`），本 crate 已改为直接委托/透传，两项均已关闭（见 §3.5.1 对应行与 §4.1.3）。
 
 ### 4.3 与 Java 的已知差异（有意为之，非缺口）

@@ -1,7 +1,7 @@
 # __NAME__ 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **__NAME__** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\__JAVA__\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\__JAVA__\`（旧模板写 `E:\local-github\...`，本机已不存在）
 > **Java 子模块**：__SUB__
 > **Rust 目标**：`crates/__CRATE__/`（波次 __WAVE__）
 

@@ -1,7 +1,7 @@
 # COS 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **COS** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-cos\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-cos\`
 > **Java 子模块**：单模块
 > **Rust 目标**：`crates/agentscope-extensions-cos/`（波次 B）
 
@@ -17,9 +17,10 @@
 | Java 子模块 | 单模块 |
 | Java 规模（实测 2026-10-22） | 主代码 **882 非空行**（5 个类 / 971 总行 / 709 去空去注释行）；测试 **760 非空行**（4 个测试类 / 898 总行 / 62 个 `@Test`） |
 | Rust 规模（实测 2026-10-28 第二轮） | 13 个 `src/*.rs` / **5241 非空行**（5823 总行）；无 `tests/` 目录；**105** 内联 test（58 个 `#[test]` + 47 个 `#[tokio::test]`，其中 2 个为 multi-thread flavor）+ 3 个 `no_run` doctest（**只编译、不执行**） |
+| Rust 规模（2026-12-04 第二轮静态计数，未运行 cargo） | `src/` **13** 个 `.rs` / **8394** 物理行（**7613** 非空行），无 `tests/` 目录；`rg -c '#\[(tokio::)?test\]'` 逐文件求和 **137**（`http_object_store` 53 / `agent_state_store` 29 / `signature` 9 / `base_store` 7 / `multipart` 8 / `distributed_store` 6 / `snapshot` 6 / `presign` 6 / `layout` 5 / `guard` 4 / `object_store` 4）+ 3 个 `no_run` doctest。旧记 **139** 与 §1 的 **105/113** 均为前轮快照，以本行静态计数为准 |
 | Rust crate | `crates/agentscope-extensions-cos` |
 | 迁移波次 | B |
-| 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 105 passed / 0 failed，另 3 个 `no_run` doc；同日 COS-01 落地后静态计数 **113**（61 `#[test]` + 52 `#[tokio::test]`，未运行 cargo））—— 真实 COS HTTP 适配器已落地：`CosHttpObjectStore` + 自建 `q-sign-algorithm=sha1` 签名（金标向量钉住）+ 分段上传 / 预签名 URL / STS token；P2 余项为 core 跨模块（`AgentStateStore::delete`）与实例隔离性说明（见 §4.2 / history/COS__MIGRATION_HISTORY.md） |
+| 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 105 passed / 0 failed，另 3 个 `no_run` doc；同日 COS-01 落地后静态计数 **113**（61 `#[test]` + 52 `#[tokio::test]`，未运行 cargo）；**2026-12-04 第二轮静态计数 137**，见上）—— 真实 COS HTTP 适配器已落地：`CosHttpObjectStore` + 自建 `q-sign-algorithm=sha1` 签名（金标向量钉住）+ 分段上传 / 预签名 URL / STS token；P2 余项为 core 跨模块（`AgentStateStore::delete`）与实例隔离性说明（见 §4.2 / history/COS__MIGRATION_HISTORY.md） |
 
 > 执行记录见 [history/COS__MIGRATION_HISTORY.md](./history/COS__MIGRATION_HISTORY.md)。
 
@@ -132,6 +133,8 @@
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
 
+> **2026-12-04 第二轮复核补录**：Java `a4306d63d`（2026-11-13）只改了 `CosAgentStateStoreTest#getSingleState_returnsValue_whenExists` 的断言（用 `AgentState.toJson()` 往返并断言 `userId`/`sessionId`/`threadId`），本模块生产代码无新提交。Rust `agentscope_core::state::AgentState`（`crates/agentscope-core/src/state/agent_state.rs:14`）当前**无 `thread_id` 字段**（字段表仅 `session_id`/`user_id`/`summary`/`context`/…），而 COS/OSS 的 state store 对内容均为 `serde_json::Value` 的透明 JSON 往返（`src/agent_state_store.rs:169`/`:293`），不会丢字段；但「Rust `AgentState` 与 Java 新增 threadId 对齐」属于 core 层议题，非 COS 模块缺口（跨模块观察，留给主 agent）。本模块 §3.5.1 的 COS-01…08 状态不变（均已关闭/设计决定）。
+
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`COS-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.4 差异另有 `COS-D<NN>` / `COS-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
 
@@ -161,7 +164,7 @@
 | COS-15 | 快照上传/下载/exists（`{prefix}{id}.tar`，缺失 → `CosError::NotFound`）、`CosSnapshotSpec` 包 harness `RemoteSnapshotSpec` | `CosRemoteSnapshotClient.java#upload/download/exists`、`CosSnapshotSpec extends RemoteSnapshotSpec` | `src/snapshot.rs:56-125`；测试 `upload_download_exists_roundtrip`、`download_missing_snapshot_reports_not_found`、`spec_builds_remote_snapshot` | 已完成 |
 | COS-16 | per-key 删除同时删 `.json`/`.list.json`/`.list.hash`（core `delete_key`），session 删除走批量删（1000/批，`Content-MD5`） | `CosAgentStateStore.java#delete(userId,sessionId,key)`、`#deleteKeys` | `src/agent_state_store.rs:245-277`；`src/http_object_store.rs:956-985`；测试 `delete_key_removes_value_list_and_hash_only`、`delete_session_uses_a_single_batch_call`、`delete_many_splits_requests_at_1000_keys` | 已完成 |
 | COS-17 | 组合者子前缀 `state/`/`store/`/`snapshot/` + 投影到 harness `DistributedStore` 五槽 | `CosDistributedStore.java#create/agentStateStore/baseStore/sandboxSnapshotSpec` | `src/distributed_store.rs:60-110`、`:147-160`；测试 `derives_sub_prefixes`、`harness_projection_fills_every_composite_slot` | 已完成 |
-| COS-18 | 测试密度：Java 62 个 `@Test` vs Rust 105 个内联 test（含 HTTP/签名/分段/预签名层断言） | 4 个测试类 / 760 非空行 | 105 test（58 `#[test]` + 47 `#[tokio::test]`）+ 3 个 `no_run` doctest（沿用 §1 / §4.1 既有实测，**本轮未运行 cargo**）；**2026-10-31 COS-01 后静态计数 113** | 已完成 |
+| COS-18 | 测试密度：Java 62 个 `@Test` vs Rust 105 个内联 test（含 HTTP/签名/分段/预签名层断言） | 4 个测试类 / 760 非空行 | 105 test（58 `#[test]` + 47 `#[tokio::test]`）+ 3 个 `no_run` doctest（沿用 §1 / §4.1 既有实测，**本轮未运行 cargo**）；**2026-10-31 COS-01 后静态计数 113；2026-12-04 第二轮静态计数 137**（`rg -c`，未跑 cargo；旧 105/113 均为历史快照） | 已完成 |
 
 ## 4. 项目状态与下一步
 ### 4.1 当前状态

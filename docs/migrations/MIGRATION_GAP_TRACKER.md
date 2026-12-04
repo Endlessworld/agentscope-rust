@@ -13,6 +13,15 @@
 
 ## 1. 全局状态总览（对齐度汇总）
 
+> **2026-12-04 复核（本节为历史快照，勿据此判断现状）**：core / harness 的现行口径以 `docs/migrations/extensions/CORE__GAP_TRACKER.md` / `HARNESS__GAP_TRACKER.md` 为准（本文件 §2/§3 保留作追溯）。已确认过时的行与更正：
+> - `core.agent`「≈5%」：现为 `src/agent/` **13** 个文件（`react_agent.rs` **12 827** 物理行 / **12 100** 非空行——两种 `rg`/`Measure-Object` 口径，勿混用；CORE tracker §1 用非空行）+ `capability`/`execution_host`/`execution_position`/`run_outcome`/`thread_key`/`failover`；详见 CORE tracker §2.1。
+> - `core.tool`「余 `@Tool` proc-macro（最大开发体验缺口）」：`crates/agentscope-macros` 的 `#[tool]` **已落地**（`src/lib.rs:266`），但尚未被任何 crate 依赖/使用，且缺 `state_injected`/`timeout_managed`/`async fn` → CORE-14（进行中）。
+> - `core.rag`「完全缺失 0%」：Java `core.rag` 整包 `@Deprecated`，能力在 `crates/agentscope-extensions-rag` 重建；core 无 `src/rag/` 属**设计决定**（CORE-D06），不是缺口。
+> - `core.tracing`「≈15%」：`OtelTracingMiddleware` 等价物在 `crates/agentscope-extensions-studio/src/telemetry/tracing.rs`（CORE-D08）。
+> - `core.hook`「0 文件」：维持（Java 全包 `@Deprecated`，CORE-D01）。
+> - `harness.acp` 行：已抽为独立 crate `agentscope-extensions-acp`（durable / native 双驱动，`agent-client-protocol` **5.6.0** / schema **1.22.0**，`Cargo.lock` 实测；原记 5.0.0 为 0.2.0 时点口径，已过时），状态见 `ACP_AGENT__GAP_TRACKER.md`。
+> - 另：core 的 `src/session/*` 已改名为 `src/journal/*`（静态计数）。
+
 | 模块/包 | Java 规模 | Rust 实际状态 | 对齐度(报告) | 关键结论 |
 |---|---|---|---|---|
 | core.message | 23 类 | 6 文件完整 | ≈90% | 9 内容块+Source+State 枚举齐全；4 个消息子类折叠进 Msg+MsgRole |
@@ -506,6 +515,7 @@
 ## 4. 项目状态与下一步
 
 ### 4.1 当前状态
+> **2026-12-04 复核**：以下第一条测试基线（harness lib 266 / core 127）是 2026-09-17 快照，早已过时；现行基数见 `CORE__GAP_TRACKER.md` / `HARNESS__GAP_TRACKER.md` 的 §1/§4.1。本节里「对话压缩中间件（`conversation_compaction.rs`，超触发点重写为 `[summary]+preserved_tail`）」的旧描述已作废：现行机制 = provider `usage.input_tokens` 阈值 → `ContextPressureMiddleware` 在**消息尾部**注入提示 → 模型调 `compact_conversation(summary)` → `ActingResultsHandle::compact_history(keep_last)` → core `message::compact::keep_recent_tail`；压缩在 Rust 侧自研重写，不再从 Java 迁移（见根 `AGENTS.md`）；`compact_context` 工具与 `compact_now()` 均已退役。
 - **测试基线**：`cargo test -p agentscope-harness` **lib 266 + 集成全绿**（本轮 P2 批量落地新增单测 76 条；core 未改动，仍 127）。**注意**：工作区 `test_all.txt`（2026-09-17 15:14）在 `acp_stdio_thought_test` 处因外部 provider `HTTP 403`（OpenCode 免费额度限制，非代码缺陷）中断，该次记录未跑完，需在有可用 provider 时复跑以确认全绿。
 - **本轮（P2 批量落地，见 §3.13 P2 清单）**：
   - M2 coordination（PeriodicGate/Local/StoreBacked CAS）
@@ -519,7 +529,7 @@
 - **本轮（MCP 工具接入 ReActAgent + ACP 客户端 MCP 支持）**：`McpClientManager::connect()` 握手后 `request_tool_list()` 填充 tools；core `McpTool` 新增 `async_handler`（`with_async_handler`）解决 tokio 运行时内 `block_on` panic；`bridge_mcp_tools_to_toolkit` 把 MCP 工具注册为 `McpTool`；ACP `AcpAgentSession::apply_mcp_servers` 解析 NewSession/LoadSession/ResumeSession 的 `mcp_servers` 桥接到会话 Toolkit；`harness_mcp_bridge_test` 真实 e2e（Node stdio MCP server 发现→桥接→调用）通过
 - **缺口核验（codegraph 对账）**：经 codegraph 对账，以下 Tracker 旧条目已滞后于代码——① `McpClientManager` 已在 harness 实现（非待办），核心待办是 **McpTool e2e 接入 ReActAgent**；② `RuntimeContext` 已含 `state`（agentState 绑定）+ `delta_tx` 增量事件通道；③ `StateBackedMemory` 已完整实现 Memory trait；④ enableTools 语义已并入 group 管理。
 - **ACP 全套落地（b5e1635 后 10 个提交）**：ed87c57 流式修复 → d736e87 工具调用流增强 → b33e133 文件批量读写 → 6caf10c 嵌入式内存优化（lite feature + 对话压缩 + pwsh EncodedCommand）→ 684839e 取消 → abd29f7 权限确认+沙箱进程树修复 → ba7b73b 上下文 → ccba968 思考等级/动态模型切换/技能双目录 → 321d384 会话配置共享/UsageUpdate/CLI 仪表 → 833f280 日志/请求头/ShellExecute trace
-- **嵌入式内存优化**：lite feature（`--no-default-features --features lite` 去掉 rusqlite bundled）+ 对话压缩中间件（conversation_compaction.rs，超触发点重写为 [summary]+preserved_tail）+ 技能/索引惰性加载 + 会话上限淘汰 + grep 正则/glob 相对路径 + Windows pwsh EncodedCommand
+- **嵌入式内存优化**：lite feature（`--no-default-features --features lite` 去掉 rusqlite bundled）+ 对话压缩（旧记 `conversation_compaction.rs` 的 `[summary]+preserved_tail` 已作废；现行机制见本节 §4.1 开头 2026-12-04 复核说明：provider usage 阈值 → `ContextPressureMiddleware` 尾部提示 → 模型调 `compact_conversation(summary)` → `message::compact::keep_recent_tail`）+ 技能/索引惰性加载 + 会话上限淘汰 + grep 正则/glob 相对路径 + Windows pwsh EncodedCommand
 - **clippy 基线**：core 16 条既有警告；harness 既有若干；**本轮新增文件 0 条**（已逐项修正 unused import / div_ceil / &Path / redundant closure 等）
 - **磁盘注意**：E: 盘紧张（本轮曾出现 link.exe exit 1180/1318）；全量 `cargo test` 前若报 os error 112/链接失败，先 `Remove-Item -Recurse -Force target/debug/incremental`，并可用 `-j 2` 降低并发
 - **关键文件**：`MIGRATION_PLAN.md`（方案）、`MIGRATION_GAP_TRACKER.md`（本文件）
@@ -557,7 +567,7 @@
 - 开工前：读本文件 + `git status` + 确认 `cargo build`/`cargo test` 基线。
 - 改动中：保持每阶段 `cargo build`/`cargo test` 通过（增量可编译验证）。
 - 完工后：把对应条目的 `执行状态` 改为 `已完成`，更新 `交接信息`（验证结果），并把 `下一步建议` 归档到 `4.1 上次会话`。
-- 涉及 Java 参考时：以 `E:\local-github\agentscope-java\agentscope-harness\src\main\java\io\agentscope\harness` 源码为准（`D:\IdeaProjects\agentscope-java` 为旧路径）。
+- 涉及 Java 参考时：Java 源码在本机为 `D:\IdeaProjects\agentscope-java`（旧文档里的 `E:\local-github\agentscope-java` 已不适用；以当前可访问路径为准，不要凭记忆断言盘符）。
 - 不迁移项（hook/Event v1/LongTermMemory/Tracer 等 Java 已 @Deprecated）一律标注 `设计决定（不迁移）` 而非 `待办`。
 
 ## 6. 优先级路线图（Roadmap）

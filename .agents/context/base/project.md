@@ -29,5 +29,5 @@
 - **crates/agentscope-harness/src/acp/**: ACP 协议 CodingAgent（AcpCodingAgent/AcpAgentSession/config/event），底层包装 `HarnessAgent`（嵌入 ReActAgent）
 - **crates/agentscope-harness/src/acp/permission_store.rs**: 权限规则持久化（PermissionRuleStore）
 - **crates/agentscope-harness/src/agent/harness_agent.rs**: `HarnessAgent` 装配 filesystem+toolkit+middleware，嵌入 `ReActAgent` 提供 `stream_events()` 驱动
-- **docs/ACP_AGENT_PLAN.md**: ACP CodingAgent 方案
-- **docs/ACP_AGENT__GAP_TRACKER.md**: ACP CodingAgent 进度跟踪
+- **docs/migrations/extensions/ACP_AGENT_PLAN.md**: ACP CodingAgent 方案
+- **docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md**: ACP CodingAgent 进度跟踪

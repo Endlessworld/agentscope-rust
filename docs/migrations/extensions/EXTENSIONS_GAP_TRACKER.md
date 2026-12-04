@@ -4,8 +4,14 @@
 > **单一事实来源**：`docs/migrations/extensions/<MODULE>__GAP_TRACKER.md`。本文件与独立 tracker 冲突时**以独立 tracker 为准**，并在下次汇总时回填本文。
 > **不在本表内的模块**：`agentscope-durable*`（运行时 / 适配器 / worker / 存储）见 [`docs/migrations/extensions/DURABLE__GAP_TRACKER.md`](DURABLE__GAP_TRACKER.md)；ACP 见 [`docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`](ACP_AGENT__GAP_TRACKER.md)；core / harness 见 `CORE__GAP_TRACKER.md` / `HARNESS__GAP_TRACKER.md`。
 > **开工顺序**：本文件 → 本模块 tracker → `docs/migrations/extensions/EXTENSIONS_MIGRATION_PLAN.md`（范围/波次/并行约束）→ `docs/migrations/MIGRATION_PLAN.md` + `docs/migrations/MIGRATION_GAP_TRACKER.md`（core/harness）。
-> **结论（2026-10-31 全量对齐复核后）**：历史 22 个模块的**存量**缺口清单仍全部关闭；但本轮**逐文件复核**（Java `main` @ `1524b3191` ↔ 本仓 HEAD，覆盖 30 个 crate：22 个 extensions 模块 + core + harness + acp + 6 个 protocol 子 crate）共 **543 行带唯一编号的清单条目**（`HARNESS-15` 去重退役，原 544）：**待办 254 / 设计决定（不迁移）5 / 已完成（本轮确认已对齐）265 / 无显式状态 19 / 待裁定 0**，其中 **P0 30 条**（§3.1）。逐行核对时 `待裁定` 实为 **43 行**（汇总表原把 `ACP-03`/`ACP-04` 并入「待办」）；其中 **41 项已于 2026-10-31 全部裁定**（§3.3），另 2 行按「已修 / 重复」关闭。⇒ 结论：**迁移未真正完成，P0 未清零前不达生产可用**。
-> **0.2.0 发布态（2026-11-21）**：workspace 已到 **40 个 crate + 1 个 `xtask`**（1 门面 + 1 过程宏 + 2 骨架 + 10 个 durable 运行时 + 26 个 extensions），MSRV 1.89。`agentscope-extensions-controlplane`（#14 / #22）已按 0.2.0 的 **D6** 决策从 workspace **删除**，下表该两行仅作历史追溯；`agentscope-extensions-acp` 已升级到 `agent-client-protocol` **5.0.0**（schema 1.15.1）并落地 durable / native 双驱动，现行状态见 [`docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`](ACP_AGENT__GAP_TRACKER.md)。下文 §1 的测试数与统计是 **2026-10-31 快照**，未随 0.2.0 重跑；新批次以各模块 tracker 为准。
+> **结论（2026-10-31 全量对齐复核后）**：历史 22 个模块的**存量**缺口清单仍全部关闭；但本轮**逐文件复核**（Java `main` @ `1524b3191` ↔ 本仓 HEAD，覆盖 30 个 crate：22 个 extensions 模块 + core + harness + acp + 6 个 protocol 子 crate）共 **543 行带唯一编号的清单条目**（`HARNESS-15` 去重退役，原 544）：**待办 254 / 设计决定（不迁移）5 / 已完成（本轮确认已对齐）265 / 无显式状态 19 / 待裁定 0**，其中 **P0 30 条**（§3.1）。逐行核对时 `待裁定` 实为 **43 行**（汇总表原把 `ACP-03`/`ACP-04` 并入「待办」）；其中 **41 项已于 2026-10-31 全部裁定**（§3.3），另 2 行按「已修 / 重复」关闭。⇒ 结论（历史快照）：**迁移未真正完成，P0 未清零前不达生产可用**。**现行口径见 §3.1「P0 现状」：30 条 P0 已于 2026-10-31 Round 1 全部关闭（P0 清零），但 P0 清零 ≠ 生产可用，仍有 P1/P2 长尾与本轮新增 P1（MODEL-34 / SANDBOX-28）未关闭**。
+> **0.2.0 发布态（2026-11-21）**：workspace 已到 **40 个 crate + 1 个 `xtask`**（1 门面 + 1 过程宏 + 2 骨架 + 10 个 durable 运行时 + 26 个 extensions），MSRV 1.89。`agentscope-extensions-controlplane`（#14 / #22）已按 0.2.0 的 **D6** 决策从 workspace **删除**，下表该两行仅作历史追溯；`agentscope-extensions-acp` 已升级到 `agent-client-protocol` **5.6.0**（schema **1.22.0**，`-http` 5.6.0）并落地 durable / native（v1/v2）双驱动，现行状态见 [`docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`](ACP_AGENT__GAP_TRACKER.md)（2026-12-04 复核：`Cargo.lock` 实测 5.6.0 / 1.22.0；原记 5.0.0 / 1.15.1 为 0.2.0 时点口径）。下文 §1 的测试数与统计是 **2026-10-31 快照**，未随 0.2.0 重跑；新批次以各模块 tracker 为准。
+> **2026-12-04 模块 tracker 静态复核（未跑 cargo，三组并行）**：25 份 `*__GAP_TRACKER.md` 已按代码逐模块核对，结论以各模块 tracker 为准（本表 §1 的测试数仍是 2026-10-31 实测口径，未重跑）。要点：①`CONTROLPLANE` 的 crate 已于 2026-11-14 随 `ea4b1cc` 删除（对齐 Java `a4306d63d`），`CONTROLPLANE__GAP_TRACKER.md` 转为只读归档、`CP-*` 一律不适用；`AISTIO__GAP_TRACKER.md` 同步改为「模块已下线」；②各模块 §1 的规模/用例数改为「静态计数（2026-12-04）」并保留旧实测值作参照；③Java 源码路径统一为 `D:\IdeaProjects\agentscope-java`；④本轮新增/改判的缺口：MODEL-34（anthropic `ANTHROPIC_VERSION` 仍 `2023-06-01`，Java 已 `2026-10-21`）、SANDBOX-28（Java `ca2d6378f` capabilities 404 回退 legacy command-only，Rust 仍 fail-closed）、DURABLE-13（Durable→AG-UI 适配器缺）、DURABLE-14（`durable/protocol` 契约向量缺）、CORE-14 改判「进行中」（`agentscope-macros` 已存在但未接线）；前一轮新增但汇总漏登记、本轮补录：RAG-23（`ReaderUtils.generateDocId` 算法宽度仅 MD5/SHA-256，P2 待办）、PROTO-A2A-15（Java `StreamTrackingHttpClient` 无对应类型，判设计决定不迁移）；⑤压缩相关一律「设计决定（不迁移）」（Rust 已自研重写，见根 `AGENTS.md`）。
+> **本轮续（2026-12-04）三组并行复核成果（未跑 cargo，逐文件静态核对；结论以各独立 tracker 为准）**：在上条基础上，A/B/C 三组对其余 20 份 tracker 做第二轮复核，全部已按真实代码更新；新增/改判缺口统一登记：
+> - **A 组（存储 DB）**：`MONGO-23`（P1，`MongodbAgentStateStore` 未覆写 core `AgentStateStore::delete_key`，`dyn` 路径报「不支持」；MONGODB 状态转「进行中」）、`PG-21`（Java `31d320049` #4341 `listSessionIds` LIKE 通配符转义，Rust `state.rs` 已对齐，已完成）、`REDIS-25`（真实 Redis 集成测试 6 单机 + 3 集群，env 门控，已完成；主 agent 复核更正单机计数 7→6 并修正函数行号）；JDBC/MYSQL 仅计数与过时行号更正，MYSQL 状态复核确认「已完成」。
+> - **B 组（存储杂项 + 非存储）**：`SCHED-25`（P2，Java `5154934f1` #4532 Quartz 找不到 scheduler/task 由静默 return 改为 `JobExecutionException` 可观测失败，Rust 仅 `tracing::error!`），状态「已完成」；COS/OSS/SKILLS/STUDIO/TRAINING/NACOS/HIGRESS 无新缺口，TRAINING 旧 Java 路径已更正为 `D:\IdeaProjects\agentscope-java`，NACOS-B02 仍因缺环境阻塞（非代码缺口）。
+> - **C 组（core/harness/acp）**：`HARNESS-33`（P1，子代理事件 `source` 缺实例判别段 + 事件回灌生产链路未接线）、`HARNESS-44`（P2，压缩阈值窗口只在 `build()` 算一次、不随 per-call 选模 `RuntimeContext.model_id` 重算）、`HARNESS-45`（P2，skill curator 悬空引用 `D10`，已给 Rust 落点）、`ACP2-13`（P1，能力-方法契约表驱动测试缺）；`CORE-14` 改判「进行中」复核确认（`agentscope-macros` 已落盘未接线）；`JUDGE-X11`（Java `5a7e8e533` `JevClient.endpointPath`，Rust 已对齐，已完成）；CONTROLPLANE/AISTIO 归档表述修正。
+> - **汇总表 §1 状态列同步**：MODEL / SANDBOX / MONGODB 由「已完成」改「进行中」（各有未关闭 P1）；§1.1 的 2026-10-31 数字仍为历史快照，现行数见各 tracker §1。
 > **历史**：裁剪前的完整历史快照存档于 [`history/EXTENSIONS_MIGRATION_HISTORY.md`](./history/EXTENSIONS_MIGRATION_HISTORY.md)（只读，仅供追溯）。
 
 ## 0. 如何阅读本文件
@@ -22,15 +28,15 @@
 
 | # | 波次 | 模块 | crate | 状态 | 测试数（实测） | 独立 tracker |
 |---|---|---|---|---|---|---|
-| 1 | A | MODEL | `agentscope-extensions-model` | `已完成` | 419（另 5 集成） | [MODEL](./MODEL__GAP_TRACKER.md) |
+| 1 | A | MODEL | `agentscope-extensions-model` | `进行中`（新增 P1：MODEL-34） | 419（另 5 集成） | [MODEL](./MODEL__GAP_TRACKER.md) |
 | 2 | A | PROTOCOL | `agentscope-extensions-protocol`（facade + 5 子 crate） | `已完成` | 384（62 / 63 / 29 / 195 / 35） | [PROTOCOL](./PROTOCOL__GAP_TRACKER.md) |
 | 3 | A | RAG | `agentscope-extensions-rag` | `已完成` | 469 | [RAG](./RAG__GAP_TRACKER.md) |
-| 4 | A | SANDBOX | `agentscope-extensions-sandbox` | `已完成` | 227（另 1） | [SANDBOX](./SANDBOX__GAP_TRACKER.md) |
+| 4 | A | SANDBOX | `agentscope-extensions-sandbox` | `进行中`（新增 P1：SANDBOX-28；P2 阻塞：SANDBOX-12） | 227（另 1） | [SANDBOX](./SANDBOX__GAP_TRACKER.md) |
 | 5 | A | CHANNEL | `agentscope-extensions-channel` | `已完成` | 405 | [CHANNEL](./CHANNEL__GAP_TRACKER.md)（历史：[CHANNEL__MIGRATION_HISTORY](./history/CHANNEL__MIGRATION_HISTORY.md)） |
 | 6 | A | MEM | `agentscope-extensions-mem` | `已完成` | 121（另 3 env 门控） | [MEM](./MEM__GAP_TRACKER.md) |
 | 7 | B | JDBC | `agentscope-extensions-jdbc` | `已完成` | 217（+1 doc；另 env 门控 13） | [JDBC](./JDBC__GAP_TRACKER.md) |
 | 8 | B | REDIS | `agentscope-extensions-redis` | `已完成` | 162 lib + 6 单机 live + 2 集群 live（+2 doc） | [REDIS](./REDIS__GAP_TRACKER.md) |
-| 9 | B | MONGODB | `agentscope-extensions-mongodb` | `已完成` | 99 lib + 5 live（真驱动）+ 2（另 1 doc） | [MONGODB](./MONGODB__GAP_TRACKER.md) |
+| 9 | B | MONGODB | `agentscope-extensions-mongodb` | `进行中`（新增 P1：MONGO-23） | 99 lib + 5 live（真驱动）+ 2（另 1 doc） | [MONGODB](./MONGODB__GAP_TRACKER.md) |
 | 10 | B | MYSQL | `agentscope-extensions-mysql` | `已完成` | 108 默认 / 109 + 5（`--features mysql_async`） | [MYSQL](./MYSQL__GAP_TRACKER.md) |
 | 11 | B | POSTGRESQL | `agentscope-extensions-postgresql` | `已完成` | 127（含 `--features postgres-driver`；tracker 上次记 123 @10-30） | [POSTGRESQL](./POSTGRESQL__GAP_TRACKER.md) |
 | 12 | B | COS | `agentscope-extensions-cos` | `已完成` | 105（+3 `no_run` doc） | [COS](./COS__GAP_TRACKER.md) |
@@ -54,7 +60,7 @@
 |---|---|---|---|---|---|
 | CORE | [`CORE__GAP_TRACKER.md`](./CORE__GAP_TRACKER.md)（新建） | `agentscope-core` 22 个 Java 包（361 类 / 63k 行）↔ 103 个 `.rs` / 36.5k 行 | 26 | 1（CORE-01） | 0（2026-10-31 已裁定） |
 | HARNESS | [`HARNESS__GAP_TRACKER.md`](./HARNESS__GAP_TRACKER.md)（新建） | `agentscope-harness` 全包（295 类 / 53k 行）↔ 153 个 `.rs` / 49.8k 行 | 28 | 0（HARNESS-15 去重退役） | 0（2026-10-31 已裁定） |
-| ACP | [`docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`](ACP_AGENT__GAP_TRACKER.md)（沿用并补充） | **Java 无 ACP**（`rg -i acp` 对 Java 源码零命中）→ 改按协议规范/`ACP_AGENT_PLAN.md` 核对 | 20（2026-10-31 口径；5.0 升级与双驱动见 tracker 头部） | 1（ACP-01，历史口径） | 0 |
+| ACP | [`docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`](ACP_AGENT__GAP_TRACKER.md)（沿用并补充） | **Java 无 ACP**（`rg -i acp` 对 Java 源码零命中）→ 改按协议规范/`ACP_AGENT_PLAN.md` 核对 | 20（2026-10-31 口径；现为 `agent-client-protocol` **5.6.0** / schema **1.22.0** + durable/native 双驱动，`Cargo.lock` 实测；原记「5.0 升级」已过时，见 tracker 头部） | 1（ACP-01，历史口径） | 0 |
 
 - 两份新 tracker **取代**根 `GAP_TRACKER.md` 与 `docs/migrations/MIGRATION_GAP_TRACKER.md` 中 core/harness 相关段落的口径（旧文件保留作历史）。
 - 逐模块明细与证据（Java `文件#符号` ↔ Rust `文件:行`）在各模块 tracker 的 §3.5 / §4.3。
@@ -82,7 +88,7 @@
 | C2=A | Redis **Cluster hash tag** | 已落地：REDIS `state/redirect.rs`（MOVED/ASK）+ `CLUSTER SLOTS` 拓扑扇出 + env 门控集群用例 |
 | C3=A | 接受 JDBC **破坏性重构** | 按新结构落地（`dialect`/`store`/`state`/`snapshot`/`sandbox` 重划），不设旧 API 兼容层 |
 | C4=A | server tools（Gemini/Anthropic）立项改 **core** | 已落地：core `is_server_tool` / `inline_server_tool_result_ids`；gemini `GeminiServerTool`、anthropic 6 个 `*ToolResult` 变体 + metadata 回放 |
-| C5=A | MySQL COLLATE 出迁移脚本/运维说明 | 已落地：`docs/migrations/mysql_binary_collation.md`（影响面 + `ALTER` 脚本 + 回滚 + 告警） |
+| C5=A | MySQL COLLATE 出迁移脚本/运维说明 | 已落地：`MYSQL__GAP_TRACKER.md` §4.4（影响面 + `ALTER` 脚本 + 回滚 + 告警） |
 | D1=A | 保留 `crates/agentscope-harness/memory/2026-10-19.md` | 已保留（harness `memory/` 有意跟踪） |
 | D2=C | 改动继续叠加（不再回滚重做） | 执行于分支 `dev` |
 | D3=A | 主智能体逐个 grep + 跑测试核实「已落盘未接线」并修 | 4 处已修（SessionSearchTool 接线、fuzzy matcher 接线、`invalidate()` 回调、plan-mode 白名单） |
@@ -222,7 +228,7 @@
 |---|---|
 | `COS-08` | 对象存储无租约原语：保持进程内 + `is_distributed=false`，跨进程互斥由 jdbc/redis/pg/mysql/mongo guard 承担 |
 | `MODEL-13`（P2） | 维持无解析缓存；若将来加缓存须同时做注册驱逐 + 单飞 |
-| `CORE-14` | 本轮不建 `agentscope-macros`；若做只做 `#[derive(ToolParams)]`（参数结构 → schema），不做函数宏 |
+| `CORE-14` | ~~本轮不建 `agentscope-macros`；若做只做 `#[derive(ToolParams)]`（参数结构 → schema），不做函数宏~~ **2026-12-04 改判「进行中」**：`crates/agentscope-macros` 已存在，`#[tool]` 属性宏（`src/lib.rs:266`）可生成 `FunctionTool`，8 条集成测试；但无 crate 依赖（未接线）、缺 `stateInjected`/`timeoutManaged`/`async fn`。详见 `CORE__GAP_TRACKER.md` CORE-14 |
 | `CP-13` | 不做主动推送：控制面走契约 HTTP 拉取；若协议要求再立项 |
 | `OSS-10`（P2） | 仅 S3 兼容子集；原生特性将来走 `opendal` 第二后端（可选 feature） |
 
@@ -275,15 +281,15 @@
 | JDBC | `JDBC-01/02/03` | `save_list` 读改写事务化、无 `RETURNING` 回退事务化、负 `expected_version` 拒绝 | `state_tests.rs` 36→39 |
 | MYSQL | `MYSQL-01/03` | `save_if_version(Some(0))` 冲突回退、`key_access_is_valid` 接入 4 个 key 入口 | 既有套件内新增 |
 | OSS / COS | `OSS-01`、`COS-01` | `S3Worker` 专有 OS 线程 + `mpsc`；COS 超时/重试（全抖动、POST 不重放） | `oss/tests/async_bridge.rs`(3) |
-| POSTGRESQL / MONGODB | `PG-01/03`、`MONGO-01/02` | `block_on` 三态运行时策略；session `DEFAULT 1` + 显式 `version=1` + 迁移脚本；`default_database()` seam；legacy JSON 兼容 | `docs/migrations/postgresql_session_version_default.md`（新） |
+| POSTGRESQL / MONGODB | `PG-01/03`、`MONGO-01/02` | `block_on` 三态运行时策略；session `DEFAULT 1` + 显式 `version=1` + 迁移脚本；`default_database()` seam；legacy JSON 兼容 | `POSTGRESQL__GAP_TRACKER.md` §4.4（存量库迁移脚本） |
 | REDIS | `REDIS-02/03/04` | 拓扑重定向（`READONLY`/`CLUSTERDOWN`/`TRYAGAIN` + 槽缓存失效）、连接重试、`delete_key_inner` 两形态清理 | 13 离线 + 1 环境门控 live |
 | NACOS | `NACOS-01/02/03/04/11/15/16` | 复用 a2a-server 协议类型、登录 token 复用 + 90% TTL 刷新、401 重放一次、错误分类枚举、namespace 必填 + override | +13 fake transport 用例 |
 | RAG / JUDGE | `RAG-09/10`、`JUDGE-01/04` | `Reader` seam（pdf/docx 可选 feature）+ `ExternalApiReader`；embedding wire 契约；JEV 三中间件 + `JevConfirmGuard` | `rag/tests/embedding_wire_contract.rs`(6)、judge +24/+6 |
 | SKILLS | `SKILLS-01/02/10` | `SyncBridge` 改专用 OS 线程驱动（`block_in_place` 不用）；`git --version` 启动自检 + `git_binary` 注入；PG schema 校验 | +10 离线用例 |
 
-**仍阻塞 / 未开工（Round 2 候选）**
+**仍阻塞 / 未开工（Round 1 时点快照；其中多数已于 Round 2/3 关闭，见 §3.3.6 / §3.3.7）**
 
-- `SandboxGuard::try_enter` **仍是 `-> SandboxLease`**（`harness/src/agent/sandbox/guard.rs:29/105`，未改）→ `MYSQL-05`、`PG-04`、`MONGO-04`、`REDIS-06`、`SANDBOX-09` 五个模块阻塞在这一条 trait 变更上；改它需要同步改 5 个存储 crate 的 guard 实现与 `SandboxManager`，建议单独一轮、由 harness 独占。
+- ~~`SandboxGuard::try_enter` **仍是 `-> SandboxLease`**（`harness/src/agent/sandbox/guard.rs:29/105`，未改）→ `MYSQL-05`、`PG-04`、`MONGO-04`、`REDIS-06`、`SANDBOX-09` 五个模块阻塞在这一条 trait 变更上~~ **已关闭（Round 2 Wave A）**：`SandboxGuard::try_enter` 已改为 `async -> Result<SandboxLease>`（fail-closed），5 个存储 crate 的 guard 与 `SandboxManager::try_acquire` 同步收口，见 §3.3.6 Wave A 表。
 - 需 in-process fixture / 新传输层：`ACP-02`（MCP-over-ACP fixture）、`SKILLS-03`（TLS）、`SKILLS-04`（git 同步互斥）、`REDIS-01`（真实集群路由）、`CP-05/CP-12`。
 - 需 core/harness 既有能力已具备、可直接开工：`JDBC-12`、`COS-02`、`REDIS-05`（`try_*` 已落地）、`STUDIO-12/13`（`OnFormat`/`provider_name` 已落地）、`MODEL-12/13`（`tool_search_mode` 已落地）、`ACP-04`（`delete` 已落地）、`CHANNEL-N05`（`deliver_with_receipt` 已落地）、`TRAIN-10`（`on_agent_built` 已落地）。
 - P2 长尾未动：`MEM-04/05/06`、`NACOS-05~10/12~14`、`MYSQL-02/04/06`、`JDBC-04/05/11`、`STUDIO-05/06`、`HARNESS-02/03/08/12/13`。
@@ -461,7 +467,7 @@ Round 2 §3.3.6「剩余 P1/P2」清单整体顺延（MODEL-05~08/10、SANDBOX-0
 1. **core / harness 必须独占**：两条路径分别只能改自己的 crate，否则并行必冲突。`CORE-07` 因此选了 **metadata key `executionDetails` + 类型化存取器**（`ToolResultBlock` 字面量构造遍布 26+ 处，加字段会击穿 harness/extensions）。
 2. **`PROTO-A2A-03` 未改 core**：`wrap_agent` / `wrap_reasoning` / `Next<T>` 早已存在（`core/src/middleware/middleware.rs:322/343`），A2A 侧只是接入；`Hook` 无 Rust trait → 用 `on_reasoning` / `on_reasoning_result` 等价覆盖。
 3. **`SKILLS-03` 阻塞**：需根 `[workspace.dependencies]` 加 rustls feature（硬禁区），已行内标注待裁定。
-4. **`MYSQL-09` 的 JDBC 侧不改代码**：`jdbc/src/dialect/vendor/mysql.rs` 键列已显式 `utf8mb4_bin`，表默认保留 `utf8mb4_unicode_ci` 是带注释的有意设计（只影响非键列）；本轮只把 `docs/migrations/mysql_binary_collation.md` 的不精确表述改正。
+4. **`MYSQL-09` 的 JDBC 侧不改代码**：`jdbc/src/dialect/vendor/mysql.rs` 键列已显式 `utf8mb4_bin`，表默认保留 `utf8mb4_unicode_ci` 是带注释的有意设计（只影响非键列）；本轮只把 `MYSQL__GAP_TRACKER.md` §4.4 的不精确表述改正。
 5. **`HARNESS-08` 与 Round 3 不重复**：Round 3 落的是连接级 `propagate_meta`，本轮是 `prefix_tool_names`（`{server}__{tool}` 注册名）。
 
 #### 跨模块需求（Round 5 输入，累计 12 条）
@@ -639,7 +645,7 @@ cargo test --workspace -j 2 --no-fail-fast                # 全量，无 skip
 ### 4.3 后续事项
 
 1. **~~P0 清零（30 条）~~ 已完成（2026-10-31 Round 1，见 §3.3.5）**；**~~P1 解锁项 + P2 长尾一轮~~ 已完成（2026-11-01 Round 2，见 §3.3.6）**：Wave A（`SandboxGuard::try_enter -> Result` fail-closed）解锁 5 个存储模块，Wave B 20 路并行关闭 63 条 P1/P2，全量 173 targets / 5814 passed / 0 failed。**~~Wave C（§3.3.6 列出的 10 条跨模块需求）~~ 已完成（2026-11-01 Round 3，见 §3.3.7）**：Phase 1 五路落地缝、Phase 2 八路下游接线，全量 173 targets / 5890 passed / 0 failed。下一步：按 §3.3.7 结尾「Round 4 候选」清单（即 §3.3.6 剩余 P1/P2 顺延）逐模块推进。
-2. **~~待裁定 41 条~~ 已完成（2026-10-31 全部裁定，见 §3.3）**：36 项转 `待办`（按 §3.1 的 P0 分组顺序执行）、5 项转 `设计决定（不迁移）`（`COS-08` / `MODEL-13` / `CORE-14` / `CP-13` / `OSS-10`）；`HARNESS-16` 关闭为 `已完成`、`HARNESS-15` 去重退役。执行批次见 §3.3.4。
+2. **~~待裁定 41 条~~ 已完成（2026-10-31 全部裁定，见 §3.3）**：36 项转 `待办`（按 §3.1 的 P0 分组顺序执行）、5 项转 `设计决定（不迁移）`（`COS-08` / `MODEL-13` / `CORE-14` / `CP-13` / `OSS-10`）；`HARNESS-16` 关闭为 `已完成`、`HARNESS-15` 去重退役。执行批次见 §3.3.4。**2026-12-04 改判**：`CORE-14` 由「设计决定（不迁移）」**superseded** 为「进行中」（`agentscope-macros` 已落地但未接线，详见 §3.3 与 CORE tracker）。
 3. **真实后端联调**：MySQL / PostgreSQL / Redis（单机 + 集群）/ MongoDB / Docker 沙箱**已实测通过**（§3.2 + `history/EXTENSIONS_MIGRATION_HISTORY.md`）；仍缺环境：E2B、Kubernetes、MEM 三厂商、CHANNEL 真实租户、Trinity-RFT。
 4. **可选增强（P2，136 条）**：测试密度对齐 Java（如 SKILLS 108 vs 192 `@Test`、POSTGRESQL 53 个 Java 用例未覆盖）；各 tracker §3.5 的 P2 行即候选清单。
 5. **历史遗留（已部分消化）**：ACP `running` 无上限仅在「provider 永不返回且客户端永不取消」时可触发——测试侧竞态已由 `5883c98` 修复，**ACP-01 已降为 P1（`HARNESS-15` 已于 2026-10-31 去重退役，执行归 `ACP-01`）**，动手改设计前需先论证不会误杀健康长任务；`acp_stdio_thought_test` 已改脚本化 SSE，不再依赖 live reasoning（HARNESS-16 注记）；`training::runner` 进程级静态注册表竞争（HARNESS-17）。

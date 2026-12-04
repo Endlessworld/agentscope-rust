@@ -1,7 +1,7 @@
 # NACOS 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **NACOS** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-nacos\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-nacos\`
 > **Java 子模块**：nacos-a2a, nacos-prompt, nacos-skill
 > **Rust 目标**：`crates/agentscope-extensions-nacos/`（波次 C）
 
@@ -16,10 +16,12 @@
 | Java 模块 | `agentscope-extensions-nacos` |
 | Java 子模块 | nacos-a2a, nacos-prompt, nacos-skill |
 | Java 规模 | 主代码 11 个 `.java`（另 4 个 `pom.xml`）2095 行 / 92.3KB；测试 8 文件 2452 行 / 122.0KB；Java `@Test` 合计 120 |
-| Rust crate | `crates/agentscope-extensions-nacos`（11 个 `.rs` + `Cargo.toml`，3050 行） |
+| Rust crate | `crates/agentscope-extensions-nacos`（`src/` **14** 个 `.rs` + `Cargo.toml`，**8269** 物理行 / **7572** 非空行；旧记「11 个 `.rs` / 3050 行」为前轮快照） |
 | 迁移波次 | C |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 92 passed / 0 failed（默认与 `--features http-client` 同））—— 真实 `NacosAiService`（`src/http.rs` + `NacosHttpTransport` seam + `ReqwestNacosTransport`，含 `poll_once`/`spawn_polling`）已落地；P0/P1 语义缺口与 TTL/`invalidate`、A2A capability extensions 保留（Java `5da592b4a`）全部关闭；仅真实 Nacos 服务联调需环境（非代码缺口）。详见 history/NACOS__MIGRATION_HISTORY.md。**2026-10-31 本轮**：NACOS-01/02/03/04/11/15/16 已落地（协议侧 `AgentRegistry`/`AgentCardResolver` 互操作、accessToken 登录与提前刷新、namespace 全路径覆盖、错误分类枚举、envelope 业务码校验），待主智能体统一编译与测试；汇总 tracker 行待回填。**2026-10-31 Round 2**：NACOS-05/06/07 已落地（`endpointType` 实参、请求超时 + 重试/指数退避、心跳重注册），实测 **115 passed / 0 failed（`--features http-client`）**、**113 passed / 0 failed（默认构建）**，`cargo build` EXITCODE=0。**2026-11-01 Round 4**：NACOS-08/09/10/12/13/14 已关闭（非法 transport 上抛、IPv6 host 加方括号、`skill_exists` 诊断出口、退订/`close`、`polling` 端到端与便捷装配、`location` 注释更正），实测 **121 passed / 0 failed（`--features http-client`）**、**120 passed / 0 failed（默认构建）**，两种配置 `cargo build` 均 EXITCODE=0 |
 
+> **静态复核（2026-12-04 第二轮，未跑 cargo）**：`src` **14** 个 `.rs` / **8269** 物理行（**7572** 非空行）/ **138** 个 `#[test]`+`#[tokio::test]` 属性 / `#[ignore]` **0**（§1 的「11 个 `.rs` + 3050 行」与「121 passed」均为 2026-10-31 旧基线，行数增长主要来自 `src/http/**`，非新缺口）。符号抽检均在：`src/http.rs:425 for_namespace`、`:510 unsubscribe_prompt`、`:526 unsubscribe_agent_card`、`:537 close`、`:551 polling`、`src/a2a/registry/mod.rs:363 heartbeat`、`src/skill/mod.rs:252 skill_exists_detailed`。
+>
 > 执行记录见 [history/NACOS__MIGRATION_HISTORY.md](./history/NACOS__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
@@ -57,7 +59,7 @@
 
 | Java 类 / 包 | 职责 | Rust 对应 | 状态 |
 |---|---|---|---|
-| `skill.NacosSkillRepository` | `AgentSkillRepository` 实现：从 Nacos 下载 skill ZIP，解析 SKILL.md 构建 `AgentSkill`；只读；version/label 优先级；`knownSkillNames` 枚举 | `skill::NacosSkillRepository` | **进行中**（**实现 harness `SkillRepository`**：`repo_id`/`source`/`is_writeable`/`repo_kind`/`load` + `write_skill`/`delete_skill` 只读拒绝 ✅；version/label 三级优先级与 `downloadSkillZipBytes` 分派 ✅；但 `getAllSkillNames` 无对应（harness 无「只取名字」方法），`getRepositoryInfo` 无对应结构，见 history/NACOS__MIGRATION_HISTORY.md-缺口 S-3） |
+| `skill.NacosSkillRepository` | `AgentSkillRepository` 实现：从 Nacos 下载 skill ZIP，解析 SKILL.md 构建 `AgentSkill`；只读；version/label 优先级；`knownSkillNames` 枚举 | `skill::NacosSkillRepository` | **已完成**（**实现 harness `SkillRepository`**：`repo_id`/`source`/`is_writeable`/`repo_kind`/`load` + `write_skill`/`delete_skill` 只读拒绝 ✅；version/label 三级优先级与 `downloadSkillZipBytes` 分派 ✅）。**2026-12-04 第二轮更正**：旧记「进行中 / `getAllSkillNames`、`getRepositoryInfo` 无对应」已过时——固有方法 `all_skill_names()`（`src/skill/mod.rs:175`）与 `repository_info()`（`:180`，`Display` 与 Java `toString` 逐字一致）已提供，见 §4.3 NACOS-D05/X06；harness 仍无相应 trait 方法，属设计决定，非未完成项 |
 | `SkillUtil.createFromZip` / `MarkdownSkillParser` | 从 zip 构建 skill（含资源条目、二进制 base64 回退） | `skill::frontmatter::create_from_zip` + `AgentSkill::builder` | **已完成 2026-10-28**（zip 结构校验、资源 key 相对根目录、必填 name/description/正文校验均对齐 Java；见 history/NACOS__MIGRATION_HISTORY.md） |
 | `NacosSkillRepository#adaptNacosSkillZipForYamlFrontmatter` / `normalizeFoldedFlatYaml` | 折叠 Nacos 导出缩进 YAML 续行并重打包 zip | `skill::frontmatter::{adapt_nacos_skill_zip, adapt_skill_md_frontmatter, normalize_folded_flat_yaml}` | 已完成（纯函数；含 `needsQuoting` 引号/转义复刻） |
 | `io.agentscope.core.skill.repository.AgentSkillRepository` / `AgentSkill` | 技能仓库接口/模型 | **harness `agentscope_harness::agent::skill::{SkillRepository, AgentSkill, SkillRepo}`（复用，不重建）** | 已完成 |
@@ -111,6 +113,8 @@
 | `AgentCardResolver` 缓存失效/TTL 策略 | P2 | **已完成（2026-10-31）** | 新增 `NacosAgentCardResolver::with_ttl(Duration)` / `invalidate(name)`；默认 `None` 保持 Java 的永不过期行为。用例 `a_zero_ttl_refetches_the_card`、`a_cached_card_never_expires_without_a_ttl`、`invalidate_drops_a_cached_card`（见 history/NACOS__MIGRATION_HISTORY.md） |
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
+
+> **2026-12-04 第二轮复核补录**：Java 新提交 `1d8f9dc04`（Nacos 3.3.0）已见 §3.5.3/§3.5.4（NACOS-24…27 完成、`NACOS-D04` 设计决定、`NACOS-B02` 因缺 HTTP 接口与 3.3.0 实例验证环境仍阻塞——非代码缺口）；`85fa9a602` / `a4306d63d` / `5154934f1` 无本模块改动。§3.5.1 NACOS-01…16 全部关闭，静态计数更新为 138（未跑 cargo）。§4.1「真实剩余」与 §4.2-3「真实 HTTP 客户端未提供」已过时：`NacosHttpAiService`/`NacosHttpTransport`/`ReqwestNacosTransport` 已落地（NACOS-03/04/06/11 均基于它），详见下文更正。
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`NACOS-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `NACOS-D<NN>` / `NACOS-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
@@ -207,13 +211,13 @@ elease_agent_card_posts_the_card_and_set_as_latest、	he_release_carries_the_end
   - `cargo test -p agentscope-extensions-nacos -j 2 --no-fail-fast`（默认）→ **120 passed / 0 failed / 0 ignored，无 `failures:` 段**（基线 113 → +7：6 条新用例 + `polling_backs_off_exponentially_until_the_cap` 随实现从 `http/reqwest_transport.rs` 移到 `http.rs` 后也进入默认构建）。
   - `cargo test -p agentscope-extensions-nacos --features http-client -j 2 --no-fail-fast` → **121 passed / 0 failed**（基线 115 → +6）。
   - 反向验证（3 处同时回退 → 117 passed / **3 failed**，恢复后重回 120/121 passed）：①`generate_new_url` 去掉 `format_host_for_url` → `a2a::registry::tests::generate_new_url_brackets_ipv6_hosts` FAILED；②`unsubscribe_prompt` 改为直接返回 `false` → `http::tests::unsubscribing_and_close_stop_polling_the_key` FAILED；③`skill_exists_detailed` 把非 not_found 错误折成 `Ok(false)` → `skill::tests::a_non_not_found_failure_is_not_swallowed` FAILED。
-- **已知问题**：无编译/测试阻塞。**2026-10-29 复核**：protocol crate A2A 模型统一已完成（见 history/NACOS__MIGRATION_HISTORY.md）；**`documentationUrl`、`TransportProperties`、`zip` 三项跨模块请求均已关闭**（§4.2-5 / §4.2-6 / §4.2-2）。**真实剩余**：①真实 `NacosAiService`（`reqwest`）未实现（仅 trait + `InMemoryNacosAiService`，归属待裁定，§4.2-3）；②`getAllSkillNames`/`getRepositoryInfo` 无对应（harness `SkillRepository` 缺方法，S-3）；③`SkillRepository::load` 同步 trait 内 `block_on`（§4.2-4）；④`AgentCardResolver` 无 TTL（§3.3）。
+- **已知问题**：无编译/测试阻塞。**2026-10-29 复核**：protocol crate A2A 模型统一已完成（见 history/NACOS__MIGRATION_HISTORY.md）；**`documentationUrl`、`TransportProperties`、`zip` 三项跨模块请求均已关闭**（§4.2-5 / §4.2-6 / §4.2-2）。**真实剩余（2026-12-04 第二轮更正）**：仅 §3.5.3 的 `NACOS-B02`（RAD discovery 分离与原生发布，缺 discovery/publication HTTP 接口与 3.3.0 实例验证环境，非代码缺口）；旧记「①真实 `NacosAiService`（`reqwest`）未实现」已过时——`src/http.rs:392 NacosHttpAiService` 实现整个 trait（`http-client` feature 的 `ReqwestNacosTransport`），②`getAllSkillNames`/`getRepositoryInfo` 已由固有方法 `all_skill_names()`/`repository_info()` 覆盖，③`SkillRepository::load` 同步 `block_on` 已按 runtime flavor 区分（§3.2），④`AgentCardResolver` TTL 已随 NACOS 三条用例落地（§3.3）。
 
 ### 4.2 下一步与阻塞（跨模块需求）
 
 1. ~~**【跨模块依赖】protocol crate 的 `a2a` 子模块不可编译**~~ → **已勘误并关闭（见 history/NACOS__MIGRATION_HISTORY.md）**：protocol 的 A2A 模型可编译，本 crate 已于 2026-10-28 复用（`agentscope-extensions-a2a-client` 为新增 path 依赖）。仅 `AgentRegistry` 仍是本 crate 本地 trait。
 2. ~~**【汇总方/根依赖】`zip = 0.6` 现为 crate 内独立版本声明**~~ → **已完成（2026-10-29）**：`zip = "0.6"` 已登记根 `[workspace.dependencies]`（`default-features = false, features = ["deflate"]`），本 crate 改为 `zip = { workspace = true }`。
-3. **【跨模块】真实 Nacos AI 客户端实现未提供**：`NacosAiService` 仅给出 trait + 内存实现；真实 HTTP 实现是否另立 crate / 归入 protocol 侧，待汇总方裁定。
+3. ~~**【跨模块】真实 Nacos AI 客户端实现未提供**~~ → **已完成（2026-12-04 复核确认，旧记作废）**：`NacosHttpAiService`（`src/http.rs:392`）实现整个 `NacosAiService`（`src/service.rs:299`），默认构建走 `NacosHttpTransport` seam + 假 transport 离线用例，`http-client` feature 提供 `ReqwestNacosTransport`；无需另立 crate，也不归 protocol 侧。
 4. **【可选】nacos-skill 的 `load()` 为同步 trait 方法**：内部用 `block_on` 驱动 async 下载。若 harness 未来为 `SkillRepository` 增加 async 变体，应切换以避免 `block_in_place` 限制。
 5. ~~**【跨模块】protocol `AgentCard` 缺 `documentation_url`**~~ → **已完成（2026-10-29）**：`agentscope_extensions_a2a_client::model::AgentCard` 已新增 `documentation_url`（serde `documentationUrl`，往返用例 `agent_card_serializes_documentation_url`）；本 crate 的 `A2aAgentCard` 已删除本地字段，仅保留 `#[serde(flatten)] inner: AgentCard` 包装（`Deref`/`DerefMut` 转发字段），未改用 `pub type`（保留 `new`/getter 便利方法）。
 6. ~~**【跨模块】`TransportProperties` 未复用**~~ → **已完成（2026-10-29）**：该类型已从 `agentscope-extensions-a2a-server::card` 下沉到 `agentscope-extensions-a2a-client::transport_properties`（server 侧改为 re-export，公共路径 `a2a::card::TransportProperties` 不变）。本 crate **仍保留自己的必填版** `a2a::registry::TransportProperties`（`host: String` / `port: i32`），因其来自 `AgentRegistry::register` 的必填语义，与共享版 `Option` 形态不同，不属重复实现；两者互转见 §3.5 NACOS-01。

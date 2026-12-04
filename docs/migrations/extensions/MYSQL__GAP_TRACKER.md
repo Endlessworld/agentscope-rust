@@ -1,7 +1,7 @@
 # MYSQL 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **MYSQL** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-mysql\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-mysql\`
 > **Java 子模块**：（单模块）
 > **Rust 目标**：`crates/agentscope-extensions-mysql/`（波次 B）
 
@@ -18,8 +18,9 @@
 | Java 规模（实测 2026-10-22） | 主代码 **2106** 行 / 测试 **358** 行（非空行口径，与 rollup「Java 主/测行」列一致；含空行总行数为 2323 / 416）（11 个主类 + 3 个测试类，共 14 个 `.java`；11 个 `@Test`） |
 | Rust crate | `crates/agentscope-extensions-mysql` |
 | Rust 规模（实测 2026-10-26） | `src/` 13 个 `.rs` 文件 / **3179** 行（非空行口径；含空行 3563）+ `Cargo.toml` 19 行；**108 passed / 0 failed**（2026-10-31 实测；2026-10-28 为 71） |
+| Rust 规模（2026-12-04 第二轮静态计数，未运行 cargo） | `src/` **19** 个 `.rs` / **7491** 行 + `tests/` **2** 个 / **499** 行；`.rs` 合计 **7990** 行；`rg -c '#\[(tokio::)?test\]'` **141**（`src` 内联 133 + `tests/` 8：`mysql_integration.rs` 5、`mysql_jdbc_bridge.rs` 3）。用例数已超 §1/§3.1 记录的 129（2026-11-01 Round 5 口径），差额来自 `jdbc_bridge` 门面（`MYSQL-X10`）后续增补。**上一轮记录的 7250 行为旧口径，本行为准** |
 | 迁移波次 | B |
-| 当前状态 | **进行中（§3.5.1 缺口清零；仅余真实 MySQL 环境下的 live 断言）**。2026-11-01 Round 4 实测：默认 **129 passed / 0 failed**（+2 doc）；`--features mysql_async` **128 lib + 5 集成 + 2 doc / 0 failed**（集成走 `AGENTSCOPE_TEST_MYSQL_URL` 门控、未设即 skip，不用 `#[ignore]`）。Round 1 关闭 MYSQL-01/03；Round 2（2026-11-01）关闭 MYSQL-04/05/10/13；**Round 4（2026-11-01）关闭 MYSQL-02（写事务）/MYSQL-06（标识符含 `-`）/MYSQL-07（`MAX(item_index)+1`）/MYSQL-08（`created_at` 刷新）/MYSQL-09（错误码分类）/MYSQL-11（config 表名单一来源）/MYSQL-12（`get_single_versioned`）**，§3.5.1 已无 `待办` 行；**Round 5（2026-11-01）**：P2 残余 `tracing` 埋点补齐（锁获取/释放失败、CAS/版本冲突、连接建立与重连、方言选择、列表批量写失败回滚），并复核确认本 crate 同源 DDL 三处键列 collation 与 Java 一致（MYSQL-26）；以 §3.5 状态列为准 |
+| 当前状态 | **已完成（2026-12-04 第二轮复核：§3.5.1 缺口清零；仅余真实 MySQL 环境 live 断言，属环境门控非缺口）**。2026-11-01 Round 4 实测：默认 **129 passed / 0 failed**（+2 doc）；`--features mysql_async` **128 lib + 5 集成 + 2 doc / 0 failed**（集成走 `AGENTSCOPE_TEST_MYSQL_URL` 门控、未设即 skip，不用 `#[ignore]`）。Round 1 关闭 MYSQL-01/03；Round 2（2026-11-01）关闭 MYSQL-04/05/10/13；**Round 4（2026-11-01）关闭 MYSQL-02（写事务）/MYSQL-06（标识符含 `-`）/MYSQL-07（`MAX(item_index)+1`）/MYSQL-08（`created_at` 刷新）/MYSQL-09（错误码分类）/MYSQL-11（config 表名单一来源）/MYSQL-12（`get_single_versioned`）**，§3.5.1 已无 `待办` 行；**Round 5（2026-11-01）**：P2 残余 `tracing` 埋点补齐（锁获取/释放失败、CAS/版本冲突、连接建立与重连、方言选择、列表批量写失败回滚），并复核确认本 crate 同源 DDL 三处键列 collation 与 Java 一致（MYSQL-26）；以 §3.5 状态列为准。**旧记「进行中」已过时** |
 
 > 执行记录见 [history/MYSQL__MIGRATION_HISTORY.md](./history/MYSQL__MIGRATION_HISTORY.md)。
 
@@ -59,7 +60,7 @@
 | `MysqlRemoteSnapshotClient` | `JdbcRemoteSnapshotClient` | 已完成 | `impl RemoteSnapshotClient` |
 | `MysqlSandboxExecutionGuard` | `JdbcSandboxExecutionGuard` | 已完成 | `try_enter`/`release`/`is_held`/`active_count`；lease Drop 自动释放 |
 | `MysqlDistributedStore` 组合 | `MysqlDistributedStore` | 已完成 | 4 组件 + `isolation_scope`；`to_harness_distributed_store()` |
-| 单元测试（无真实 MySQL） | Java 测试 358 行 / 11 `@Test` | 已完成 | 内存后端 **71 passed / 0 failed**（2026-10-28 主会话复跑；2026-10-26 静态统计 70 个 test 属性 = 49 `#[test]` + 21 `#[tokio::test]`，实测比静态多 1） |
+| 单元测试（无真实 MySQL） | Java 测试 358 行 / 11 `@Test` | 已完成 | 内存后端 **71 passed / 0 failed**（2026-10-28 主会话复跑；2026-10-26 静态统计 70 个 test 属性 = 49 `#[test]` + 21 `#[tokio::test]`，实测比静态多 1）。**2026-12-04 复核**：静态计数 `src` 内联 **133** + `tests/` **8** = **141** 个用例（§4.1 记录的 129 为 Round 5 时点，后续 `jdbc_bridge` 增补） |
 
 ### 3.2 待办 / 后续增强（P1/P2）
 | 缺口项 | 说明 | 状态 |
@@ -80,7 +81,7 @@
 | **状态 key / session id 长度校验** | Java `validateStateKey`/`validateSessionId` 限长 255 且 key 非空；本 crate 仅校验 `session_id` 非空，**不限长、不校验 `state_key`** | **已完成（2026-10-31，history/MYSQL__MIGRATION_HISTORY.md）**：新增 `validate_state_key` + `MAX_STATE_IDENTIFIER_LENGTH = 255`（`require_session_id` 亦限长），接入 `save_if_version`/`read_version`/`save_list_impl`。测试：`state_key_validation_mirrors_java` |
 | **`truncateAllSessions` / `clearAllSessions`** | Java 提供测试/运维清理入口；本 crate 无对应 API（`delete` 仅按会话） | **已完成（2026-10-31，history/MYSQL__MIGRATION_HISTORY.md）**：`MysqlAgentStateStore::truncate_all_sessions()`（`TRUNCATE TABLE db.table`，返回 0，同 Java）；Java 已 `@Deprecated` 的 `clearAllSessions()`（`DELETE FROM` + 行数）**不迁移**（Java 自身指向 `truncateAllSessions`）。测试：`truncate_all_sessions_clears_rows` |
 | **`getDataSource` 访问器** | Java `getDatabaseName`/`getTableName`/`getDataSource`；本 crate 有前两者，无后者（后端 trait 抽象下不适用） | 设计决定（不迁移） |
-| MySQL 键列二进制排序（`2349533a1`） | 本 crate `store/dialect.rs` 的 `namespace_path`/`item_key` 早已 `COLLATE utf8mb4_bin`；**同族修复（2026-10-20）落在 `agentscope-extensions-jdbc`**：其 `dialect/vendor/mysql.rs` 的会话状态表 `session_id`/`state_key` 与快照表 `snapshot_id` 已补 `CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`。存量库仍需手工 ALTER，见 `docs/migrations/mysql_binary_collation.md` | 已完成（2026-10-20） |
+| MySQL 键列二进制排序（`2349533a1`） | 本 crate `store/dialect.rs` 的 `namespace_path`/`item_key` 早已 `COLLATE utf8mb4_bin`；**同族修复（2026-10-20）落在 `agentscope-extensions-jdbc`**：其 `dialect/vendor/mysql.rs` 的会话状态表 `session_id`/`state_key` 与快照表 `snapshot_id` 已补 `CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`。存量库仍需手工 ALTER，见 §4.4 | 已完成（2026-10-20） |
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
 
@@ -157,7 +158,7 @@
 - **已知问题**：无阻塞。真实 MySQL 集成测试待环境。
 
 ### 4.2 下一步与阻塞
-1. **跨模块待汇总项（不改动其它 crate）**：harness `DistributedStore` 仅含 `agent_state_store` + `isolation_scope`（实测 `crates/agentscope-harness/src/agent/distributed_store.rs:14-17` 仅两字段），而 Java 版含 `base_store`/`sandbox_snapshot_spec`/`sandbox_execution_guard`（另 `message_bus`/`async_tool_registry`/`task_repository`/`session_turn_gate`/`team_client`，后者此前亦遗漏）。本 crate 已在 `MysqlDistributedStore` 内保留全量 4 组件并通过 `to_harness_distributed_store()` 输出 harness 子集；是否扩展 harness `DistributedStore`（EXTENSIONS_GAP_TRACKER §2.2）仍待汇总方裁定。**实测补充**：harness `HarnessAgent` 目前也**只**从 `DistributedStore` 取 `agent_state_store`（`harness_agent.rs:1759/1890`），`base_store`/`snapshot_spec`/`guard` 在 harness 侧**无任何消费点**——即便扩展 `DistributedStore` 字段，也需 harness 侧同步接线才算真正生效。**已完成（2026-10-29 勘误）**：原记「harness 仅 2 字段、仍待裁定」，实际 2026-10-28 harness 新增 `base_store`/`sandbox_snapshot_spec`/`sandbox_execution_guard` 三个可选槽位，本 crate 已投影；依据文末「2026-10-28 执行记录：`DistributedStore` 复合槽位投影（§4.2 已解决）」
+1. **跨模块项（已裁定并落地，保留历史）**：harness `DistributedStore` 旧版仅含 `agent_state_store` + `isolation_scope`，而 Java 版含 `base_store`/`sandbox_snapshot_spec`/`sandbox_execution_guard`（另 `message_bus`/`async_tool_registry`/`task_repository`/`session_turn_gate`/`team_client`，后者此前亦遗漏）。**已完成（2026-10-29 勘误，2026-12-04 复核确认）**：2026-10-28 harness 新增 `base_store`/`sandbox_snapshot_spec`/`sandbox_execution_guard` 三个可选槽位（`EXTENSIONS_GAP_TRACKER.md` §2.2 已裁定），本 crate 已在 `MysqlDistributedStore` 内保留全量 4 组件并通过 `to_harness_distributed_store()` 填满槽位；原「仍待汇总方裁定」**已作废**，下方历史实测补充保留作追溯
 2. **harness `SandboxExecutionGuard` 为具体 struct 而非 trait**（实测 `crates/agentscope-harness/src/agent/sandbox/guard.rs:13 pub struct SandboxExecutionGuard`，提供 `try_enter/release/is_held`）：故本 crate 无法 `impl` 之，改为镜像 Java API 的具体类型 `MysqlSandboxExecutionGuard`（`try_enter`/`release`/`is_held`/`active_count`）。已记入本 §4.2。**已完成（2026-10-29 勘误）**：原记「harness guard 为具体 struct 无法 `impl`」，实际 2026-10-28 harness 新增 `SandboxGuard` trait，`MysqlSandboxExecutionGuard` 已 `impl SandboxGuard`（见 §2 映射表同行）
 3. **真实驱动适配器**：**已完成（2026-10-31，history/MYSQL__MIGRATION_HISTORY.md）** —— `MysqlAsyncBackend`（feature `mysql_async`）实现 4 个后端 trait，构造期 ping；未开 feature 时为 `DriverUnavailable` 存根。默认构建仍不引入驱动依赖。
 4. ~~监点（`tracing`）与真实 MySQL 集成测试可作为后续 P1/P2。~~ **已完成（2026-10-31，history/MYSQL__MIGRATION_HISTORY.md P2-1）**：`tracing` 日志点已补，集成测试已为 env 门控用例。
@@ -165,7 +166,7 @@
 6. **`saveIfVersion(0)` 重复键回退**：**已完成（2026-10-31，MYSQL-01）**——此前「Java MySQL 版无回退」的勘误前提已被推翻（`1524b3191` 的 `saveIfVersion` 在 INSERT 返回 UNVERSIONED 后确有 `updateIfVersion(.., 0L)`）。Rust 已补：`Some(0)` 的 INSERT 冲突后 `UPDATE ... WHERE version = 0`，仍是单条件语句，CAS 原子性不变；§3.2 与 MYSQL-01 已同步。
 7. **会话键格式迁移（2026-11-01，本 crate 内已改，运维需知）**：`session_id` 列现为 Java 同格式 `user:session`（此前为 `0x1F` 分隔）。若库中已有旧格式行，读路径按 `user:session` 拼接就**查不到旧行**（表现为「数据missing」而非报错）。迁移方式：`UPDATE agentscope_sessions SET session_id = REPLACE(session_id, CHAR(31), ':') WHERE session_id LIKE CONCAT('%', CHAR(31), '%')`（先备份；两行冲突时以新写入为准），或按业务晚些时间直接 `TRUNCATE`。无 Java/Rust 共库需求时可直接清库。
 8. **与 jdbc 侧同源 DDL 的保平（2026-11-01 Round 5）**：本 crate 自带的三份 DDL 与 Java 逐字对齐（会话表/store 表/快照表），其中**快照表**带 `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 ROW_FORMAT=DYNAMIC`（`src/snapshot/mod.rs:37`）。`agentscope-extensions-jdbc` 的 MySQL 快照表 DDL 缺表级 `ENGINE`/`CHARSET`（该侧 `JDBC-09` 正在补），属**同源实现需保平**，本 crate 不改 jdbc。
-8. **【跨模块需求】JDBC 会话表的表级 collation（2026-11-01 Round 4 复核，本模块无权改）**：本 crate 三处 DDL 的**键列**均已是 `utf8mb4_bin`（MYSQL-14/15/16），且会话表**表级默认仍是 `utf8mb4_unicode_ci`（与 Java `createTableIfNotExist` 逐字一致，属 MYSQL-14 已确认的对齐项，本轮不改）**。仍未对齐的是**另一个 crate**：`crates/agentscope-extensions-jdbc/src/dialect/vendor/mysql.rs:79` 的会话状态表表级默认仍为 `utf8mb4_unicode_ci`（其 `session_id`/`state_key` 已按 `2349533a1` 显式钉 `utf8mb4_bin`）。**需要**：①JDBC 模块把该 DDL 的表级默认改为 `utf8mb4_bin`；②主智能体在 `docs/migrations/mysql_binary_collation.md` 补一段「JDBC 会话表表级默认 collation 变更 + 存量库 `ALTER TABLE ... CONVERT TO CHARACTER SET` 注意事项」（本子智能体不得改 `docs/migrations/`）。
+9. **【跨模块需求】JDBC 会话表的表级 collation（2026-11-01 Round 4 复核，本模块无权改）**：本 crate 三处 DDL 的**键列**均已是 `utf8mb4_bin`（MYSQL-14/15/16），且会话表**表级默认仍是 `utf8mb4_unicode_ci`（与 Java `createTableIfNotExist` 逐字一致，属 MYSQL-14 已确认的对齐项，本轮不改）**。仍未对齐的是**另一个 crate**：`crates/agentscope-extensions-jdbc/src/dialect/vendor/mysql.rs:79` 的会话状态表表级默认仍为 `utf8mb4_unicode_ci`（其 `session_id`/`state_key` 已按 `2349533a1` 显式钉 `utf8mb4_bin`）。**需要**：①JDBC 模块把该 DDL 的表级默认改为 `utf8mb4_bin`；**处置（2026-12-04）**：①按 `JDBC__GAP_TRACKER.md` 的 JDBC-13 复核结论，JDBC 会话表的表级默认保留 `utf8mb4_unicode_ci`（与 Java 逐字一致，只影响非键列），不再改；②存量库的 collation 迁移与 `CONVERT TO CHARACTER SET` 注意事项已并入本文件 §4.4。
 
 ### 4.3 与 Java 的已知差异（有意为之，非缺口）
 
@@ -183,7 +184,7 @@
 
 | 编号 | 项 | Rust 实现 | 与 Java 的差异 | 为何保留（收益/依据） |
 |---|---|---|---|---|
-| MYSQL-X01 | 键列 `COLLATE utf8mb4_bin` | `src/state/mod.rs:66-81`、`src/store/dialect.rs:99-117`、`src/snapshot/mod.rs:27-38` 三处 DDL 均只在**键列**钉 binary collation，payload 列沿用表默认 `utf8mb4_unicode_ci` | 与 Java `main`（#3288 / `2349533a1`）**一致**；相对「旧版 DDL（键列大小写不敏感）」是有意差异：不改则 `README.md`/`readme.md`、`alice`/`Alice` 在主键上互相覆盖 | 存量库需手工 `ALTER TABLE ... MODIFY <key> VARCHAR(...) COLLATE utf8mb4_bin`（附查重 SQL、低峰执行、已写大小写变体键会丢其中一行、回滚），脚本与告警见 `docs/migrations/mysql_binary_collation.md` |
+| MYSQL-X01 | 键列 `COLLATE utf8mb4_bin` | `src/state/mod.rs:66-81`、`src/store/dialect.rs:99-117`、`src/snapshot/mod.rs:27-38` 三处 DDL 均只在**键列**钉 binary collation，payload 列沿用表默认 `utf8mb4_unicode_ci` | 与 Java `main`（#3288 / `2349533a1`）**一致**；相对「旧版 DDL（键列大小写不敏感）」是有意差异：不改则 `README.md`/`readme.md`、`alice`/`Alice` 在主键上互相覆盖 | 存量库需手工 `ALTER TABLE ... MODIFY <key> VARCHAR(...) COLLATE utf8mb4_bin`（附查重 SQL、低峰执行、已写大小写变体键会丢其中一行、回滚），脚本与告警见 §4.4 |
 | MYSQL-X02 | 四个 backend trait 缝 + 同步/异步桥 | `StateBackend` / `SqlBackend` / `SnapshotBackend` / `LockBackend`（`src/state/mod.rs:100-256` 等），`MysqlAsyncBackend` 用一个 1-worker runtime `block_on` 驱动 async 驱动（`src/driver/real.rs:1-30`） | Java 组件直接拿 `DataSource` 每条语句 `getConnection()`；Rust 由 trait 注入，单测零网络 | 无 MySQL 服务器即可跑 108 个单测；驱动可替换（`mysql_async` / `jdbc_bridge`）；代价是同步缝需 `spawn_blocking`（guard 已做） |
 | MYSQL-X03 | trait 签名无 `Result` 的写/读入口吞错 | `BaseStore::put/delete/get`、`AgentStateStore::save/delete/get` 失败返回 `()`/`None`（`src/store/mod.rs:191-247`、`src/state/mod.rs:512-596`），同时提供 `try_put`/`try_put_if_version`/`try_build`/`save_if_version` 等可报错入口 | Java `JdbcStore`/`MysqlAgentStateStore` 每个方法都 `throw RuntimeException` | 由 harness/core trait 签名决定，crate 内不能改；生产调用应走 `try_*`（尤其写路径），否则数据库故障会表现为「写入成功但无数据」 |
 | MYSQL-X04 | 锁租约生命周期 | `MysqlLockLease` 实现 `Drop` 自动 `RELEASE_LOCK`，并按 lock name 记账；`is_held` 走 `SELECT IS_USED_LOCK(?)`（`src/guard/mod.rs:126-232`、`src/driver/real.rs:670-700`） | Java 只在 `SandboxLease.close()` 里 `RELEASE_LOCK` + `Connection#close()`；Java 接口无 `isHeld`/`activeCount` | 忘关租约也不会泄漏锁（Java 忘 close 会占着连接直到池超时）；`IS_USED_LOCK` 能看跨进程占用，Java 无此能力 |
@@ -196,6 +197,47 @@
 | MYSQL-X11 | feature 门控与失败语义 | `default` 无驱动；`mysql_async` 开真驱动；未开时 `MysqlAsyncBackend::connect` 与 `MysqlJdbcStore::build` 返 `DriverUnavailable`（`src/driver/stub.rs`、`src/jdbc_bridge/stub.rs`） | Java 无 feature 概念，缺驱动是运行期 `ClassNotFoundException` | 默认构建零重依赖；且**失败前置到构造期**，不会出现「看似可用却静默丢写」的 store |
 | MYSQL-X12 | 保存后返回的版本 | `save_single_versioned` = UPSERT + 同连接 `SELECT version`（`src/driver/real.rs:232-262`） | Java `saveIfVersion(UNVERSIONED)` = `save()`（连接 A）+ `readVersion()`（连接 B），竞争窗口更大 | 同连接写后读已优于 Java，但并发写者仍可能让自己的返回值变成「别人写入的版本」；保留语义、**仅需修正 `src/driver/real.rs:232-240` 文档措辞**（不要声称一定是本次写入的版本） |
 | MYSQL-X13 | 存在性判定 | `SELECT COUNT(*) ... > 0`（`src/driver/real.rs:445-460`、`:655-666`） | Java `SELECT 1 ... LIMIT 1` | 语义等价；`COUNT(*)` 在 `session_id` 索引上代价可接受，换 `EXISTS` 属微优化（可随 MYSQL-12 一并处理） |
+
+### 4.4 存量库迁移：键列二进制排序规则（`COLLATE utf8mb4_bin`）
+
+> 对应 Java `2349533a1`（#3288）。代码侧落点：本 crate `src/store/dialect.rs`（store 表）、`src/state/mod.rs`（会话表）、`src/snapshot/mod.rs`（快照表），以及 `agentscope-extensions-jdbc` 的 `dialect/vendor/mysql.rs`（会话/快照/技能表）。**新建库无需处理，存量库必须手工迁移。**
+
+**为什么**：`DEFAULT CHARSET=utf8mb4` 不带 `COLLATE` 时键列继承该字符集的默认排序规则（MySQL 8.0+ `utf8mb4_0900_ai_ci`；5.7 / MariaDB `utf8mb4_general_ci`），都是**大小写不敏感**。于是 `put(ns, "README.md", A)` 之后再 `put(ns, "readme.md", B)` 会命中同一主键，`ON DUPLICATE KEY UPDATE` 静默把 A 覆盖成 B（两个 key 的 `get` 都返回 B）。新 DDL 只在**键列**钉 `utf8mb4_bin`，payload 列（`value_json` / `state_data`）保留表默认，避免改变 `LIKE` 等非键列语义。
+
+| 逻辑表 | 默认表名 | 需迁移的键列 |
+| --- | --- | --- |
+| KV / 命名空间存储 | `agentscope_store` | `namespace_path`、`item_key` |
+| 会话状态 | `agentscope_sessions`（本 crate）/ `agentscope_session_state`（jdbc 方言） | `session_id`、`state_key` |
+| 快照 | `agentscope_snapshots` | `snapshot_id` |
+
+表名可配置（`TableNameConfig`：`prefix` 默认 `agentscope_`，或用 `store_table_name` / `session_state_table_name` / `snapshot_table_name` 全名覆盖），脚本中的表名请替换为实际值。
+
+**迁移脚本**（幂等；先 `mysqldump` 或表快照，低峰执行——DDL 会锁表重建索引）：
+
+```sql
+ALTER TABLE agentscope_store
+  MODIFY namespace_path VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  MODIFY item_key       VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;
+
+ALTER TABLE agentscope_snapshots
+  MODIFY snapshot_id VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;
+```
+
+会话表同理（`session_id` / `state_key` 两列，`VARCHAR(255)`）；执行前用 `SHOW CREATE TABLE <t>\G` 核对字符集与长度与当前 DDL 一致。
+
+**迁移前查大小写变体键**（旧排序规则下它们不可能共存，通常为空；非空说明有历史脏数据，需人工决定保留哪一行）：
+
+```sql
+SELECT LOWER(namespace_path) lp, LOWER(item_key) lk, COUNT(*) c
+FROM agentscope_store
+GROUP BY lp, lk
+HAVING c > 1;
+```
+
+**影响与回滚**：
+- 迁移后键比较、以及 `namespace_path` 的前缀 `LIKE 'x%'` 都变为大小写敏感；按上面的检查为空时不会丢数据。
+- 回滚即把列改回原排序规则（如 `utf8mb4_unicode_ci`）；回滚后大小写变体键会再次互相覆盖，故不建议回滚。
+- JDBC 侧会话表的**表级默认**仍是 `utf8mb4_unicode_ci`（键列已 `utf8mb4_bin`，表默认只影响非键列 `state_data`，与 Java 逐字一致，见 `JDBC__GAP_TRACKER.md` 的 JDBC-13），因此存量库只需迁移键列，**不要** `CONVERT TO CHARACTER SET`（会重写整表并改变非键列比较语义）。
 
 ## 5. 执行约定（所有会话必须遵守）
 - 开工前：读本文件 + `docs/migrations/MIGRATION_GAP_TRACKER.md` + `git status`；确认 `cargo build -p agentscope-extensions-mysql` 基线。

@@ -3,7 +3,7 @@
 > **定位**：本文件仅承载**方案**（模块清单、crate 映射、波次编排、并行约束）。
 > **进度与缺口清单**：见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md`（汇总 / 我的职责）+ 每个模块的 `<MODULE>__GAP_TRACKER.md`（子任务独立 tracker）。
 > **上游**：`docs/migrations/MIGRATION_PLAN.md`（core + harness 方案）、`docs/migrations/MIGRATION_GAP_TRACKER.md`。
-> **Java 源**：`E:\local-github\agentscope-java\agentscope-extensions\`（排除 `agentscope-spring-boot-starters`）
+> **Java 源**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\`（排除 `agentscope-spring-boot-starters`；旧文档记的 `E:\local-github\...` 在本机不存在）
 > **Rust 目标**：`crates/agentscope-extensions-<module>/`（已在根 `Cargo.toml` 注册为 workspace member）
 
 ## 1. 范围与原则

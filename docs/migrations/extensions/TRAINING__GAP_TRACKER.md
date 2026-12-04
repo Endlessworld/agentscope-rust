@@ -1,7 +1,7 @@
 # TRAINING 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **TRAINING** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-training\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-training\`
 > **Java 子模块**：backend/reward/runner/strategy
 > **Rust 目标**：`crates/agentscope-extensions-training/`（波次 C）
 
@@ -17,7 +17,7 @@
 | Java 子模块 | backend/reward/runner/strategy |
 | Java 规模（2026-10-22 实测） | 主代码 20 文件 / 3275 总行（有效行 1463）/ 测试 19 文件 / 3457 总行（有效行 2008）；主 20 个顶层类（+8 个嵌套类）；17 个测试类带 `@Test`，`@Test` 共 166 |
 | Rust crate | `crates/agentscope-extensions-training` |
-| Rust 规模（2026-10-31 Round 2 实测） | 5 个源文件；`runner.rs` 2933 行（其余未变：`backend.rs` 748、`lib.rs` 34、`reward.rs` 107、`strategy.rs` 720）；**91 个测试**（源码计数：`#[test]` 68 + `#[tokio::test]` 23；分模块 strategy 18 / backend 17 / reward 3 / runner 53） |
+| Rust 规模（2026-12-04 第二轮静态计数，未运行 cargo） | `src/` **5** 个 `.rs` / **5251** 物理行（**4784** 非空行），逐文件 `runner.rs` 3446 / `backend.rs` 935 / `strategy.rs` 730 / `reward.rs` 108 / `lib.rs` 32；`rg -c '#\[(tokio::)?test\]'` 求和 **99**（`runner` 60 / `backend` 18 / `strategy` 18 / `reward` 3）。旧记「runner.rs 2933 行 / 91 test」为 2026-10-31 Round 2 快照；2026-11-01 Round 4 实测 99 passed / 0 failed 见 §4.1 |
 | 迁移波次 | C |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 82 passed / 0 failed；随后本轮再补 TRAIN-01（P0）/ TRAIN-11 / HARNESS-17 守卫，源码计数 87，待主智能体实测回填）—— 代码面 P0/P1/P2 全清（注册表去进程全局化、`shadow_pool_capacity` 接线、`TrainingHook` 卸载、测试串行锁删除）；余 live 联调 P2-1 需环境（非代码缺口）。历史见 history/TRAINING__MIGRATION_HISTORY.md（**注**：2026-10-31 全量对齐复核新增 1×P0 + 2×P1，见 §3.5，本行「全清」仅指 2026-10-31 之前的清单） **2026-10-31 Round 2**：TRAIN-02（hook 后台 spawn）与 TRAIN-03（未绑定告警/计数）**已完成**；TRAIN-10 本 crate 侧已完成（`Arc` 依赖解除，`HarnessAgent` 可绑定），`attach_to(builder)` 仍待 harness 句柄补字段（§4.2 末）；实测 **91 passed / 0 failed**（`-j 2`） **2026-11-01 Round 3（Wave C）**：harness `HarnessAgentHandle` 补 `description()`/`sys_prompt()`/`max_iters()`（提交 `1f17724`）后，`TrainingRunner::attach_to(builder)` / `attach_to_with(builder, cb)` 已落地，`TRAIN-10` **已完成**；实测 **93 passed / 0 failed**（`-j 2`） **2026-11-01 Round 4**：TRAIN-04/05/06/07/08/09 **已完成**（shadow 独立 Toolkit + `todo_write` 重绑、run 计数无条件清理、adapter 能力位补全、`sample_rate` 改 `Result`、hook `order()=-500`、100% 采样 permit 用例），实测 **99 passed / 0 failed**（`-j 2`）；TRAIN-10 已于 Wave C（`d153cf5`）落地，本轮复核确认无需重做 **2026-11-01 Round 5**：`HARNESS-17` 收口 — 注册表实例级（`RunRegistry::new` / `TaskExecutionRegistry::new`，`TrainingRouter::new` 默认一 router 一套）经复核已在 Round 1 落地；本轮把 `global()` / `with_global_registries` 在文档与注释中标为 **legacy 兼容入口（默认路径与测试都不依赖）**，测试侧无任何 `clear_all()` 跨用例依赖；默认并行度（不加 `-j`）连跑 3 次 + `-j 2` 1 次均 **99 passed / 0 failed** |
 | 2026-10-31 全量对齐复核 | 按 BRIEF 逐文件复核 Java 20 个类 → 新增 §3.5（`TRAIN-01`..`TRAIN-25`）与 §4.3（`TRAIN-D01`..`D06` / `TRAIN-X01`..`X11`）；结论：**新增 1 项 P0（hook 路径丢失训练标记）、2 项 P1（hook 内联阻塞生产调用、bind 遗漏静默直通）+ 6 项 P2 + 2 项待裁定**。§1–§4.2 历史内容未改 |
@@ -111,8 +111,12 @@
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
 
+> **2026-12-04 第二轮复核补录**：Java `agentscope-extensions-training` 在 `85fa9a602` / `1d8f9dc04` / `a4306d63d` / `5154934f1` 等新提交中无改动；TRAIN-01…11 与 TRAIN-12…25 全部关闭/设计决定（§3.5.1 / §3.5.2），无新缺口。静态计数 99（未跑 cargo），旧记 82/91/93 均为前轮快照。§1 当前状态行与 §4.1 Round 5 已收口，唯一未关闭项 P2-1（live Trinity 联调）为非代码缺口，需环境。
+
 > 复核基线：Java `main` @ `1524b3191`（本机 `D:\IdeaProjects\agentscope-java`），模块主代码 **20 个类 / 约 2.9k 行**（backend 5 / reward 1 / runner 8 / strategy 6，含 `TrainingSelectionStrategy`）；Rust 工作树 HEAD 见仓库，`crates/agentscope-extensions-training` **5 个源文件 / 约 3.6k 行 / 82 个测试**（既有实测，本轮未跑 cargo）。存量 §3.1–§3.5 历史清单保持原样，未重新编号。
 > 编号规则：`TRAIN-NN`（缺口/待裁定，状态 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；差异另有 `TRAIN-D<NN>` / `TRAIN-X<NN>` 系列（见 §4.3）。编号本模块内唯一、单调递增，不复用历史编号。
+> **静态复核（2026-12-04 第二轮，未跑 cargo）**：`src` **5** 个 `.rs` / **5251** 物理行（**4784** 非空行）/ **99** 个 `#[test]`+`#[tokio::test]` 属性 / `#[ignore]` **0**（与 §1「2026-11-01 Round 4 实测 99 passed」一致；无 `tests/` 目录）。符号抽检均在：`src/strategy.rs:347 try_of`（TRAIN-07）、`src/runner.rs:1402 order`（TRAIN-08）、`:707 ShadowAgentBlueprint`、`:1346 shadow_rounds`、`:1355 annotation_provider`（TRAIN-01/11）、`:1541 attach_to`（TRAIN-10）。**旧记「进程级注册表/`clear_all()` 为既有测试并发风险」已过时**：Round 5 已确认 `TrainingRouter::new` 默认一 router 一套实例注册表，测试零 `clear_all()` 依赖、`registry_test_lock` 已删，默认并行度连跑 3 次全绿（见 §4.1 Round 5 / §4.2 HARNESS-17）；`global()`/`with_global_registries` 仅作 legacy 兼容入口。
+>
 > 执行记录见 [history/TRAINING__MIGRATION_HISTORY.md](./history/TRAINING__MIGRATION_HISTORY.md)。
 
 ### 3.5.1 缺口与待裁定

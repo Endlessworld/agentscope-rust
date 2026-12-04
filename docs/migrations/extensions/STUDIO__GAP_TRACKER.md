@@ -1,7 +1,7 @@
 # STUDIO 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **STUDIO** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-studio\`
+> **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-studio\`
 > **Java 子模块**：`io.agentscope.core.studio` + `io.agentscope.core.tracing.telemetry`
 > **Rust 目标**：`crates/agentscope-extensions-studio/`（波次 C）
 
@@ -17,11 +17,13 @@
 | Java 子模块 | `io.agentscope.core.studio` + `io.agentscope.core.tracing.telemetry` |
 | Java 规模（实测 2026-10-22） | 主代码 28 文件 / **4305 行**（非空行 3738）；测试 10 文件 / **1837 行**（非空行 1554）；`@Test` 方法 91 个 |
 | Rust crate | `crates/agentscope-extensions-studio` |
-| Rust 规模（实测 2026-10-31） | 19 个 `.rs` / **6998 行**（非空行 6363）/ **92 个内联测试**（62 `#[test]` + 30 `#[tokio::test]`）—— 上列为复核时点快照；同日本轮又新增 3 内联 + 1 集成测试（见下注）|
+| Rust 规模（2026-12-04 第二轮静态计数，未运行 cargo） | `src/` **19** 个 `.rs` / **8552** 物理行（**7788** 非空行）；`tests/manager_input_loop.rs` **1** 例 / 139 物理行（125 非空行）。`rg -c '#\[(tokio::)?test\]'` 逐文件求和 **112**（内联 111 + 集成 1），旧记 92/6998 为前轮快照；2026-11-01 Round 4 实测 109 内联 + 1 集成 = 110 passed，见 §4.1 |
 | 迁移波次 | C |
-| 当前状态 | **存量 §3.1–§3.4 口径：已完成**（P1/P2 清零；2026-10-31 实测 92 passed / 0 failed）—— Socket.IO 真实传输 + OTLP 降级导出 + `TelemetryTracing` 已落地；`StudioManager` 自动装配与多模态抽取为「设计决定（不迁移）」（§4.2 第 4 条），仅 §4.2 第 6 条 `format` span 自动接线保留为**跨模块需求**（core 无 formatter 钩子）。**2026-10-31 全量复核另开 §3.5 缺口（2 P0 / 4 P1 / 5 P2），其中 STUDIO-01/02/04 当日已修复，余 STUDIO-05/06 与 P2，状态以 §3.5.1 为准**。**2026-11-01 Round 4 后 §3.5.1 的 7 项已全部关闭（109 内联 + 1 集成 passed / 0 failed），表中已无 `待办` 行**。历史见 history/STUDIO__MIGRATION_HISTORY.md |
+| 当前状态 | **存量 §3.1–§3.4 口径：已完成**（P1/P2 清零；2026-11-01 Round 4 实测 109 内联 + 1 集成 = 110 passed / 0 failed）—— Socket.IO 真实传输 + OTLP 降级导出 + `TelemetryTracing` 已落地；`StudioManager` 自动装配与多模态抽取为「设计决定（不迁移）」（§4.2 第 4 条）。**2026-10-31 全量复核另开 §3.5 缺口（2 P0 / 4 P1 / 5 P2），其中 STUDIO-01/02/04 当日已修复，余 STUDIO-05/06 与 P2，状态以 §3.5.1 为准**。**2026-11-01 Round 4 后 §3.5.1 的 13 项已全部关闭（109 内联 + 1 集成 passed / 0 failed），表中已无 `待办` 行；2026-12-04 第二轮静态计数 112（见上）**。历史见 history/STUDIO__MIGRATION_HISTORY.md |
 | 行数口径 | Java 4305/1837 与 Rust 5048 均为**物理行**（含空行/注释）；非空行口径 Java 3738/1554、Rust 4578。汇总 tracker 的 3700/1452 与之同族，需按口径换算 |
 
+> **静态复核（2026-12-04）**：`src` **19** 个 `.rs` / **8552** 物理行（**7788** 非空行）/ **111** 个 `#[test]`+`#[tokio::test]` 属性 / `#[ignore]` **0**；`tests/manager_input_loop.rs` **1** 例，合计 **112**（`rg -c '#\[(tokio::)?test\]'`，未跑 cargo；同 2026-11-01 口径的 109 内联 + 1 集成已增长，**属新增覆盖而非新缺口**）。符号抽检均在：`src/telemetry/tracing.rs:553 on_format`（STUDIO-12）、`src/studio/socket_io.rs:320 ConnectionState`/`:433 wait_ready`（STUDIO-03）、`src/studio/socket_io.rs:643` 与 `src/studio/websocket.rs:66 input_registry`（STUDIO-01）、`src/telemetry/extractors.rs:438 redact_message_payloads`（§3.5.3 `85fa9a602`）、`src/studio/user_agent.rs:31 TerminalIo`/`:95 agent_id`（STUDIO-10/11）、`src/studio/pojo.rs:214 agent_id`。消息载荷脱敏已随 `85fa9a602` 落地；多模态 OTel part 仍是 Java TODO，属「设计决定（不迁移）」；`format` span 已由 STUDIO-12 经 core `OnFormat` 自动接线，不再是跨模块需求。
+>
 > 执行记录见 [history/STUDIO__MIGRATION_HISTORY.md](./history/STUDIO__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
@@ -108,6 +110,8 @@
 | 多模态内容部件抽取 | TODO(multi-modal) | **已完成（设计决定，不迁移）**（2026-10-31） | Java 侧同为 TODO 占位：`AttributesExtractors.java:400` / `:461` / `:503` / `:548` 四处 `// TODO: support multi modal content`，其中 `:548` 对 `VideoBlock` 也只回一个 `<VideoBlock is not supported>` 文本块。Rust `block_to_part`（`telemetry/extractors.rs:316`）对 Image/Audio/Video 返回 None，行为等价；跟随上游即可 |
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
+
+> **2026-12-04 第二轮复核补录**：Java 侧 `agentscope-extensions-studio` 在 `85fa9a602`（文档脱敏，已见 §3.5.3）之后无新提交；STUDIO-01…13 全部关闭（§3.5.1 / §3.5.2），无新缺口。静态计数 112（内联 111 + 集成 1），旧记 92/111 均为前轮快照。§4.2 第 6 条「`format` span 需宿主调 `call_format`」已被 `ExtensionPoint::OnFormat` + `TelemetryTracing::on_format` 取代（STUDIO-12），见该条已解决注释。
 
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-studio` 主代码 28 文件 / 4305 行；`@Test` 91）；Rust 工作树 `crates/agentscope-extensions-studio` 19 个 `.rs`（本 crate 既有实测 92 用例）。
 > 本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**；与历史结论冲突处以本表为准。
@@ -277,7 +281,7 @@
 4. **【已完成（设计决定，不迁移）— 2026-10-31 裁定】** `StudioManager` **不**自动装配 `TelemetryTracing`，宿主显式挂到 `MiddlewareChain`（`chain.add(Box::new(tracing.clone()))`）。
    **源码级依据**：①core 无 `TracerRegistry` 或任何全局 tracer 槽（`rg -n 'TracerRegistry' crates/agentscope-core crates/agentscope-harness` → 零命中），`MiddlewareChain::add` 是唯一挂载入口，Java「initialize 时 register 到静态注册表」在 Rust 无对应物；②自动装配需先裁定「一个 Studio 实例共享一条 middleware vs 每 agent 一条」（共享实例可行：per-run 状态以 `run_id` 为键，但 span 生命周期跨 agent，属产品级选择，不在迁移范围）；③本 crate 离线契约是不做隐式 I/O（默认 `NoopStudioTransport`/`NoopTraceExporter`）。与 Java 自动装配等价的宿主写法：用 `OtlpHttpExporter::from_config(&cfg).with_header(arg, token)` 构造 exporter，再 `chain.add(Box::new(TelemetryTracing::new(Arc::new(exporter))))`。`StudioConfig.tracing_url` 仍由 `OtlpHttpExporter::from_config` 消费，不是死配置。
 5. **【P0/P1/P2 状态收口 — 2026-10-31】** ~~P1-1~~ / ~~P1-2~~ 于 2026-10-28 关闭（§4.1.0v）；~~P0-1~~ 于 2026-10-22 修复（见 history/STUDIO__MIGRATION_HISTORY.md）；~~P2-2~~ / ~~P2-3~~ / ~~P2-4~~ 于 2026-10-31 关闭（见 history/STUDIO__MIGRATION_HISTORY.md）；~~P2-1~~ 同日裁定为设计决定（不迁移）。
-6. **【跨模块需求（本 crate 无法单独关闭）— core 缺口，2026-10-31 复核保留】** `format` span 只能以 `TelemetryTracing::call_format(ctx, formatter_type, msgs, closure)` 形式提供：`ExtensionPoint` 实为 **8 个变体，无 formatter 拦截点**（`crates/agentscope-core/src/middleware/middleware.rs:136-147`：OnAgent/OnReasoning/OnReasoningResult/OnActing/OnModelCall/OnSystemPrompt/OnPreCall/OnAgentStateReady），`agentscope_core::formatter` 也只有自由函数（`base_formatter.rs`/`media_utils.rs`/`json_schema.rs`/`response_format.rs`）、无 formatter trait。**宿主须在真正格式化处调用该包装器**，否则 `format {target}` span 不会产生（不阻塞其他 span）。Java 侧由 `Tracer.callFormat(formatter, msgs, supplier)` 在框架内自动包裹；若需框架级自动包裹，需 core 新增 formatter 钩子（不在本 crate 写入范围，已作回执「跨模块需求」）。
+6. ~~**【跨模块需求（本 crate 无法单独关闭）— core 缺口，2026-10-31 复核保留】** `format` span 只能以 `TelemetryTracing::call_format(ctx, formatter_type, msgs, closure)` 形式提供：`ExtensionPoint` 实为 **8 个变体，无 formatter 拦截点**（`crates/agentscope-core/src/middleware/middleware.rs:136-147`：OnAgent/OnReasoning/OnReasoningResult/OnActing/OnModelCall/OnSystemPrompt/OnPreCall/OnAgentStateReady），`agentscope_core::formatter` 也只有自由函数（`base_formatter.rs`/`media_utils.rs`/`json_schema.rs`/`response_format.rs`）、无 formatter trait。**宿主须在真正格式化处调用该包装器**，否则 `format {target}` span 不会产生（不阻塞其他 span）。Java 侧由 `Tracer.callFormat(formatter, msgs, supplier)` 在框架内自动包裹；若需框架级自动包裹，需 core 新增 formatter 钩子（不在本 crate 写入范围，已作回执「跨模块需求」）。~~ **已过时（2026-12-04 第二轮复核）** —— `ExtensionPoint::OnFormat`（`crates/agentscope-core/src/middleware/middleware.rs:188`）与 `Middleware::on_format`（`:97`）已落地，`TelemetryTracing::on_format`（`src/telemetry/tracing.rs:553`）自动产出 `format <target>` span（STUDIO-12），不再需要宿主显式调用 `call_format`；该包装器保留给宿主自格式化场景。
    > **2026-11-01 已解决（Round 2）**：core 的 `ExtensionPoint::OnFormat` + `ApplyFormat` 缝已落地，`TelemetryTracing::on_format` 在每次带 `ResponseFormat` 的模型请求前产出 `format <target>` span，不再依赖宿主调用 `call_format`（仅记请求侧、状态 `Unset`，因钩子不给 formatter 结果）。详见 §3.5.1 STUDIO-12 行。
 7. **【真实剩余（2026-10-29 复核，均为已在册项，非新缺口）】**
    - ~~`StudioClient` 无 HTTP 注入点（`studio/client.rs:22` 直接持 `reqwest::Client`）→ 网络路径不可离线测（§3.2）。~~ **已解决 2026-10-30（见 history/STUDIO__MIGRATION_HISTORY.md）**：`studio/http.rs` 注入点 + 11 个离线用例。

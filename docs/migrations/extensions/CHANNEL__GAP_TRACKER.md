@@ -1,7 +1,7 @@
 # CHANNEL 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
 > **用途**：本文件是 **CHANNEL** 模块迁移的**单一事实来源**与**增量跟踪入口**。开工前读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md`；历史过程记录见 `docs/migrations/extensions/history/CHANNEL__MIGRATION_HISTORY.md`（**冻结**）。切勿臆断代码现状——以本文件 + `git status` + `cargo test` 实际验证为准。
-> **当前状态**：历史基线**已完成（2026-10-23）**；**2026-10-31 全量对齐复核**新增 `CHANNEL-N01`–`N22`（**3 个 P0 未关闭**，见 §3.5），现行状态以 §3.5 为准。Java 后续新特性按 §6 增量跟踪流程登记。
+> **当前状态**：历史基线**已完成（2026-10-23）**；**2026-10-31 全量对齐复核**新增的 `CHANNEL-N01`–`N22` 以及后续 `N23`–`N25` 均已关闭，现行状态以 §3.5 为准。Java 后续新特性按 §6 增量跟踪流程登记。
 > **Java 源码**：`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-channel\`（本机 `main` 为 **7** 个子模块，**含 weixin**；早期「已无 weixin」的记载已于 2026-10-26 更正，依据见 §4.2 `CHANNEL-X03`）
 > **Java 子模块**：common, dingtalk, feishu, github, gitlab, wecom, weixin（**7** 个；weixin 基线来自早期快照）
 > **Rust 目标**：`crates/agentscope-extensions-channel/`（波次 A）
@@ -17,10 +17,10 @@
 | 项 | 内容 |
 |---|---|
 | Java 模块 | `agentscope-extensions-channel`（**7** 个 Maven 子模块：common, dingtalk, feishu, github, gitlab, wecom, **weixin**） |
-| Java 规模（实测 2026-10-22） | 主代码 **8251** 行 / 测试 **3954** 行（**非空行**口径；`Get-ChildItem -Recurse -Filter *.java` 逐文件非空行求和，共 **92** 个文件 = 67 main + 25 test；`@Test` 计 **161** 个 + `@ParameterizedTest` 1 个）。分模块 main/test：common 593/300、dingtalk 1599/801、feishu 1212/205、github 873/**0**、gitlab 766/**0**、wecom 1254/325、weixin 1954/2323（原始行数口径：主 **9012** / 测试 **4347**） |
-| Rust crate | `crates/agentscope-extensions-channel`（`src/` **71** 个 `.rs`，**16334** 行（非空行口径；原始行数 **18000**）；内联测试 **444** passed（2026-11-01 Round 3 实测；2026-10-31 Round 2 为 440）；已知基线：2026-10-26 G9 关闭后实测 **399**（**2026-10-29 勘误**：原记 385 = 266 `#[test]` + 119 `#[tokio::test]`，见 §3.1；**2026-10-31** G10 新增 6 个） |
+| Java 规模（静态计数（2026-12-04 第二轮复核，未跑 cargo）） | 主代码 **8297** 行 / 测试 **4171** 行（**非空行**口径；HEAD 逐文件非空行求和，共 **94** 个文件 = 67 main + 27 test；`@Test` 计 **166** 个 + `@ParameterizedTest` 2 个）。分模块 main/test 非空行：common 593/302、dingtalk 1599/801、feishu 1260/323、github 873/**0**、gitlab 763/97、wecom 1254/325、weixin 1955/2323（原始行数口径：主 **9061** / 测试 **4590**） |
+| Rust crate | `crates/agentscope-extensions-channel`（`src/` **72** 个 `.rs`，静态计数（2026-12-04 第二轮复核，未跑 cargo）：非空 **18480** 行 / 原始 **20302** 行、**293** 个 `#[test]` + **151** 个 `#[tokio::test]` = **444**；历史实测基线：2026-11-01 Round 3 内联测试 444 passed、2026-10-31 Round 2 为 440；**2026-10-26 G9 关闭后实测 399**（**2026-10-29 勘误**：原记 385 = 266 `#[test]` + 119 `#[tokio::test]`，见 §3.1；**2026-10-31** G10 新增 6 个） |
 | 迁移波次 | A |
-| 当前状态 | **历史基线已完成，2026-10-31 全量复核新增 3 个 P0（未关闭）**（见 §3.5：N01 GitHub/GitLab 机器人身份未解析、N02 Feishu dispatch 失败丢消息、N03 WeCom 出站忽略 errcode）。历史基线（P1/P2 清零；2026-10-31 实测 405 passed / 0 failed）—— 基线 2026-10-23 起全部 P0/P1/P2 缺口关闭（§3，细节见 history/CHANNEL__MIGRATION_HISTORY.md）：common 主干（`ChannelMediaMetadata`、`InboundEventDeduplicator`/`AccessTokenStore` seam）、七平台 `*ChannelProperties`/`*InboundMapper`（text + 媒体）/`*OutboundClient`/`*AccessTokenProvider`/签名与解密、六个平台 `*Channel` 适配（含 weixin）+ 五个 axum CallbackController + `DingTalkStreamClient`（常驻 WebSocket 网关）均已落地；G10（weixin 消费循环重试链 + 退避升级）已关闭。验证基线见 §7。 |
+| 当前状态 | **已完成（2026-12-04 复核）**：历史基线 P0/P1/P2 全部关闭；2026-10-31 全量复核新增的 3 个 P0（N01 GitHub/GitLab 机器人身份未解析、N02 Feishu dispatch 失败丢消息、N03 WeCom 出站忽略 errcode）与 N04–N09 **均已落地**（本轮逐个 `rg` 复验符号存在：`github/channel.rs:168 start`/`gitlab/channel.rs:155 start`、`feishu/channel.rs:59 Unavailable`、`wecom/outbound.rs:98 handle_send_response -> Result`、六个 `pub const CHANNEL_TYPE`、`feishu/channel.rs:170 deliver_with_receipt`）。common 主干（`ChannelMediaMetadata`、`InboundEventDeduplicator`/`AccessTokenStore` seam）、七平台 `*ChannelProperties`/`*InboundMapper`（text + 媒体）/`*OutboundClient`/`*AccessTokenProvider`/签名与解密、六个平台 `*Channel` 适配（含 weixin）+ 五个 axum CallbackController + `DingTalkStreamClient`（常驻 WebSocket 网关）均已落地；G10（weixin 消费循环重试链 + 退避升级）已关闭。仅剩真实租户联调（§5）。验证基线见 §7。**2026-12-04 第二轮复核：全部 N01–N25 已关闭，`deliver_with_receipt`/`build_gateway_registry`/Feishu 幂等键顺序/WeCom `errcode` 均与当前代码一致，仅剩真实租户联调；未跑 cargo。** |
 
 ### 1.1 与 harness 的边界（已裁定，必须遵守）
 harness 提供**路由/会话绑定骨架**（不可改）：`crates/agentscope-harness/src/agent/` 下 `channel.rs`、`chatui.rs`、`inbound.rs`、`router.rs`、`binding.rs`、`peer.rs`、`dm_scope.rs`、`config.rs`。
@@ -39,9 +39,9 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 
 ## 2. Java 清单与依赖映射
 
-> **行数口径**：本节各表内标注的 Java 逐类行数与 Rust 逐文件行数均为**原始行数**（含空行与注释）；括号内补充**非空行**（有效行）数，与 §1 汇总口径（Java 主 8251 / 测试 3954、Rust 16334）一致。两种口径差值恒为注释与空行。
+> **行数口径**：本节各表内标注的 Java 逐类行数与 Rust 逐文件行数均为**原始行数**（含空行与注释）；括号内补充**非空行**（有效行）数，与 §1 汇总口径（Java 主 8297 / 测试 4171、Rust 非空 18480；静态计数（2026-12-04 第二轮复核，未跑 cargo））一致。两种口径差值恒为注释与空行。
 
-### 2.1 common（Java **652** 行（非空 593）/ 7 类 → Rust `common/` 15 个文件 2482 行（非空 2215）含 crate 级公共件）
+### 2.1 common（Java **652** 行（非空 593）/ 7 类 → Rust `common/` 15 个文件 2991 行（非空 2678）含 crate 级公共件）
 | Java 类 | 职责 | Rust 对应 | 状态 |
 |---|---|---|---|
 | `common/BotLoopGuard.java` (**160**) | 按 peer 的滑动窗口节流，防机器人自回环（含 `windowMillis+cooldownMillis` 后的空闲 peer 淘汰） | `common/bot_loop_guard.rs` (`BotLoopGuard`, `BotLoopGuardConfig`) | ✅ 等价：节流/冷却/窗口淘汰 + `evict_idle_peers()`/`tracked_peers()` + 搭车 `maybe_sweep` |
@@ -52,7 +52,7 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 | —（Rust 侧新增） | 每平台必用的公共件 | `common/error.rs`(`ChannelError`)、`common/http.rs`(`HttpTransport`/`ReqwestTransport`/`PreparedRequest{Response}`)、`common/outbound_address.rs`(`parse_peer_target`/`PeerTarget`)、`common/props.rs`、`common/text.rs`、`common/token.rs`(`AccessTokenProvider`/`AccessTokenStore`)、`common/crypto.rs`(`aes_256_cbc_decrypt`/`pkcs7_unpad`)、`common/xml.rs`、`common/media.rs`、`common/testing.rs`(`#[cfg(test)]` 测试替身) | ✅ |
 | —（Rust 侧新增） | `*Channel` 共用的分发管线 + 类型化注册表 + 注入缝 | `common/channel_core.rs`(`ChannelCore`：组合 harness `PlatformCtx` + 两个守卫 + `admit(...)`/`is_first_seen(...)`/`run_turn(...)`；`ChannelSeams`：`deduplicator`/`token_store` 注入包)、`common/channel_registry.rs`(`ChannelRegistry<C>`：类型化 `channel_id -> Arc<C>` 查找，可选镜像注册到 harness `ChannelManager`) | ✅ 已接线 |
 
-### 2.2 dingtalk（Java **1730** 行（非空 1599）/ 9 类 → Rust `dingtalk/` 9 个文件 3795 行（非空 3454））
+### 2.2 dingtalk（Java **1730** 行（非空 1599）/ 9 类 → Rust `dingtalk/` 9 个文件 3861 行（非空 3516））
 | Java 类 | 职责 | Rust 对应 | 状态 |
 |---|---|---|---|
 | `DingTalkChannelProperties.java` (**136**) | 配置解析（含 `mode`=stream/http、`aesKey`） | `dingtalk/properties.rs` | ✅ 等价（含 `mode`=stream/http、`aesKey` 43 字符校验、可选 `token`、Rust-only `requireEncryptedCallback`；见 history §7） |
@@ -65,7 +65,7 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 | `DingTalkCallbackController.java` (**157**) | HTTP 回调入口（`POST /api/channels/dingtalk/{channelId}/callback`，未知 channel/验签失败→401，body 非法→400，其余 200） | `dingtalk/controller.rs`（`DingTalkCallbackController` + `router`） | ✅ 等价（401/400/200 + `check_url` 加密应答） |
 | `DingTalkChannelRegistry.java` (**73**) | 注册表 | `dingtalk::DingTalkChannelRegistry` = `common::ChannelRegistry<DingTalkChannel>`（泛型收敛） | ✅ 等价（实例作用域，非进程单例） |
 
-### 2.3 feishu（Java **1312** 行（非空 1212）/ 8 类 → Rust `feishu/` 8 个文件 1856 行（非空 1700））
+### 2.3 feishu（Java **1363** 行（非空 1260）/ 8 类 → Rust `feishu/` 8 个文件 2352 行（非空 2166））
 | Java 类 | 职责 | Rust 对应 | 状态 |
 |---|---|---|---|
 | `FeishuChannelProperties.java` (**83**) | 配置解析 | `feishu/properties.rs` | ✅ 等价（appId/appSecret/encryptKey/verificationToken/callbackPath/apiBase） |
@@ -77,7 +77,7 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 | `FeishuChannel.java` (**284**) | Channel 适配 | `feishu/channel.rs`（实现 harness `PlatformChannel`） | ✅ 等价（签名→解密→URL 握手→映射→去重→防回环→分发） |
 | `FeishuChannelRegistry.java` (**50**) | 注册表 | `feishu::FeishuChannelRegistry` = `common::ChannelRegistry<FeishuChannel>`（泛型收敛） | ✅ 等价 |
 
-### 2.4 github（Java **964** 行（非空 873）/ 8 类 → Rust `github/` 8 个文件 1383 行（非空 1243））
+### 2.4 github（Java **964** 行（非空 873）/ 8 类 → Rust `github/` 8 个文件 1568 行（非空 1414））
 | Java 类 | 职责 | Rust 对应 | 状态 |
 |---|---|---|---|
 | `GitHubChannelProperties.java` (**78**) | 配置解析 | `github/properties.rs` | ✅ 等价 |
@@ -90,7 +90,7 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 | `GitHubChannelRegistry.java` (**48**) | 注册表 | `github::GitHubChannelRegistry`（泛型收敛） | ✅ 等价 |
 | —（测试） | 该子模块 Java 侧 **0 行测试**（无 `src/test` 目录） | Rust **32** 个单测 | ✅ |
 
-### 2.5 gitlab（Java **851** 行（非空 766）/ 7 类 → Rust `gitlab/` 8 个文件 1300 行（非空 1160））
+### 2.5 gitlab（Java **848** 行（非空 763）/ 7 类 → Rust `gitlab/` 8 个文件 1445 行（非空 1294））
 | Java 类 | 职责 | Rust 对应 | 状态 |
 |---|---|---|---|
 | `GitLabChannelProperties.java` (**75**) | 配置解析 | `gitlab/properties.rs` | ✅ 等价 |
@@ -246,6 +246,16 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 | CHANNEL-N20 | WeCom：`SHA-1(sort(token,ts,nonce,encrypt))` 常量时间、AES-256-CBC + 尾部 **receive_id 必须等于 corpId**、GET 握手解密 `echostr` 明文回显、POST 缺 `<Encrypt>`→400 | `wecom/WeComCrypto.java#verifySignature/#decrypt`、`wecom/WeComCallbackController.java#verify/#dispatch` | `src/wecom/signature.rs`、`src/wecom/crypto.rs`（receive_id 校验）、`src/wecom/channel.rs:162-186 verify_url`、`src/wecom/controller.rs:36-60`；测试 `verify_echoes_the_decrypted_echostr_as_plain_text` 等 | 已完成 |
 | CHANNEL-N21 | weixin 租约与投递：`is_lease_current` 围栏（取/续/写 context token/落库前各检一次）、`MAX_DISPATCH_ATTEMPTS=3` 后 `abandon_message`、`-14` 视为凭据拒绝并停消费 | `weixin/WeixinChannel.java#consume/#drainInbox/#requireLease`、`InMemoryWeixinStateStore.java` | `src/weixin/channel.rs:611-620`（重试预算 + abandon）、`:377-390`（notify_stop 前检查 lease）、`src/weixin/state_store.rs:110-175`；测试 `drain_inbox_abandons_a_message_after_the_retry_budget`、`stale_lease_cannot_write` 类 | 已完成 |
 | CHANNEL-N22 | weixin 配置 10 字段默认值逐一一致（`longPollTimeoutMs=35000`/`requestTimeoutMs=45000`/`maxBackoffMs=60000`/`leaseMs=90000`/`dispatchTimeoutMs=120000`/baseUrl 归一化/`accountId` 回落 channelId） | `weixin/WeixinChannelProperties.java`（紧凑构造器 + `from`） | `src/weixin/properties.rs:49-100`（`new` 内 `positive_or` 默认值表，`from_json` 见 `:93`）；测试 `properties.rs::tests::*` | 已完成 |
+
+### 3.5.3 2026-11-22~11-24 Java 提交批次（CHANNEL 部分，全部已落地）
+
+> 2026-12-04 静态复核：下列 3 个提交的 Rust 落点均已在代码中（此前批次落地，本表补登记）。
+
+| 编号 | Java 提交 | 变更 | Rust 落点 | 状态 |
+|---|---|---|---|---|
+| `CHANNEL-N23` | `b5159827f` (#4323) | Feishu 发送响应为空即报错（不再当成功） | `feishu/outbound.rs:150-151`（`message_id` 空白 → `ChannelError::Parse("Feishu message ID missing")`）、`:163`（缺 `code` → `Parse`） | 已完成 |
+| `CHANNEL-N24` | `adaf26ace` (#4328) | Feishu 批量发送保留 thread 路由（每条 address 各自决定 reply 端点） | `feishu/outbound.rs:82-99`（逐条 `address.thread_id` → `reply_in_thread` + `/messages/{thread_id}/reply`）；测试 `threaded_send_targets_reply_endpoint_and_sets_uuid` | 已完成 |
+| `CHANNEL-N25` | `5f1a30b3c` (#4356) | GitLab 出站 project path 只编码一次（防双重 percent-encode） | `gitlab/outbound.rs:84`（`utf8_percent_encode(&target.path, JAVA_URL_ENCODE)` 单点编码）；测试 `builds_issue_note_request_with_encoded_project_id` | 已完成 |
 
 ## 4. 设计决定与已知差异
 

@@ -1,10 +1,13 @@
-# CONTROLPLANE 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
+# CONTROLPLANE 模块迁移 — 跨会话进度跟踪文件（Gap Tracker，历史归档）
+
+> **2026-12-04 复核（本文件已失效，勿再据此判断现状）**：`crates/agentscope-extensions-controlplane/` **已于 2026-11-14 整体删除**（Rust commit `ea4b1cc` `refactor(controlplane): 删除 controlplane 扩展（对齐 Java a4306d63d）`），0.2.0 以 **D6** 决策确认从 workspace 移除。证据：`Get-ChildItem crates -Directory` 无 control/aist 目录；`rg -n 'ControlPlane' crates --glob '*.rs'` 零命中。Java 侧同样下线：`D:\IdeaProjects\agentscope-java\agentscope-extensions\` 递归查找 `*aistio*` / `*controlplane*` 零命中。
+> ⇒ 本文件自此**只读归档**：下文 §2/§3/§3.5/§4 的 `CP-*` 条目与 `src/...:行` 证据均为**删除前快照**，状态一律视为 `不适用（crate 已删除，2026-12-04 复核）`；汇总行见 `EXTENSIONS_GAP_TRACKER.md` §1 #14 / #22（`已删除`）。
 
 > 执行记录见 [history/CONTROLPLANE__MIGRATION_HISTORY.md](./history/CONTROLPLANE__MIGRATION_HISTORY.md)。
 
 > **用途**：本文件是 **CONTROLPLANE** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/migrations/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
-> **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-controlplane\`（主包 `io.agentscope.extensions.controlplane`，子包 `adapter` / `model` / `store` / `transport`）。**命名历史**：该模块原名 `agentscope-extensions-aistio`，Java 于 commit `a2cbea5c3`（2026-10-08）整体重命名（54 文件全为 rename）；旧版源码可用 `git show a2cbea5c3~1:agentscope-extensions/agentscope-extensions-aistio/...` 取出。
-> **Rust 目标**：`crates/agentscope-extensions-controlplane/`（波次 C）；crate 名、类型前缀（`ControlPlane*`）、env（`CONTROL_PLANE_*`）、journal 目录与 sink 名均已于 **2026-10-22** 对齐。
+> **Java 源码**：~~`D:\IdeaProjects\agentscope-java\agentscope-extensions\agentscope-extensions-controlplane\`~~ —— **该模块已于 Java `a4306d63d` 删除**（2026-12-04 复核：`D:\IdeaProjects\agentscope-java\agentscope-extensions\` 下递归查找 `*aistio*` / `*controlplane*` 零命中）。下文数据为删除前快照；历史可回溯：主包 `io.agentscope.extensions.controlplane`（子包 `adapter` / `model` / `store` / `transport`），模块原名 `agentscope-extensions-aistio`，Java 于 commit `a2cbea5c3`（2026-10-08）整体重命名（54 文件全为 rename），旧版源码可用 `git show a2cbea5c3~1:agentscope-extensions/agentscope-extensions-aistio/...` 取出。
+> **Rust 目标**：~~`crates/agentscope-extensions-controlplane/`（波次 C）~~ —— **2026-11-14 已删除**（`ea4b1cc`，对齐 Java `a4306d63d`）。删除前：crate 名、类型前缀（`ControlPlane*`）、env（`CONTROL_PLANE_*`）、journal 目录与 sink 名均已于 **2026-10-22** 对齐。
 
 ## 0. 如何阅读本文件
 - **执行状态**取值：`待办` / `进行中` / `已完成` / `设计决定（不迁移）`。
@@ -17,9 +20,9 @@
 | Java 模块 | ~~`agentscope-extensions-controlplane`~~ → **`agentscope-extensions-controlplane`**（commit `a2cbea5c3` 重命名） |
 | Java 子模块 | 单模块：`adapter` / `model` / `store` / `transport`（+ 根包 5 类） |
 | Java 规模（2026-10-22 实测） | controlplane：主 39 文件 **9518** 行 / 测 14 文件 **3017** 行（共 53 .java）。旧 controlplane（`a2cbea5c3~1`）：主 39 文件 9360 行 / 测 14 文件 2898 行 |
-| Rust crate | `crates/agentscope-extensions-controlplane`（**2026-10-22 改名已完成**，crate / 类型前缀 / env / journal 目录 / sink 名均已对齐，见汇总 §4.5 裁定 3） |
+| Rust crate | ~~`crates/agentscope-extensions-controlplane`~~ —— **已删除（2026-11-14，`ea4b1cc`；0.2.0 D6）**。删除前：crate / 类型前缀 / env / journal 目录 / sink 名均已按 2026-10-22 改名对齐（汇总 §4.5 裁定 3） |
 | 迁移波次 | C |
-| 当前状态 | **已完成**（P1/P2 清零；**2026-11-01 Round 4 实测 206 lib passed / 0 failed + 4 e2e（`committed_export_e2e`），EXITCODE=0**——Round 4 关闭 `CP-08`/`CP-09`/`CP-10`/`CP-11`/`CP-12`，`CP-05` 复核确认在位；上一轮 2026-10-31 Round 2 实测 183 lib + 4 e2e）—— 39 个 Java 类：✅ 38 / ⚠️ 0 / ❌ 1（该 1 项与 3 项类级残留、`GrpcTransport` wire 层、三个宿主 SPI 均已判「已完成（设计决定，不迁移）」）；ASDP 语义层（`src/transport/asdp.rs`）+ **ASDP 下行命令消费者（`CP-05`）** + 宿主默认实现（`src/adapter/host_impls.rs`）已落地，`CP-06`/`CP-07` 已于 Round 2 关闭。历史见 history/CONTROLPLANE__MIGRATION_HISTORY.md |
+| 当前状态 | **已删除（crate 于 2026-11-14 移除，本模块不再有 Rust 实现）**；以下为**删除前**状态，仅作追溯：**已完成**（P1/P2 清零；**2026-11-01 Round 4 实测 206 lib passed / 0 failed + 4 e2e（`committed_export_e2e`），EXITCODE=0**——Round 4 关闭 `CP-08`/`CP-09`/`CP-10`/`CP-11`/`CP-12`，`CP-05` 复核确认在位；上一轮 2026-10-31 Round 2 实测 183 lib + 4 e2e）—— 39 个 Java 类：✅ 38 / ⚠️ 0 / ❌ 1（该 1 项与 3 项类级残留、`GrpcTransport` wire 层、三个宿主 SPI 均已判「已完成（设计决定，不迁移）」）；ASDP 语义层（`src/transport/asdp.rs`）+ **ASDP 下行命令消费者（`CP-05`）** + 宿主默认实现（`src/adapter/host_impls.rs`）已落地，`CP-06`/`CP-07` 已于 Round 2 关闭。历史见 history/CONTROLPLANE__MIGRATION_HISTORY.md |
 | 2026-10-31 全量对齐复核 | 逐包核对 39 Java 类 / 40 Rust 文件，结论见 **§3.5**（`CP-01`..`CP-21`）与 **§4.4**（`CP-D01`..`CP-D05`、`CP-X01`..`CP-X09`）。测试数沿用当时实测 158 lib + 4 e2e。核心结论：Level-2/提交式事件链路与 `transport::asdp` 语义层已对齐；当时**启动装配（契约 HTTP / 自注册 / ASDP）与契约命令路由尚未接线**——【Round 2 更新：`CP-01`～`CP-07` 已全部关闭，本行为复核时点快照】 |
 
 ## 2. Java 清单与依赖映射
@@ -141,6 +144,8 @@
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
 
+> **2026-12-04 复核**：crate 已于 2026-11-14 删除，本节起所有 `CP-*` 条目的状态一律视为 `不适用（crate 已删除）`，`src/...` 证据为删除前快照；保留编号仅用于回溯。
+
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`CP-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.4 差异另有 `CP-D<NN>` / `CP-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
 
@@ -190,6 +195,8 @@
 
 ## 4. 项目状态与下一步
 ### 4.1 当前状态
+**2026-12-04 复核：模块已删除**（`crates/agentscope-extensions-controlplane/` 于 2026-11-14 随 `ea4b1cc` 移除，对齐 Java `a4306d63d`；0.2.0 D6）。本节以下内容为删除前的最后状态，仅作追溯。
+
 **状态：部分完成（P0 + P1 主干已全部落地并通过构建/测试——含 2026-10-22 关闭的 P0-1 native session-log 提交链路；剩余 P2「设计决定」、宿主实现待定与架构级语义差异）**
 
 **最新验证（2026-10-28）**：`cargo test -p agentscope-extensions-controlplane` → **144 lib + 4 e2e passed / 0 failed / 0 ignored（EXIT=0）**（基线 128 + 4，上轮 **+16**）；`cargo build -p agentscope-extensions-controlplane` 成功。见 history/CONTROLPLANE__MIGRATION_HISTORY.md 的 **P1-1 / P1-2 / P1-3 / P2-2 均已关闭**，明细与反向验证见 **history/CONTROLPLANE__MIGRATION_HISTORY.md**；**P0-1 已于 2026-10-22 关闭**（见 history/CONTROLPLANE__MIGRATION_HISTORY.md：128 lib + 4 e2e），见 history/CONTROLPLANE__MIGRATION_HISTORY.md 六项编号缺口（P0-1 / P1-1 / P1-2 / P1-3 / P2-1 设计决定 / P2-2）至此全部闭环。
@@ -198,7 +205,7 @@
 
 **2026-10-31 二轮收口（见 history/CONTROLPLANE__MIGRATION_HISTORY.md）**：① 新增 `src/transport/asdp.rs`——ASDP 语义层（handshake / 重连退避 / 心跳 / ack 门控 outbox / 下行分发），wire 经 `AsdpLink` seam，`GrpcTransport` 的「设计决定」降为**仅 wire 层**；② 新增 `src/adapter/host_impls.rs`——`StoreSessionHistorySource` / `HarnessSessionCompactor` / `TaskRepositoryRuntimeSource` 三个宿主默认实现（原判「不提供通用实现」可撤销）；③ `ControlPlaneError` 新增 `Internal(String)`；④ `AgentScopeAdapter` 在摘要为空时不再发布空 `compaction` 事件。新增 **12 个离线用例**（asdp 7 + host_impls 5），实测 **158 lib + 4 e2e**。
 
-**首轮 P0 收口（CP-01..CP-04，2026-10-31）**：四条 P0 全部按 Java `SessionBridge` 语义落地（明细见 §3.5.1 对应行的「已完成」列）。**破坏性 API 变更**（仅本 crate 内有实现者，全仓无外部 `impl FrameworkAdapter`，已 grep 核实）：①`ControlPlaneBridge::start` → `async fn start(self)`；②`crate::instrument` → `async fn`；③`FrameworkAdapter::detach` 由 `&mut self` 改为 `&self`（契约服务的 provider 句柄需与 bridge 共享同一 adapter）。新增/变更文件：`src/bridge.rs`（`http`/`registration`/`asdp`/`tasks`/`clock` 槽位 + `BridgeContractView` + flush/ack 环 + 6 个访问器）、`src/transport/contract_http_server.rs`（8 条新路由 + `stop()`）、`src/adapter/framework_adapter.rs`（9 个 Java 对齐默认方法）、`src/adapter/agent_scope_adapter.rs`（9 个实现；`capabilities()` 只保留已实现的能力位）、`src/lib.rs`、`src/adapter/observer_middleware.rs`、`tests/committed_export_e2e.rs`（随 async `start()` 调整）。**新增离线用例 17 个**：`start_binds_the_contract_surface_and_registers_with_config_fields`、`registration_options_use_the_java_heartbeat_and_identity`、`terminate_and_abort_are_not_silent_successes_without_an_adapter`、`contract_routes_delegate_to_the_attached_adapter`、`busy_sessions_are_rejected_on_write_routes`、`post_message_requires_content`、`flush_events_batches_the_outbox_and_acknowledges_it`、`in_flight_reports_are_resent_after_the_ack_timeout`、`rejected_reports_stay_in_the_outbox`、`event_pump_flushes_and_applies_acks_until_the_outbox_is_empty`、`java_parity_defaults_report_unsupported_capabilities`、`declared_capabilities_map_to_non_unsupported_operations`、`runtime_source_capabilities_are_declared_and_callable`、`list_tasks_reads_the_live_task_context`、`set_plan_mode_updates_the_live_state`、`build_agent_config_reports_the_effective_definition`、`plan_active_body_parsing_matches_java`（全部离线：桩 HTTP 控制面 + 内存 `AsdpLink` + 注入假时钟，无真实网络/无 5s–15s 真实等待）。**待办**：本轮回执未跑编译/测试（子智能体禁 `cargo`），基线计数待主智能体 `cargo test -p agentscope-extensions-controlplane` 后回填；CP-05（`sessionCmd`/`executionAttempt`/`conversationTurn` 下行派发）与 CP-12（`session_affinity` 消费）仍为 P0/P1 未开工项。
+**首轮 P0 收口（CP-01..CP-04，2026-10-31）**：四条 P0 全部按 Java `SessionBridge` 语义落地（明细见 §3.5.1 对应行的「已完成」列）。**破坏性 API 变更**（仅本 crate 内有实现者，全仓无外部 `impl FrameworkAdapter`，已 grep 核实）：①`ControlPlaneBridge::start` → `async fn start(self)`；②`crate::instrument` → `async fn`；③`FrameworkAdapter::detach` 由 `&mut self` 改为 `&self`（契约服务的 provider 句柄需与 bridge 共享同一 adapter）。新增/变更文件：`src/bridge.rs`（`http`/`registration`/`asdp`/`tasks`/`clock` 槽位 + `BridgeContractView` + flush/ack 环 + 6 个访问器）、`src/transport/contract_http_server.rs`（8 条新路由 + `stop()`）、`src/adapter/framework_adapter.rs`（9 个 Java 对齐默认方法）、`src/adapter/agent_scope_adapter.rs`（9 个实现；`capabilities()` 只保留已实现的能力位）、`src/lib.rs`、`src/adapter/observer_middleware.rs`、`tests/committed_export_e2e.rs`（随 async `start()` 调整）。**新增离线用例 17 个**：`start_binds_the_contract_surface_and_registers_with_config_fields`、`registration_options_use_the_java_heartbeat_and_identity`、`terminate_and_abort_are_not_silent_successes_without_an_adapter`、`contract_routes_delegate_to_the_attached_adapter`、`busy_sessions_are_rejected_on_write_routes`、`post_message_requires_content`、`flush_events_batches_the_outbox_and_acknowledges_it`、`in_flight_reports_are_resent_after_the_ack_timeout`、`rejected_reports_stay_in_the_outbox`、`event_pump_flushes_and_applies_acks_until_the_outbox_is_empty`、`java_parity_defaults_report_unsupported_capabilities`、`declared_capabilities_map_to_non_unsupported_operations`、`runtime_source_capabilities_are_declared_and_callable`、`list_tasks_reads_the_live_task_context`、`set_plan_mode_updates_the_live_state`、`build_agent_config_reports_the_effective_definition`、`plan_active_body_parsing_matches_java`（全部离线：桩 HTTP 控制面 + 内存 `AsdpLink` + 注入假时钟，无真实网络/无 5s–15s 真实等待）。**旧记「待办」作废（2026-12-04 复核）**：CP-05（下行派发）/ CP-12（身份刷新）已在 Round 2/Round 4 关闭（§3.5.1）；本 crate 已于 2026-11-14 删除（`ea4b1cc`），本节仅为删除前历史，下列计数/路径不再适用。
 
 **2026-10-31 Round 2（P1 长尾，CP-05/06/07）**：① **CP-05** 新增 `ControlPlaneBridge::dispatch_downstream(AsdpEvent)` 并接入 `spawn_event_pump` 的 reader：`sessionCmd`→`execute_command`、`executionAttempt`→`handle_agent_task`（`cancel` 终止不派发）、`conversationTurn`→`run_conversation_turn`；失败一律记 trace 不 panic。② **CP-06** 契约读路由改为 adapter 权威：`context` 先 `extract_context`（`Unsupported` 上抛、其它错误回落 tracker、adapter 空视图且事件流未见过→404），`subagents`/`workspaces` 委托 adapter（无 adapter→`Unsupported`，不再静默空列表）。③ **CP-07** `compress` 写回活体状态：压缩仍在副本上跑（core state 锁不可跨 await），随后在锁内把 `context` 写回 `state_handle()`（仅 `session_id` 匹配时），`HarnessAgent` 额外 `agent_state_store.save(..., "state", ...)` 落盘。新增 **8 个离线用例**（bridge 6 + adapter 2），实测 **183 lib passed / 0 failed + 4 e2e（EXITCODE=0）**；CP-07 已做反向验证（回退写回 → `compress_writes_the_compacted_context_back_into_the_live_state` FAILED → 恢复后全绿）。验证命令：`cargo build -p agentscope-extensions-controlplane -j 2`、`cargo test -p agentscope-extensions-controlplane -j 2 --no-fail-fast`。
 
@@ -299,7 +306,7 @@
 ### 4.2 下一步与阻塞
 1. **【本次新增的跨模块改动 — 需汇总方登记】** 本次经**用户明确授权**，修改了 `crates/agentscope-core/src/agent/react_agent.rs`：新增 `ReActAgent::sys_prompt() -> &str` 与 `ReActAgent::max_iters() -> i32` 两个**只读 getter**（对应 Java `getSysPrompt()`/`getMaxIters()`）。**纯增量、未改任何行为/架构**；`cargo test -p agentscope-core` 全绿。原硬约束为「禁改 core」，请汇总方在汇总 tracker §3.3 登记此项。
 2. **【仍存在的跨模块架构差异（未改，仅记录）】** Java `ReActAgent` 按 `(userId, sessionId)` 持有多个 state 槽，Rust core 为**单槽**（`agent_state()`）;本次以「`session_id` 不匹配即返回空」+ `HarnessAgent.distributed_store().agent_state_store` 按 `(user, session)` 读持久化槽桥接，**未改 core 架构**。若后续需 core 提供多槽访问器 `agent_state(user_id, session_id)`，需另立任务并重评。
-3. **跨模块待办（需汇总方裁定）**：
+3. **跨模块待办（需汇总方裁定；2026-12-04 复核：模块已删除，以下仅为删除前历史，条目一律不适用）**：
    - harness `DistributedStore` 字段不足（缺 base_store/sandbox_snapshot_spec/sandbox_execution_guard/message_bus/async_tool_registry/task_repository）→ 见 EXTENSIONS §2.2；本模块的 `ControlPlaneStores` 已能产出各组件，但尚无组合者。
    - harness `SessionTurnGate`（`gateway/session_turn_gate.rs`）/ `SandboxExecutionGuard`（`sandbox/guard.rs`）为具体类型（非 trait）。**已用本 crate 内适配层绕过**（`ControlPlaneSessionTurnGate` 内部委托本地 `SessionTurnGate` 作为不可达降级；`ControlPlaneSandboxExecutionGuard` 为并行托管实现），但**跨模块问题仍待汇总方裁定**：是否应在 harness 定义 trait 以便直接替换。
    - ~~契约 HTTP server（`ContractHttpServer`）需 HTTP server 依赖（axum/hyper 等）~~ → **已解决**：`axum`/`http`/`bytes` 已在根 `[workspace.dependencies]`，`ContractHttpServer` 已落地并测试。

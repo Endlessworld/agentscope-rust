@@ -2,8 +2,8 @@
 
 > **定位**：本文件仅承载**方案**（可行性、依赖映射、技术难点、测试策略、结论）。
 > **进度与缺口清单**：见 `MIGRATION_GAP_TRACKER.md`（跨会话单一事实来源，含逐项执行状态与交接信息）。
-> Java 源码目录: `[D:\IdeaProjects](E:\local-github))\agentscope-java`　目标模块: `agentscope-core` + `agentscope-harness`
-> 目标目录: `[D:\IdeaProjects](E:\local-github)\agentscope-rust`　参考: `[D:\IdeaProjects](E:\local-github)\rust-mcp-sdk`
+> Java 源码目录: `D:\IdeaProjects\agentscope-java`　目标模块: `agentscope-core` + `agentscope-harness`
+> 目标目录: `D:\IdeaProjects\agentscope-rust`　参考: `D:\IdeaProjects\rust-mcp-sdk`（旧文档里的 `E:\local-github\...` 在本机不存在）
 
 ## 1. 可行性分析结论
 
