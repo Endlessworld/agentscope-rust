@@ -11,7 +11,7 @@ use std::sync::Arc;
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::message::{ContentBlock, Msg, MsgRole, TextBlock, ToolResultBlock};
 use agentscope_core::model::catalog::{DEFAULT_RESERVED_OUTPUT, MAX_SAFETY_MARGIN};
-use agentscope_core::model::{GenerateOptions, Model, ToolSchema, DEFAULT_CONTEXT_WINDOW};
+use agentscope_core::model::{GenerateOptions, Model, ToolSchema, FALLBACK_INPUT_TOKENS};
 use agentscope_core::state::TaskContextState;
 
 use super::item::{ContextItem, ContextItemPlacement, ContextPurpose};
@@ -729,7 +729,9 @@ impl ContextPipeline {
         let limit = if window > 0 {
             std::cmp::max(0, window - output - safety)
         } else {
-            DEFAULT_CONTEXT_WINDOW as i64
+            // Unknown window: start conservatively (the provider answers a first request
+            // compiled against 256k with a hard 400) and let overflow learning raise it.
+            FALLBACK_INPUT_TOKENS as i64
         };
         let limit = if self.config.policy.max_input_tokens > 0 {
             std::cmp::min(limit, self.config.policy.max_input_tokens as i64)

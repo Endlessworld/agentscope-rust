@@ -46,12 +46,10 @@ impl SubagentMaterializer for DefaultSubagentMaterializer {
         &self,
         agent_id: &str,
         _session_id: &str,
+        rc: &agentscope_core::agent::RuntimeContext,
     ) -> Option<Arc<dyn GatewayAgent>> {
         let factory = self.agent_manager.get_factory(agent_id)?;
-        // Create a stub RuntimeContext for the materialized agent. The real context
-        // will be provided at call-time via GatewayTurnContext.
-        let stub_rc = agentscope_core::agent::RuntimeContext::default();
-        let callable = factory.create(&stub_rc);
+        let callable = factory.create(rc);
         Some(Arc::new(CallableAgentBridge(callable)) as Arc<dyn GatewayAgent>)
     }
 }
@@ -282,7 +280,13 @@ mod tests {
         let mat = DefaultSubagentMaterializer::new(manager);
 
         let record = SubagentRecord::new("sub-1", "coder", "sess-1", None, None, None);
-        let agent = mat.materialize(&record.agent_id, &record.session_id).await;
+        let agent = mat
+            .materialize(
+                &record.agent_id,
+                &record.session_id,
+                &agentscope_core::agent::RuntimeContext::default(),
+            )
+            .await;
         assert!(agent.is_some());
 
         let agent = agent.unwrap();
@@ -307,7 +311,14 @@ mod tests {
     async fn materializer_returns_none_for_unknown_agent() {
         let manager = Arc::new(DefaultAgentManager::new(&[]));
         let mat = DefaultSubagentMaterializer::new(manager);
-        assert!(mat.materialize("nonexistent", "sess-1").await.is_none());
+        assert!(mat
+            .materialize(
+                "nonexistent",
+                "sess-1",
+                &agentscope_core::agent::RuntimeContext::default()
+            )
+            .await
+            .is_none());
     }
 
     #[tokio::test]

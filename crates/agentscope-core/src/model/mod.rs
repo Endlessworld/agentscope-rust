@@ -44,7 +44,7 @@ pub use catalog::{
     ModelStatus, ReasoningOption, Resolution, ResolveRequest,
 };
 pub use chat_response::{ChatResponse, ChatResponseBuilder};
-pub use context_windows::{resolve_context_window, DEFAULT_CONTEXT_WINDOW};
+pub use context_windows::{resolve_context_window, DEFAULT_CONTEXT_WINDOW, FALLBACK_INPUT_TOKENS};
 pub use execution_config::{ExecutionConfig, ExecutionConfigBuilder};
 pub use finish_reasons::indicates_output_limit;
 pub use generate_options::{GenerateOptions, GenerateOptionsBuilder};

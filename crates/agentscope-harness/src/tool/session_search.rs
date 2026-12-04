@@ -26,6 +26,38 @@ const MAX_RESULTS_CEILING: usize = 100;
 /// Characters kept from a matched message before the preview is elided.
 const PREVIEW_CHARS: usize = 200;
 
+/// Serialized budget for one session-tool result (#4399).
+///
+/// These tools are exempt from tool-result eviction, so an unbounded list would grow the
+/// context without limit. Truncation is stated as a fact in the output instead of silently
+/// dropping entries.
+const MAX_RESULT_CHARS: usize = 12_000;
+
+/// Joins `lines` under a header, stopping at [`MAX_RESULT_CHARS`].
+///
+/// The result stays a plain list; the only extra line states how many entries were shown and
+/// how to see the rest.
+fn assemble(header: String, lines: Vec<String>, noun: &str) -> String {
+    let mut out = header;
+    let mut shown = 0;
+    for line in &lines {
+        if out.len() + line.len() + 1 > MAX_RESULT_CHARS {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        shown += 1;
+    }
+    if shown < lines.len() {
+        out.push_str(&format!(
+            "\n[Output truncated: showing {shown} of {} {noun}. Narrow the query or lower the \
+             limit.]",
+            lines.len()
+        ));
+    }
+    out
+}
+
 /// Clamps a model-supplied limit: non-positive values fall back to `fallback`, otherwise the
 /// value is capped at [`MAX_RESULTS_CEILING`].
 fn capped_limit(value: Option<usize>, fallback: usize) -> usize {
@@ -281,11 +313,12 @@ impl Tool for SessionSearchTool {
             )));
         }
         let mut sb = format!("Found {} matches for '{query}':\n\n", results.len());
-        for r in &results {
-            sb.push_str(r);
-            sb.push('\n');
-        }
-        Ok(ToolResultBlock::text(sb))
+        sb.clear();
+        Ok(ToolResultBlock::text(assemble(
+            format!("Found {} matches for '{query}':\n\n", results.len()),
+            results,
+            "matches",
+        )))
     }
 }
 
@@ -344,16 +377,20 @@ impl Tool for SessionListTool {
                 "No sessions found for agent: {agent_id}"
             )));
         }
-        let mut sb = format!("Sessions for agent {agent_id}:\n");
+        let mut lines = Vec::with_capacity(keys.len());
         for key in keys {
             // The head reports how much committed history exists without reading it.
             let head = self.store.open(&key, &self.context).await?.head().await?;
-            sb.push_str(&format!(
-                "  - {} (events: {}, lease_until: {})\n",
+            lines.push(format!(
+                "  - {} (events: {}, lease_until: {})",
                 key.session_id, head.seq, head.lease_until
             ));
         }
-        Ok(ToolResultBlock::text(sb))
+        Ok(ToolResultBlock::text(assemble(
+            format!("Sessions for agent {agent_id}:\n"),
+            lines,
+            "sessions",
+        )))
     }
 }
 
@@ -427,20 +464,26 @@ impl Tool for SessionHistoryTool {
         }
 
         let start = transcript.messages.len().saturating_sub(limit);
-        let mut sb = format!(
-            "History for agent {agent_id}, session {session_id} ({} of {} messages):\n",
-            transcript.messages.len() - start,
-            transcript.messages.len()
-        );
-        for message in &transcript.messages[start..] {
-            sb.push_str(&format!(
-                "  [{}] {}: {}\n",
-                message.id,
-                role_label(message),
-                preview(&message.text_content())
-            ));
-        }
-        Ok(ToolResultBlock::text(sb))
+        let lines: Vec<String> = transcript.messages[start..]
+            .iter()
+            .map(|message| {
+                format!(
+                    "  [{}] {}: {}",
+                    message.id,
+                    role_label(message),
+                    preview(&message.text_content())
+                )
+            })
+            .collect();
+        Ok(ToolResultBlock::text(assemble(
+            format!(
+                "History for agent {agent_id}, session {session_id} ({} of {} messages):\n",
+                transcript.messages.len() - start,
+                transcript.messages.len()
+            ),
+            lines,
+            "messages",
+        )))
     }
 }
 

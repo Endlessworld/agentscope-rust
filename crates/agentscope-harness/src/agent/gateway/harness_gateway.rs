@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agentscope_core::agent::CancelSignal;
+use agentscope_core::agent::{CancelSignal, RuntimeContext};
 use agentscope_core::error::{Error, Result};
 use agentscope_core::message::Msg;
 use async_trait::async_trait;
@@ -173,7 +173,15 @@ impl ChannelManager {
 /// subagent on a node that does not hold the live instance.
 #[async_trait]
 pub trait SubagentMaterializer: Send + Sync {
-    async fn materialize(&self, agent_id: &str, session_id: &str) -> Option<Arc<dyn GatewayAgent>>;
+    /// `rc` is the caller's runtime context: a factory registered per tenant/user/session
+    /// must build the same agent the live path would have built, so a materializer must not
+    /// substitute a default context of its own (#4399).
+    async fn materialize(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        rc: &RuntimeContext,
+    ) -> Option<Arc<dyn GatewayAgent>>;
 }
 
 /// A live, exposed subagent session held by this gateway (fast same-node path).
@@ -398,8 +406,22 @@ impl HarnessGateway {
     /// Routes messages directly to an exposed subagent session, bypassing normal
     /// binding-based routing. Returns the subagent's reply.
     pub async fn run_subagent(&self, subagent_id: &str, messages: Vec<Msg>) -> Result<Msg> {
+        self.run_subagent_with_context(subagent_id, messages, RuntimeContext::default())
+            .await
+    }
+
+    /// Same as [`Self::run_subagent`], with the caller's runtime context.
+    ///
+    /// A subagent that is not in the live cache is rebuilt from its record; the caller's
+    /// context is what lets a scoped factory build the right instance (#4399).
+    pub async fn run_subagent_with_context(
+        &self,
+        subagent_id: &str,
+        messages: Vec<Msg>,
+        rc: RuntimeContext,
+    ) -> Result<Msg> {
         let session = self
-            .resolve_exposed(subagent_id)
+            .resolve_exposed(subagent_id, &rc)
             .await
             .ok_or_else(|| Error::Other(format!("Unknown subagentId: {subagent_id}")))?;
         let gate_key = format!("subagent:{subagent_id}");
@@ -540,14 +562,18 @@ impl HarnessGateway {
         session_id
     }
 
-    async fn resolve_exposed(&self, subagent_id: &str) -> Option<ExposedSession> {
+    async fn resolve_exposed(
+        &self,
+        subagent_id: &str,
+        rc: &RuntimeContext,
+    ) -> Option<ExposedSession> {
         if let Some(live) = self.exposed_sessions.read().await.get(subagent_id).cloned() {
             return Some(live);
         }
         let materializer = self.subagent_materializer.read().await.clone()?;
         let record = self.subagent_registry.read().await.find(subagent_id)?;
         let agent = materializer
-            .materialize(&record.agent_id, &record.session_id)
+            .materialize(&record.agent_id, &record.session_id, rc)
             .await?;
         let rebuilt = ExposedSession {
             subagent_id: record.subagent_id.clone(),

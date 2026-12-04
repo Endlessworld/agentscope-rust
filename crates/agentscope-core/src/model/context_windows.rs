@@ -55,13 +55,54 @@ pub const CONTEXT_WINDOW_TABLE: &[(&str, usize)] = &[
 /// Default context window size (in tokens) used when no prefix matches.
 pub const DEFAULT_CONTEXT_WINDOW: usize = 256_000;
 
-/// Resolves the context window size for the given model id using longest-prefix
-/// matching against [`CONTEXT_WINDOW_TABLE`]. Returns [`DEFAULT_CONTEXT_WINDOW`]
-/// when no entry matches.
+/// Input budget for a model whose window is genuinely unknown (declared 0 and nothing
+/// learned from an earlier overflow).
+///
+/// Deliberately smaller than [`DEFAULT_CONTEXT_WINDOW`]: an unknown model that is really
+/// 64k must not have its first request compiled against 256k, because the provider answers
+/// with a hard 400 before the overflow can be learned. Overflow learning
+/// (`LearnedContextWindows`) raises this budget as soon as the provider states the real
+/// limit.
+pub const FALLBACK_INPUT_TOKENS: usize = 64_000;
+
+/// Model-id shapes a provider namespace adds around the real id.
+///
+/// `openai/gpt-4o`, `gpt-4o@2024-05-13` and `gpt-4o:latest` all name the `gpt-4o` entry.
+fn namespaceless_candidates(model_id: &str) -> Vec<&str> {
+    let trimmed = model_id.trim();
+    let mut candidates = vec![trimmed];
+    if let Some((_, bare)) = trimmed.rsplit_once('/') {
+        if !bare.is_empty() {
+            candidates.push(bare);
+        }
+    }
+    // A trailing `@date` / `:tag` is metadata, not part of the family prefix.
+    for candidate in candidates.clone() {
+        for separator in ['@', ':'] {
+            if let Some((head, _)) = candidate.split_once(separator) {
+                if !head.is_empty() && head != candidate {
+                    candidates.push(head);
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Resolves the context window size for the given model id.
+///
+/// Each candidate shape (full id, bare id without a provider namespace, id without an
+/// `@date` / `:tag` suffix) is matched by longest prefix against
+/// [`CONTEXT_WINDOW_TABLE`]; the longest matching prefix across all candidates wins.
+/// Returns [`DEFAULT_CONTEXT_WINDOW`] when nothing matches.
 pub fn resolve_context_window(model_id: &str) -> usize {
-    CONTEXT_WINDOW_TABLE
-        .iter()
-        .filter(|(prefix, _)| model_id.starts_with(prefix))
+    namespaceless_candidates(model_id)
+        .into_iter()
+        .flat_map(|candidate| {
+            CONTEXT_WINDOW_TABLE
+                .iter()
+                .filter(move |(prefix, _)| candidate.starts_with(prefix))
+        })
         .max_by_key(|(prefix, _)| prefix.len())
         .map(|(_, size)| *size)
         .unwrap_or(DEFAULT_CONTEXT_WINDOW)
@@ -105,5 +146,26 @@ mod tests {
             DEFAULT_CONTEXT_WINDOW
         );
         assert_eq!(resolve_context_window(""), DEFAULT_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn provider_namespace_and_model_suffixes_are_tolerated() {
+        assert_eq!(resolve_context_window("openai/gpt-4o"), 128_000);
+        assert_eq!(resolve_context_window("gpt-4o@2024-05-13"), 128_000);
+        assert_eq!(resolve_context_window("gpt-4o:latest"), 128_000);
+        assert_eq!(
+            resolve_context_window("azure/gpt-4.1-mini@2025-04-14"),
+            1_000_000
+        );
+        // A namespace alone must not turn an unknown id into a known one.
+        assert_eq!(
+            resolve_context_window("openai/some-custom-model"),
+            DEFAULT_CONTEXT_WINDOW
+        );
+    }
+
+    #[test]
+    fn the_input_fallback_is_smaller_than_the_default_window() {
+        assert!(FALLBACK_INPUT_TOKENS < DEFAULT_CONTEXT_WINDOW);
     }
 }

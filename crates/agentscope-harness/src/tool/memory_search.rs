@@ -22,6 +22,37 @@ const MAX_RESULTS_LIMIT: usize = 200;
 /// Characters of a matching line kept in the preview.
 const MAX_LINE_PREVIEW_CHARS: usize = 200;
 
+/// Serialized budget for one result page (#4399).
+///
+/// Memory files are exempt from tool-result eviction, so a broad query over a long ledger could
+/// otherwise grow the context without limit.
+const MAX_RESULT_CHARS: usize = 12_000;
+
+/// Joins `results` under `header`, stopping at [`MAX_RESULT_CHARS`].
+///
+/// `omitted` counts the matches the caller's `maxResults` already hid, so the trailer states the
+/// real number that is not shown instead of implying the page was complete.
+fn assemble(header: String, results: Vec<String>, omitted: usize) -> String {
+    let mut out = header;
+    let mut shown = 0;
+    for result in &results {
+        if out.len() + result.len() + 1 > MAX_RESULT_CHARS {
+            break;
+        }
+        out.push_str(result);
+        out.push('\n');
+        shown += 1;
+    }
+    let not_shown = results.len() - shown + omitted;
+    if not_shown > 0 {
+        out.push_str(&format!(
+            "\n[Output truncated: {not_shown} more matches are not shown. Narrow the query or \
+             raise maxResults (at most {MAX_RESULTS_LIMIT}).]"
+        ));
+    }
+    out
+}
+
 /// Reads `maxResults` from the arguments, applying the default and the hard cap.
 fn max_results(args: &JsonMap) -> usize {
     match args.get("maxResults").and_then(|v| v.as_u64()) {
@@ -126,15 +157,9 @@ impl Tool for MemorySearchTool {
                 "No matching memories found for: {query}"
             )));
         }
-        let mut text = format!("Found {match_count} matches:\n\n{}", results.join("\n"));
-        if match_count > results.len() {
-            text.push_str(&format!(
-                "\n\n(Showing the first {} matches; narrow the query or raise maxResults \
-                 (at most {MAX_RESULTS_LIMIT}) to see the rest.)",
-                results.len()
-            ));
-        }
-        Ok(ToolResultBlock::text(text))
+        let header = format!("Found {match_count} matches:\n\n");
+        let omitted = match_count.saturating_sub(results.len());
+        Ok(ToolResultBlock::text(assemble(header, results, omitted)))
     }
 }
 

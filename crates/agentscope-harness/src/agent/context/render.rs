@@ -20,6 +20,8 @@ pub enum MessageKind {
     RuntimeMaterials,
     /// Reference documents.
     WorkspaceMaterials,
+    /// A background subagent result delivered to the parent, listed ahead of runtime state.
+    TaskDelivery,
     /// The single merged System message.
     CompiledSystem,
     /// The PLAN/BUILD projection.
@@ -33,6 +35,7 @@ impl MessageKind {
             MessageKind::HarnessInstructions => "harness_instructions",
             MessageKind::RuntimeMaterials => "runtime_materials",
             MessageKind::WorkspaceMaterials => "workspace_materials",
+            MessageKind::TaskDelivery => "task_delivery",
             MessageKind::CompiledSystem => "compiled_system",
             MessageKind::PlanState => "plan_state",
         }
@@ -112,8 +115,12 @@ pub fn render_context_blocks(items: &[ContextItem]) -> String {
         out.push_str(&escape(&item.kind));
         out.push_str("\" source=\"");
         out.push_str(&escape(&item.source_id));
-        out.push_str("\" revision=\"");
-        out.push_str(&escape(&item.revision));
+        // A revision equal to the content hash carries no business meaning: writing it only
+        // appends a fingerprint of the body to every item (Java `ContextRenderer`).
+        if item.revision != super::item::content_hash(&item.content) {
+            out.push_str("\" revision=\"");
+            out.push_str(&escape(&item.revision));
+        }
         out.push_str("\">\n");
         out.push_str(&neutralize_closing(
             &item.content,
@@ -269,17 +276,20 @@ pub fn layout_messages(messages: Vec<Msg>) -> Vec<Msg> {
                 .build(),
         );
     }
-    // Group 1: conversation. Group 2: runtime state. Group 3: reference material.
-    for group in 1..4 {
+    // Group 1: conversation. Group 2: task deliveries. Group 3: runtime state.
+    // Group 4: reference material.
+    for group in 1..5 {
         for message in &messages {
             let position = if message.role == MsgRole::System {
                 0
             } else if !synthetic(message) {
                 1
             } else if has_kind(message, MessageKind::WorkspaceMaterials) {
-                3
-            } else {
+                4
+            } else if has_kind(message, MessageKind::TaskDelivery) {
                 2
+            } else {
+                3
             };
             if position == group {
                 ordered.push(message.clone());
@@ -440,6 +450,49 @@ mod tests {
             .content(vec![ContentBlock::Text(TextBlock::new(text))])
             .metadata(metadata)
             .build()
+    }
+
+    fn synthetic_user(id: &str, text: &str, kind: MessageKind) -> Msg {
+        let mut metadata = JsonMap::new();
+        metadata.insert(Msg::METADATA_SYNTHETIC.to_string(), Value::Bool(true));
+        metadata.insert(
+            Msg::METADATA_REMINDER_KIND.to_string(),
+            Value::String(kind.as_str().to_string()),
+        );
+        Msg::builder()
+            .id(id)
+            .role(MsgRole::User)
+            .content(vec![ContentBlock::Text(TextBlock::new(text))])
+            .metadata(metadata)
+            .build()
+    }
+
+    #[test]
+    fn a_content_hash_revision_is_not_rendered() {
+        // `ContextItem::build` defaults the revision to the content hash: printing it adds a
+        // fingerprint of the body to every wrapper and means nothing (Java `ContextRenderer`).
+        let default_item = item("memory", "memory/a", ContextItemPlacement::Reference);
+        let rendered = render_context_blocks(&[default_item]);
+        assert!(!rendered.contains("revision="), "{rendered}");
+
+        let business = item("memory", "memory/a", ContextItemPlacement::Reference)
+            .with_revision("v7")
+            .unwrap();
+        let rendered = render_context_blocks(&[business]);
+        assert!(rendered.contains("revision=\"v7\""), "{rendered}");
+    }
+
+    #[test]
+    fn task_deliveries_are_listed_between_conversation_and_runtime_state() {
+        let routed = layout_messages(vec![
+            Msg::user("hello"),
+            synthetic_user("state", "runtime", MessageKind::RuntimeMaterials),
+            synthetic_user("delivery", "done", MessageKind::TaskDelivery),
+            synthetic_user("ref", "doc", MessageKind::WorkspaceMaterials),
+        ]);
+        let ids: Vec<&str> = routed.iter().map(|m| m.id.as_str()).collect();
+        // `Msg::user` generates its own id; the first entry is the conversation.
+        assert_eq!(&ids[1..], &["delivery", "state", "ref"]);
     }
 
     #[test]
