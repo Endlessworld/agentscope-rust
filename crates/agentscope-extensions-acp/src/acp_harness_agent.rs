@@ -762,6 +762,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn boot() {
     agentscope_extensions_acp::retention::apply_session_defaults();
     init_logging();
+    // A `panic = "abort"` build cannot report a panic at all: the process dies and the client
+    // only sees the connection go away. Record the build policy up front instead of leaving it
+    // to be rediscovered by a crash.
+    if cfg!(panic = "abort") {
+        tracing::warn!(
+            "built with panic = \"abort\": any panic in a task terminates the process without a \
+             JSON-RPC error; build with `--profile acp` (panic = unwind) for diagnosable crashes"
+        );
+    }
     agentscope_core::model::catalog::ModelCatalog::global().spawn_background_refresh();
 }
 

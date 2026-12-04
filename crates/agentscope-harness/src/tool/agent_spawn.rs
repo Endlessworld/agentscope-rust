@@ -1405,6 +1405,25 @@ fn finished_event(outcome: &Result<String>, timed_out: bool) -> AgentEvent {
     AgentEvent::with_fields(AgentEventType::Custom, fields)
 }
 
+/// A panic that escaped a child turn, as the result its parent receives.
+///
+/// A `tokio` task that panics is dropped silently: the parent would wait for a reply that never
+/// comes. On a `panic = "abort"` build the process dies before this can run, which is what the
+/// `--profile acp` (unwind) build exists for.
+fn panicked_turn(payload: &(dyn std::any::Any + Send)) -> Result<String> {
+    let message = if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    tracing::error!(error = %message, "subagent turn panicked");
+    Err(agentscope_core::Error::Agent(format!(
+        "subagent turn panicked: {message}"
+    )))
+}
+
 /// Whether a call was refused because the journal still holds an unknown tool outcome.
 fn is_unreconciled(error: &agentscope_core::Error) -> bool {
     matches!(
@@ -1589,18 +1608,25 @@ impl Tool for AgentSendTool {
                     Some(lock) => Some(lock.lock_owned().await),
                     None => None,
                 };
-                run_child_turn(
-                    agent,
-                    repair,
-                    message,
-                    metadata,
-                    child_session,
-                    host_session,
-                    events,
-                    pinned_model,
-                    child_budget,
-                )
-                .await
+                // See the spawn path: a panicking child turn must reach the parent as an error,
+                // not as a task that vanishes.
+                let outcome =
+                    futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run_child_turn(
+                        agent,
+                        repair,
+                        message,
+                        metadata,
+                        child_session,
+                        host_session,
+                        events,
+                        pinned_model,
+                        child_budget,
+                    )))
+                    .await;
+                match outcome {
+                    Ok(result) => result,
+                    Err(panic) => panicked_turn(&panic),
+                }
             }),
             child_session: Some(child_for_record),
             wake_on_completion: None,

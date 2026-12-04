@@ -181,12 +181,15 @@ inherits = "release"
 opt-level = "z"        # 已定：体积优先
 lto = true            # 启用链接时优化，跨 crate 消除死代码
 codegen-units = 1
-# panic 策略：immediate-abort 在新 nightly 需 `cargo-features = ["panic-immediate-abort"]`
-# opt-in（写 profile 或 config 都一样），而那个 key 会让 stable cargo 拒绝解析 manifest。
-# 用 rustflags 传 -Cpanic=immediate-abort 则与 cargo 自带的 -Cpanic=abort 冲突（实测：
-# "core was compiled with a panic strategy which is incompatible with immediate-abort"）。
-# 故此处保持 abort。
-panic = "abort"
+# panic 策略：unwind，而不是 abort。
+#
+# `embedded` 是 ACP 服务进程的发布产物，而 ACP 把每个子代理回合都跑在独立的 tokio 任务上：
+# `panic = "abort"` 时任务里任何 panic（unwrap/expect、模型或 serde 解析失败）都会直接终止
+# 整个进程——客户端只看到连接断开、父代理永久等待，`coding_agent` 的 catch_unwind 与
+# panic_log 钩子都来不及回报（曾在子代理运行中出现过这种静默消失）。unwind 让 `agent_spawn`
+# 的 catch_unwind 把 panic 变成该子代理的 error 结果，panic hook 也能落下 backtrace。
+# 代价：std 走 panic_unwind，产物略增（体积换可诊断性）。
+panic = "unwind"
 strip = "symbols"
 debug = false     # 关键：不生成调试信息
 

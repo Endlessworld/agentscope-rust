@@ -69,15 +69,32 @@ Windows MSVC / nightly，`acp_harness_agent.exe` 实测（同一台机器）：
 各开关位置：
 
 - `Cargo.toml` `[profile.embedded]`：`opt-level="z"`、`lto=fat`、`codegen-units=1`、
-  `panic="abort"`、`strip="symbols"`、`debug=false`，依赖同样 `opt-level="z"`
+  `panic="unwind"`、`strip="symbols"`、`debug=false`，依赖同样 `opt-level="z"`
   （`[profile.embedded.package."*"]`）。
-- `.cargo/config.embedded.toml`：`build-std`（std + panic_abort）、`-Zlocation-detail=none`；
+  - `panic` 从 `abort` 改为 `unwind`（2026-12-04）：embedded 就是 ACP 服务进程的发布产物，
+    而 ACP 把每个子代理回合跑在独立 tokio 任务上——`abort` 时任务内任何 panic 都会直接
+    终止整个进程（客户端只看到连接断开、父代理永久等待、`catch_unwind`/`panic_log` 都来
+    不及回报）。`unwind` 让 `agent_spawn` 的 `catch_unwind` 把 panic 变成该子代理的 error
+    结果，panic hook 也能写 backtrace；代价是 std 用 `panic_unwind`，产物略增。
+- `.cargo/config.embedded.toml`：`build-std`（std + panic_unwind）、`-Zlocation-detail=none`；
   链接期死代码消除按平台写在各自的 `[target.<triple>]` 里 —— MSVC 用
   `/OPT:REF`、`/OPT:ICF`、`/DEBUG:NONE`，GNU ld 只用 `-Wl,--gc-sections`
   （`--icf=all` 需较新 bfd，aarch64 交叉工具链上不支持），ld64（macOS）用
   `-Wl,-dead_strip`。`[build]` 只放与链接器无关的 `-Zlocation-detail=none`，
   供不带 `--target` 的本机构建使用。
 - `crates/agentscope-extensions-acp`：`--features lite` 去掉 bundled SQLite。
+
+## panic 策略与体积（2026-12-04 调整）
+
+`[profile.embedded]` 由 `panic = "abort"` 改为 `panic = "unwind"`：
+
+- 原因：embedded 是 ACP 服务进程的发布产物，子代理回合跑在独立 tokio 任务上；`abort` 时任务内
+  任何 panic 都会静默终止整个进程（客户端只看到连接断开、父代理永久等待、`catch_unwind` 与
+  `panic_log` 都来不及回报）。
+- 代价：`acp_harness_agent.exe` 14,887,936 → **25,283,584** 字节（+10.4 MB，+70%）；
+  `acp_agent_cli.exe` 3,907,072 → **6,036,992** 字节。`strip="symbols"` 与
+  `-Zlocation-detail=none` 仍生效，因此 backtrace 只有地址（无函数名/行号），但 panic 消息
+  （unwrap/expect 的类型与文案）足以定位问题；需要完整栈时用 `--profile acp`（调试/release 同源）。
 
 ## rustls 只保留一个加密后端
 

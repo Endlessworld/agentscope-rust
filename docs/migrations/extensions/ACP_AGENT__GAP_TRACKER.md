@@ -209,7 +209,7 @@
 
 | 编号 | 优先级 | 项 | 现状证据 | 落地方案 | 验收 |
 |---|---|---|---|---|---|
-| **ACP-46** | P2 | 发布产物用 `--profile embedded`（inherits release）时 `panic = "abort"` 仍生效，`catch_unwind` 失效：子代理 panic 不再回报 `prompt panicked`，客户端只看到连接消失；`panic_log` 钩子仍写日志但进程直接终止 | `Cargo.toml:158`（`[profile.release] panic = "abort"`）、`:170-175`（`[profile.acp]` + `package."*".opt-level = 3`）、`coding_agent.rs:1390/1426`（`catch_unwind` + 回报）；`pack-acp-upx.bat:19` 用 `--profile embedded` | 打包链改 `--profile acp`（体积略增），或在 `pack-acp-upx.bat`/`xtask acp upx` 增加 `--profile acp` 变体；无 unwind 的发布必须在文档里明说「panic = 连接中断 + 日志排查」 | 新增/修改打包脚本后用构造 panic 的子代理验证：客户端收到 error 响应而非断连；`acp-agent.log` 有 backtrace |
+| **ACP-46** | P1 | 发布产物 `panic = "abort"` 使子代理（`tokio::spawn` 的独立任务）panic 直接终止整个进程：客户端只看到连接消失、父代理永久等待、`catch_unwind`/`panic_log` 都来不及回报 | **已修复（2026-12-04）**：①`[profile.embedded]` 改为 `panic = "unwind"`（`Cargo.toml`），`.cargo/config.embedded.toml` 的 `build-std` 同步 `panic_unwind`；②`agent_spawn` 的 spawn/send 任务对 `run_child_turn` 包 `catch_unwind`（unwind 下 panic → 该子代理的 `subagent turn panicked: …` 错误结果）；③`acp_harness_agent::boot` 在 `cfg!(panic = "abort")` 时启动即 `warn`（旧构建可自查）；④`xtask acp build/upx` 新增 `--profile acp` 变体。定位证据：安装件 SHA256 与 `target/embedded` 相同且无 panic hook → 进程静默消失、事件日志无记录 | 使用 `xtask acp build sqlite --profile embedded` 产物（25,283,584 bytes，含 hook）替换安装件后复现 panic：`acp-agent.log` 出现 `PANIC in acp_harness_agent` + backtrace，客户端收到 error 响应而非断连 |
 
 ## 6. 路线图与验收
 

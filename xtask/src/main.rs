@@ -51,7 +51,9 @@ variants:
   all       native + durable + sqlite
 
 profiles:
-  release   default profile, stable toolchain
+  release   default profile, stable toolchain (panic = abort)
+  acp       same flags as release, but panic = unwind: an ACP server build, so a panic in a
+            task is reported instead of silently killing the process
   embedded  size-optimised profile, requires nightly + rust-src (build-std)
 
 features:
@@ -159,6 +161,12 @@ fn run() -> Result<(), String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
     Release,
+    /// Same flags as release, but `[profile.acp]` builds with `panic = "unwind"`.
+    ///
+    /// The ACP server runs the agent loop (and every subagent turn) on spawned tasks: with
+    /// `panic = "abort"` a single panic anywhere takes the whole process down and the client
+    /// only sees the connection disappear.
+    Acp,
     Embedded,
 }
 
@@ -166,13 +174,14 @@ impl Profile {
     fn name(self) -> &'static str {
         match self {
             Self::Release => "release",
+            Self::Acp => "acp",
             Self::Embedded => "embedded",
         }
     }
 
     fn base_features(self) -> &'static str {
         match self {
-            Self::Release => "rusqlite",
+            Self::Release | Self::Acp => "rusqlite",
             Self::Embedded => "lite",
         }
     }
@@ -180,9 +189,10 @@ impl Profile {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "release" => Ok(Self::Release),
+            "acp" => Ok(Self::Acp),
             "embedded" => Ok(Self::Embedded),
             _ => Err(format!(
-                "unknown profile `{value}`, expected `release` or `embedded`"
+                "unknown profile `{value}`, expected `release`, `acp` or `embedded`"
             )),
         }
     }
