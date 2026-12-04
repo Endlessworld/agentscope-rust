@@ -517,10 +517,18 @@ fn push_message(messages: &mut Vec<Msg>, ids: &mut HashSet<String>, message: Msg
 }
 
 /// The message a conversation event carries, if it carries one.
+///
+/// `turn/output` has to be folded here as well: it rewrites the message the turn actually ended
+/// with (same id, final text) and the transcript view already treats it as a conversation fact.
+/// When only the transcript saw it, the recorder believed the rewritten message was journalled
+/// (`recorded_messages` comes from the transcript) and stopped writing its `message/*` fact,
+/// while a prefix checkpoint's `stateDigest` was computed over the live state that did contain
+/// it — every later resume then failed with "checkpoint state digest ... does not match the
+/// state rebuilt from the journal".
 fn message_of(event: &JournalEvent) -> Option<Msg> {
     if !matches!(
         event.event_type.as_str(),
-        "message/user" | "message/assistant" | "message/system" | "tool/result"
+        "message/user" | "message/assistant" | "message/system" | "tool/result" | "turn/output"
     ) {
         return None;
     }

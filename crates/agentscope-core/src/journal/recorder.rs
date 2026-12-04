@@ -3389,6 +3389,72 @@ mod tests {
         recorder.close().await;
     }
 
+    /// A `turn/output` rewrites the message the turn ended with (same id, final text). The
+    /// transcript view already folded it, so `recorded_messages` counted the rewritten message
+    /// as journalled; the projection ignored the fact and kept the older text, so the next
+    /// prefix checkpoint's `stateDigest` (computed over the live state) disagreed with the
+    /// rebuild and every later resume failed with "checkpoint state digest ... does not match
+    /// the state rebuilt from the journal".
+    #[tokio::test]
+    async fn a_turn_output_rewrite_is_folded_for_the_prefix_digest() {
+        let (log, _storage) = journal().await;
+        let first = Msg::user("question");
+        let mut state = crate::state::AgentState::builder().session_id("s1").build();
+        state.context_mut().push(first.clone());
+        let initial = serde_json::json!({
+            "stateJson": state.to_json().unwrap(),
+            "projectorVersion": 1,
+            "reason": "run_started",
+        })
+        .to_string();
+
+        let answer = Msg::assistant("draft answer");
+        state.context_mut().push(answer.clone());
+        let mut final_answer = answer.clone();
+        *final_answer.content_mut() = vec![ContentBlock::Text(crate::message::TextBlock::new(
+            "final answer",
+        ))];
+        state.context_mut()[1] = final_answer.clone();
+
+        let prefix = checkpoint_payload(&state, "run_completed", 0, false).unwrap();
+        seed(
+            &*log,
+            "run-0",
+            vec![
+                raw(1, "state/checkpoint", Some("run-0"), Some("t0"), &initial),
+                raw(
+                    2,
+                    "message/assistant",
+                    Some("run-0"),
+                    Some("t0"),
+                    &serde_json::json!({ "message": &answer }).to_string(),
+                ),
+                raw(
+                    3,
+                    "turn/output",
+                    Some("run-0"),
+                    Some("t0"),
+                    &serde_json::json!({ "message": &final_answer, "status": "completed" })
+                        .to_string(),
+                ),
+                raw(4, "state/checkpoint", Some("run-0"), Some("t0"), &prefix),
+            ],
+        )
+        .await;
+
+        let recorder = InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+            .await
+            .expect("a turn output rewrite must not break the prefix digest");
+        let restored = recorder.restore_initial().unwrap().expect("state");
+        assert_eq!(restored.context().len(), 2);
+        assert_eq!(
+            restored.context()[1].text_content(),
+            "final answer",
+            "the rewritten text is the conversation"
+        );
+        recorder.close().await;
+    }
+
     #[tokio::test]
     async fn reusing_a_turn_marks_the_run_as_resumed() {
         let (log, _storage) = journal().await;

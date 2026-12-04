@@ -781,6 +781,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let sessions = agent.session_registry();
     tracing::info!("ACP CodingAgent starting over stdio...");
     let result = agent.run_stdio().await;
+    // The transport ending is the only exit path that is *not* a crash: say so explicitly, or a
+    // dropped pipe is indistinguishable from the process vanishing mid-turn.
+    tracing::info!(
+        error = ?result.as_ref().err().map(ToString::to_string),
+        "stdio loop ended; draining live sessions"
+    );
     // stdin EOF (the IDE closed the pipe) or a transport error ends the stdio loop just like
     // a signal does: without draining here the runtime is dropped while a turn is still in
     // flight, so the recorder's `Drop` release and the tool abort paths never run and the

@@ -31,6 +31,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const WORKER_THREADS_ENV: &str = "AGENTSCOPE_ACP_WORKER_THREADS";
+const THREAD_STACK_MB_ENV: &str = "AGENTSCOPE_ACP_THREAD_STACK_MB";
 const MEM_REPORT_ENV: &str = "AGENTSCOPE_ACP_MEM_REPORT";
 const MEM_COLLECT_ENV: &str = "AGENTSCOPE_ACP_MEM_COLLECT";
 const MEM_TRIM_IDLE_ENV: &str = "AGENTSCOPE_ACP_MEM_TRIM_IDLE";
@@ -89,6 +90,23 @@ pub fn worker_threads() -> usize {
         .clamp(1, DEFAULT_WORKER_THREADS_CAP)
 }
 
+/// Per-worker-thread stack size.
+///
+/// The agent loop is a deep chain of `async fn`s (`run_child_turn` → `child_turn` →
+/// `HarnessAgent` → `ReActAgent::call_*`), and a subagent turn runs that whole chain on a
+/// worker thread. With tokio's 2 MB default a stack overflow terminates the process **without a
+/// panic** (Windows raises `0xC00000FD` and the panic hook never runs), which is exactly a
+/// "process disappeared, log ends mid-turn" report. `AGENTSCOPE_ACP_THREAD_STACK_MB` overrides
+/// the 16 MB default.
+const DEFAULT_THREAD_STACK_MB: usize = 16;
+
+/// The runtime's per-thread stack size in bytes.
+pub fn thread_stack_size() -> usize {
+    env_usize(THREAD_STACK_MB_ENV)
+        .map(|mb| mb.max(1) * 1024 * 1024)
+        .unwrap_or(DEFAULT_THREAD_STACK_MB * 1024 * 1024)
+}
+
 /// The tokio runtime both ACP binaries run on.
 ///
 /// `#[tokio::main]` hard-codes `worker_threads = ncpu`, which on this class of machine means 32
@@ -96,6 +114,7 @@ pub fn worker_threads() -> usize {
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads())
+        .thread_stack_size(thread_stack_size())
         .enable_all()
         .build()
         .expect("failed to build the tokio runtime")
