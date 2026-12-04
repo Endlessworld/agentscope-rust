@@ -4566,7 +4566,15 @@ async fn run_acting_calls(
                             );
                             return Err(e);
                         }
-                        results.record(error_result(call, &err_msg), false);
+                        let mut failed = error_result(call, &err_msg);
+                        if let Some((kind, scope)) = e.tool_failure() {
+                            // The classification travels with the result so the repeated-failure
+                            // guard can tell "missing tool" from "timed out" without parsing
+                            // the model-visible text (#4399).
+                            failed = failed.with_error_kind(kind, scope);
+                        }
+                        let metadata = failed.metadata.clone();
+                        results.record(failed, false);
                         emit_tool_result_text_delta(
                             &run.ctx.delta_tx,
                             &call.id,
@@ -4578,7 +4586,7 @@ async fn run_acting_calls(
                             &call.id,
                             &call.name,
                             ToolResultState::Error,
-                            &JsonMap::new(),
+                            &metadata,
                         );
                     }
                 }
@@ -4732,13 +4740,18 @@ async fn run_acting_calls(
                                     &effective_call.name,
                                     &err_msg,
                                 );
-                                results.record(error_result(effective_call, &err_msg), false);
+                                let mut failed = error_result(effective_call, &err_msg);
+                                if let Some((kind, scope)) = e.tool_failure() {
+                                    failed = failed.with_error_kind(kind, scope);
+                                }
+                                let metadata = failed.metadata.clone();
+                                results.record(failed, false);
                                 emit_tool_result_end(
                                     &run.ctx.delta_tx,
                                     &effective_call.id,
                                     &effective_call.name,
                                     ToolResultState::Error,
-                                    &JsonMap::new(),
+                                    &metadata,
                                 );
                             }
                         }

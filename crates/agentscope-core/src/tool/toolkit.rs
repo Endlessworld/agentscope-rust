@@ -335,10 +335,7 @@ impl Toolkit {
         if ctx.capability_surface().is_some() || !self.groups.is_tool_hidden_from_parent(name) {
             return Ok(());
         }
-        Err(crate::error::Error::Tool(format!(
-            "Tool not found: {}",
-            name
-        )))
+        Err(super::executor::tool_not_found(name))
     }
 
     /// Executes multiple tool calls, honoring the toolkit's parallel flag.

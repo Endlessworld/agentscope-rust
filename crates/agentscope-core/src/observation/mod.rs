@@ -315,6 +315,7 @@ fn error_kind(error: &crate::error::Error) -> String {
         crate::error::Error::HttpStatus { .. } => "HttpStatus".into(),
         crate::error::Error::Model(_) => "Model".into(),
         crate::error::Error::Tool(_) => "Tool".into(),
+        crate::error::Error::ToolClassified { .. } => "Tool".into(),
         crate::error::Error::ToolSuspended(_) => "ToolSuspended".into(),
         crate::error::Error::HostPaused => "HostPaused".into(),
         crate::error::Error::Agent(_) => "Agent".into(),

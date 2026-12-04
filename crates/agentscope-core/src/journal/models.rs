@@ -677,6 +677,7 @@ fn error_category(error: &crate::error::Error) -> &'static str {
         crate::error::Error::HttpStatus { .. } => "http_status",
         crate::error::Error::Model(_) => "model",
         crate::error::Error::Tool(_) => "tool",
+        crate::error::Error::ToolClassified { .. } => "tool",
         crate::error::Error::ToolSuspended(_) => "tool_suspended",
         crate::error::Error::HostPaused => "host_paused",
         crate::error::Error::Agent(_) => "agent",

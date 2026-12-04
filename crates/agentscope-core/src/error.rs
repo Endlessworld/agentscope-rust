@@ -30,6 +30,18 @@ pub enum Error {
     #[error("Tool error: {0}")]
     Tool(String),
 
+    /// Tool execution error carrying a machine-readable classification (#4399).
+    ///
+    /// Renders exactly like [`Error::Tool`] so the model-visible wording does not change;
+    /// the extra fields let the agent loop attach `agentscope_error_kind` /
+    /// `agentscope_error_scope` to the tool result without parsing the message.
+    #[error("Tool error: {message}")]
+    ToolClassified {
+        message: String,
+        kind: crate::message::ToolErrorKind,
+        scope: Option<String>,
+    },
+
     /// Tool execution was suspended for external handling.
     #[error("Tool execution suspended: {0}")]
     ToolSuspended(String),
@@ -122,6 +134,27 @@ impl Error {
         Error::ToolSuspended(reason.into())
     }
 
+    /// Creates a classified tool failure.
+    pub fn tool_classified(
+        kind: crate::message::ToolErrorKind,
+        scope: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Error::ToolClassified {
+            message: message.into(),
+            kind,
+            scope,
+        }
+    }
+
+    /// The classification carried by a tool failure, when there is one.
+    pub fn tool_failure(&self) -> Option<(crate::message::ToolErrorKind, Option<&str>)> {
+        match self {
+            Error::ToolClassified { kind, scope, .. } => Some((*kind, scope.as_deref())),
+            _ => None,
+        }
+    }
+
     /// Whether this error is retryable (429, 499 or 5xx, or IO/network errors).
     ///
     /// 499 is nginx's "client closed request"; gateways in front of a model API also
@@ -145,6 +178,7 @@ impl Error {
             Error::Http(_) => true,
             Error::Io(_) => true,
             Error::Tool(message) | Error::Model(message) => is_transient_failure(message),
+            Error::ToolClassified { message, .. } => is_transient_failure(message),
             _ => false,
         }
     }

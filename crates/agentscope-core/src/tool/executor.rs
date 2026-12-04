@@ -3,13 +3,25 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::message::{JsonMap, ToolResultBlock, ToolUseBlock};
+use crate::message::{JsonMap, ToolErrorKind, ToolResultBlock, ToolUseBlock};
 use crate::model::ExecutionConfig;
 
 use super::interceptor::{run_interceptor_chain, ToolInvocation};
 use super::tool::{Tool, ToolExecutionContext};
 use super::toolkit::Toolkit;
 use super::validator::ToolValidator;
+
+/// The one "tool does not exist" failure.
+///
+/// A missing tool and an ungranted tool must be reported **byte for byte** the same way, or
+/// the model channel becomes a probe for tools it was never shown.
+pub(crate) fn tool_not_found(name: &str) -> Error {
+    Error::tool_classified(
+        ToolErrorKind::NotFound,
+        Some(name.to_string()),
+        format!("Tool not found: {name}"),
+    )
+}
 
 /// Executes tool calls through the full governance pipeline.
 #[derive(Clone, Default)]
@@ -36,10 +48,11 @@ impl ToolExecutor {
         // funnel for direct Toolkit/executor paths too, and the merged input beside the marker
         // can coincidentally look complete, so refuse here instead of executing it.
         if call.has_malformed_arguments() {
-            return Err(Error::Tool(
+            return Err(Error::tool_classified(
+                ToolErrorKind::InvalidArgument,
+                None,
                 "Tool call not executed: its arguments were marked malformed (truncated or \
-                 corrupt). Reissue the call with corrected JSON object arguments."
-                    .into(),
+                 corrupt). Reissue the call with corrected JSON object arguments.",
             ));
         }
         // 1. Lookup (composed with the per-call request config: external tools take
@@ -48,7 +61,7 @@ impl ToolExecutor {
         let view = request_config.as_deref();
         let tool = toolkit
             .get_tool_with(&call.name, view)
-            .ok_or_else(|| Error::Tool(format!("Tool not found: {}", call.name)))?;
+            .ok_or_else(|| tool_not_found(&call.name))?;
         // 2. External short-circuit (suspended semantics).
         if tool.is_external() {
             return Err(Error::Tool(format!(
@@ -79,7 +92,7 @@ impl ToolExecutor {
                             .and_then(|v| v.as_str())
                             .unwrap_or(""),
                     );
-                    return Err(Error::Tool(format!("Tool not found: {}", call.name)));
+                    return Err(tool_not_found(&call.name));
                 }
             }
         }
@@ -87,10 +100,11 @@ impl ToolExecutor {
         //    the request config is ungrouped and always callable, so a same-named but
         //    inactive backend tool must not reject the call the model was shown.
         if !from_request_config && !toolkit.is_tool_active(&call.name) {
-            return Err(Error::Tool(format!(
-                "Unauthorized tool call: {} is not available",
-                call.name
-            )));
+            return Err(Error::tool_classified(
+                ToolErrorKind::PermissionDenied,
+                Some(call.name.clone()),
+                format!("Unauthorized tool call: {} is not available", call.name),
+            ));
         }
         // 5. Schema validation.
         // strict 模式用「注入了 additionalProperties:false 的同一份 schema」校验，
@@ -105,7 +119,11 @@ impl ToolExecutor {
         };
         let input_val = serde_json::Value::Object(call.input.clone());
         if let Some(err) = ToolValidator::validate_input(&schema, &input_val) {
-            return Err(Error::Tool(format!("Parameter validation failed: {}", err)));
+            return Err(Error::tool_classified(
+                ToolErrorKind::InvalidArgument,
+                Some(call.name.clone()),
+                format!("Parameter validation failed: {}", err),
+            ));
         }
         // 6. Preset parameters override (preset wins over LLM input).
         let input = toolkit.merge_presets(&call.name, call.input.clone());
@@ -244,10 +262,11 @@ async fn execute_with_policy(
         let result = match timeout {
             Some(d) => match tokio::time::timeout(d, fut).await {
                 Ok(result) => result,
-                Err(_) => Err(Error::Tool(format!(
-                    "Tool execution timeout after {:?} for '{}'",
-                    d, call.name
-                ))),
+                Err(_) => Err(Error::tool_classified(
+                    ToolErrorKind::Timeout,
+                    Some(call.name.clone()),
+                    format!("Tool execution timeout after {:?} for '{}'", d, call.name),
+                )),
             },
             None => fut.await,
         };
@@ -349,13 +368,16 @@ mod tests {
     #[tokio::test]
     async fn regular_tool_is_still_cut_by_the_execution_timeout() {
         let err = run(false).await.expect_err("regular tool hits the timeout");
-        match err {
-            Error::Tool(msg) => {
-                assert!(msg.contains("Tool execution timeout after"), "{msg}");
-                assert!(msg.contains("sleepy"), "{msg}");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        let message = err.to_string();
+        assert!(
+            message.contains("Tool execution timeout after"),
+            "{message}"
+        );
+        assert!(message.contains("sleepy"), "{message}");
+        assert_eq!(
+            err.tool_failure(),
+            Some((crate::message::ToolErrorKind::Timeout, Some("sleepy")))
+        );
     }
 
     /// Times out on its first `sleeps` attempts, then answers immediately.
@@ -497,13 +519,16 @@ mod tests {
         let err = call_strict(serde_json::json!({"a": "x", "extra": 1}))
             .await
             .expect_err("strict 工具必须拒绝 schema 未声明的入参");
-        match err {
-            Error::Tool(msg) => {
-                assert!(msg.contains("Parameter validation failed"), "{msg}");
-                assert!(msg.contains("extra"), "{msg}");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        let message = err.to_string();
+        assert!(message.contains("Parameter validation failed"), "{message}");
+        assert!(message.contains("extra"), "{message}");
+        assert_eq!(
+            err.tool_failure(),
+            Some((
+                crate::message::ToolErrorKind::InvalidArgument,
+                Some("strict")
+            ))
+        );
     }
 
     #[tokio::test]
@@ -530,10 +555,11 @@ mod tests {
             .execute(&toolkit, &call, ToolExecutionContext::default(), None)
             .await
             .expect_err("a malformed call must not execute");
-        match err {
-            Error::Tool(msg) => assert!(msg.contains("malformed"), "{msg}"),
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert!(err.to_string().contains("malformed"), "{err}");
+        assert_eq!(
+            err.tool_failure(),
+            Some((crate::message::ToolErrorKind::InvalidArgument, None))
+        );
     }
 
     #[tokio::test]
@@ -541,13 +567,9 @@ mod tests {
         let err = call_strict(serde_json::json!({}))
             .await
             .expect_err("strict 工具必须拒绝缺少必填参数的入参");
-        match err {
-            Error::Tool(msg) => {
-                assert!(msg.contains("Parameter validation failed"), "{msg}");
-                assert!(msg.contains("required"), "{msg}");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        let message = err.to_string();
+        assert!(message.contains("Parameter validation failed"), "{message}");
+        assert!(message.contains("required"), "{message}");
     }
 
     fn granted_tools(names: &[&str]) -> crate::agent::CapabilitySurface {
@@ -607,6 +629,23 @@ mod tests {
             .await
             .expect_err("an ungranted tool must not execute");
         assert_eq!(err.to_string(), "Tool error: Tool not found: execute");
+        // The classification must not distinguish "missing" from "ungranted" either: same
+        // kind, same scope, same bytes.
+        assert_eq!(
+            err.tool_failure(),
+            Some((crate::message::ToolErrorKind::NotFound, Some("execute")))
+        );
+        let missing = ToolExecutor::new()
+            .execute(
+                &Toolkit::new(),
+                &ToolUseBlock::new("c3", "execute", JsonMap::new()),
+                ToolExecutionContext::default(),
+                None,
+            )
+            .await
+            .expect_err("a missing tool must not execute");
+        assert_eq!(missing.to_string(), "Tool error: Tool not found: execute");
+        assert_eq!(missing.tool_failure(), err.tool_failure());
     }
 
     #[tokio::test]

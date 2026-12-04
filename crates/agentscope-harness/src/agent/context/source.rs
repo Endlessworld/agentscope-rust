@@ -294,6 +294,7 @@ fn error_kind(error: &crate::Error) -> String {
         crate::Error::Agent(_) => "Agent".into(),
         crate::Error::Model(_) => "Model".into(),
         crate::Error::Tool(_) => "Tool".into(),
+        crate::Error::ToolClassified { .. } => "Tool".into(),
         crate::Error::Http(_) => "Http".into(),
         crate::Error::HttpStatus { .. } => "HttpStatus".into(),
         crate::Error::Io(_) => "Io".into(),
