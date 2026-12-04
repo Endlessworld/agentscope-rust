@@ -235,3 +235,12 @@ cargo test  -p agentscope-extensions-higress   # EXIT=0
 
 1. 把 `to_server_config()` 的 `.propagate_meta(...)` 与 `initialize()` 的 `server.propagate_meta = ...` 去掉 → 应从 `propagate_meta_defaults_true_and_projects_into_server_config`、`initialize_applies_propagate_meta_switch` FAILED。
 2. `endpoint_with_query` 回退为「`k=v&` 直接拼接」→ 应从 `endpoint_with_query_merges_duplicate_keys_and_encodes_like_java` FAILED。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> 2026-10-31 全量对齐复核：逐类+逐文件核对结论见 §3.5（7 项缺口/待裁定，编号 HIGRESS-01..07）与 §4.3（D01..D04 / X01..X10）；存量 §3.1–§3.4 未改动。当前状态不变（无一票否决级 P0）。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 测试数口径：沿用既有实测 **60 passed / 0 failed + 1 doc-test**（`client.rs` 41 / `search_result.rs` 9 / `toolkit.rs` 10，本轮按属性计数复核一致）；本轮未运行 cargo。**【2026-10-31 Round 2 更新】实测 63 passed / 0 failed + 1 doc-test**（见 §4.1.2）。

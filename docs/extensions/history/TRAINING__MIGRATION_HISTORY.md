@@ -212,3 +212,10 @@
 ### 9.6 未关闭项
 - **P2-1 live Trinity 联调**（唯一未关闭项，环境依赖；离线面已覆盖到 loopback mock + `TrinityModelAdapter` 强制非流式 + msg_id 去重）。
 - 回执约定：本轮只改 `crates/agentscope-extensions-training/**` 与本 tracker；`docs/extensions/EXTENSIONS_GAP_TRACKER.md` 的 TRAINING 行仍写着「已加测试内互斥锁」，**需汇总方同步改为「注册表实例化，无需串行锁」**（跨模块需求，本轮无写权限）。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 阅读提示：上文 `### 3.5 runner（P0）` 是 2026-09 的**三级**历史小节，与本节的**二级** `## 3.5` 不是同一章节，历史内容原样保留。

@@ -492,3 +492,15 @@ cargo build -p agentscope-extensions-scheduler
 - 顺序：先拿锁、再等 permit；槽位归本节点时排队执行，避免两节点各跑一部分。手动 `trigger`/`run` 不进锁也不受 permit 限制（对齐 Java `triggerJob` 本地触发）。
 - 已知边界：`ExecutorBridge::kill` 无 per-job 线程表，与 `cancel` 同语义返回 500 原文；`idle_beat` 恒返回 200（等价 Java 无 jobThread 分支）；`/api/registry`、`/api/beat`、`/api/log` 纯宿主侧。
 
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 全量对齐复核**：§1 状态维持「已完成」口径（历史条目未回改）；本轮新增 §3.5（缺口/待裁定 11 条 + 已对齐抽样 13 条）与 §4.3（不迁移 D01–D06、有意差异 X01–X08）。结论：核心调度链路可用，但仍有 **1 条 P0**（`schedule(AgentConfig)` 入口不可执行，SCHED-01）与 5 条 P1（cancel 联动、misfire、FIXED_RATE 首触发、集群互斥、xxl-job 执行器协议），其中 P1 内 2 条「待裁定」（SCHED-05、SCHED-06），另有 1 条 P2 待裁定（SCHED-09）；编号 `SCHED-01`–`SCHED-24`。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 复核范围：Java 3 子模块 14 个主代码类型（3234 行）+ 13 个测试类（3178 行 / 180 `@Test`）；Rust `src/**/*.rs` 17 个文件（约 4.8k 行）+ `tests/quartz_execution.rs`，测试数沿用既有实测 **lib 100 + 集成 3**（2026-10-31 Round 2 复测：**lib 115 + 集成 3**）。
+> 一致性判定：`scheduler-common` 为本 crate 内共享层（§2.0），非独立 crate；quartz / xxl-job 两侧均为「语义模拟」而非真依赖（Java 依赖 quartz-scheduler、xxl-job-core，Rust 用 tokio 循环 + 手写 cron + 进程内 handler 表），等价性证据见 §4.3.2 `SCHED-X01`/`SCHED-X02` 与 §3.5.2 `SCHED-12`–`SCHED-19`。
+
+> 2026-11-01 Round 4（SCHED-07/08/10）：无新增阻塞，无跨模块需求（三处改动均在本 crate 内完成）。

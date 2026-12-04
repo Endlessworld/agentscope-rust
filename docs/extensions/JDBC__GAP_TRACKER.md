@@ -160,8 +160,7 @@
 > 规模口径（源码统计，非测试运行结果）：Java 主代码 24 个 `.java`（含 3 个 `package-info`），测试 18 个类 **179** 个 `@Test`（另 5 个 `@ParameterizedTest`，`JdbcUnconditionalVersionTest`）；Rust `src/**` **37** 个 `.rs`、`tests/` **14** 个文件（`#[test]`/`#[tokio::test]` 合计 **259** + `src` 内联 **7**）。测试运行口径以 §1.1 实测为准：默认 **268 passed / 0 failed**（2026-10-31 Round 2），`postgres-executor + mysql-executor` 下编译 exit 0。
 
 ### 3.6.1 缺口与待裁定
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 执行记录见 [history/JDBC__MIGRATION_HISTORY.md](./history/JDBC__MIGRATION_HISTORY.md)。
 
 | 编号 | 优先级 | 缺口项（可执行描述） | Java 参考（文件#符号） | Rust 现状（文件:行 / rg 零命中） | 执行状态 | 下一动作 |
 |---|---|---|---|---|---|---|
@@ -259,7 +258,6 @@
 
 ### 4.2 下一步与阻塞
 
-> **2026-10-31 收口口径（优先于下文 1–7 项的历史描述）**：① PostgreSQL 执行后端已落地（`feature = "postgres-executor"`）+ PostgreSQL 集成测试（env 门控）已落地；② 原生锁的宿主装配点已落地（`JdbcDistributedStore::with_native_lock_guard`），端到端已有真实装配路径用例；③ §3.5 三项 P2（`dialect/mod.rs` 文档、`check_table_exists` 默认实现、PG 版本自增断言）全部关闭；④ ~~MySQL 执行后端 + MySQL 集成测试转「跨模块请求」~~ → **2026-10-31 二轮已全部落地**（`feature = "mysql-executor"` + `tests/mysql_integration_tests.rs`，见文末「二轮收口记录」）；⑤ `in_transaction` 前置约束的最终文档措辞已在 `src/backend/mod.rs` 定稿。明细见文末收口记录。
 
 1. **测试覆盖缺口**：**P0 缺口未完全关闭**（2026-10-22 静态复核修正）——skill 相关 **37 条 `@Test`** 完全未覆盖（§3.5 P0）；`MysqlIntegrationTest`/`PostgresIntegrationTest`（各 **8** 条 Testcontainers 用例，需 Docker + mysql/pg 驱动，环境受限）；`DialectSqlTests` 中依赖真实 H2 `MERGE INTO` 执行语义的部分。Java 总计 **175 `@Test` + 5 `@ParameterizedTest`**，Rust 侧当前 **166 test**（口径见 history/JDBC__MIGRATION_HISTORY.md）。**已完成（2026-10-29 勘误）**：原记「skill 37 条未覆盖 / P0 未关闭 / 166 test」，实际 skill 仓库已于 2026-10-22 落地（`src/skill/repository.rs`）、**P0 已关闭**，`tests/skill_repository_tests.rs` 32 条全绿；真实剩余为 `MysqlIntegrationTest`/`PostgresIntegrationTest`（各 8 条，Docker）与 `DialectBuilderTableGroupsTest` 7 条；实测 **217 passed / 0 failed**（2026-10-28）；依据 §1.1 / §3.1 / history/JDBC__MIGRATION_HISTORY.md。
 2. **功能缺口**：① **P1 原生 advisory lock 已接线（2026-10-28）**：`NativeLockSessionProvider` / `SessionScopedLockSession` / `ExecutorNativeLockProvider` / `JdbcExecutor::open_native_lock_session` / `sandbox::NativeLockGuard` + 策略层 `poll_acquire`，见 §3.5 与 history/JDBC__MIGRATION_HISTORY.md；剩余仅为「驱动 crate 覆盖 `open_native_lock_session`」这一实现动作（本 crate 禁止引入 `mysql_async`/`tokio-postgres`/`sqlx`）。**2026-10-29 核实**：该动作至今无人做——`rg "NativeLockGuard|ExecutorNativeLockProvider" crates/` 只命中 `tests/native_lock_provider_tests.rs`，生产代码**零调用**，所以「已接线」应读作「seam 已就绪」，端到端仍缺宿主挂载 → **整条降为 P2**（见 history/JDBC__MIGRATION_HISTORY.md）。② **P2 已关闭**：PG 轮询已上移到策略层；`VersionedState`/`UNVERSIONED` 已收敛到 core。③ **P2 仍待办**：`dialect/mod.rs` 文档与 trait 组成不符、`session_state_check_table_exists` 默认实现残留（§3.5）；**P0 skill 仓库已由 2026-10-22 会话完成**（history/JDBC__MIGRATION_HISTORY.md），§3.5 旧结论已勘误。

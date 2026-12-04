@@ -20,7 +20,7 @@
 | 迁移波次 | C |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 92 passed / 0 failed（默认与 `--features http-client` 同））—— 真实 `NacosAiService`（`src/http.rs` + `NacosHttpTransport` seam + `ReqwestNacosTransport`，含 `poll_once`/`spawn_polling`）已落地；P0/P1 语义缺口与 TTL/`invalidate`、A2A capability extensions 保留（Java `5da592b4a`）全部关闭；仅真实 Nacos 服务联调需环境（非代码缺口）。详见 history/NACOS__MIGRATION_HISTORY.md。**2026-10-31 本轮**：NACOS-01/02/03/04/11/15/16 已落地（协议侧 `AgentRegistry`/`AgentCardResolver` 互操作、accessToken 登录与提前刷新、namespace 全路径覆盖、错误分类枚举、envelope 业务码校验），待主智能体统一编译与测试；汇总 tracker 行待回填。**2026-10-31 Round 2**：NACOS-05/06/07 已落地（`endpointType` 实参、请求超时 + 重试/指数退避、心跳重注册），实测 **115 passed / 0 failed（`--features http-client`）**、**113 passed / 0 failed（默认构建）**，`cargo build` EXITCODE=0。**2026-11-01 Round 4**：NACOS-08/09/10/12/13/14 已关闭（非法 transport 上抛、IPv6 host 加方括号、`skill_exists` 诊断出口、退订/`close`、`polling` 端到端与便捷装配、`location` 注释更正），实测 **121 passed / 0 failed（`--features http-client`）**、**120 passed / 0 failed（默认构建）**，两种配置 `cargo build` 均 EXITCODE=0 |
 
-> **2026-10-31 全量对齐复核**：逐文件复核 Java 11 个主类后新增 §3.5（`NACOS-01..23`）与 §4.3（`D01..D05` / `X01..X09`）。结论修正：原「P1/P2 清零」仅对**模块内**能力成立，跨 crate 互操作（`AgentRegistry`/`AgentCardResolver`）与真实 Nacos 客户端行为（鉴权刷新、namespace、错误码、超时重试）仍有 4 项 P0 / 4 项 P1 待办。存量 §3.1–§3.3 状态列与历史进程未改动。
+> 执行记录见 [history/NACOS__MIGRATION_HISTORY.md](./history/NACOS__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 
@@ -114,10 +114,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`NACOS-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `NACOS-D<NN>` / `NACOS-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 复核范围：Java 三子模块 11 个主类（2095 行）/ 8 个测试类（120 个 `@Test`）↔ Rust crate 14 个 `.rs`；测试数沿用既有实测 **92 passed / 0 failed（`--features http-client`，默认构建同）**，本轮未运行 cargo。
-> **2026-10-31 第二轮（仅代码/文档编辑，未运行 cargo/rustc）**：NACOS-01、NACOS-02、NACOS-03、NACOS-04、NACOS-11、NACOS-15、NACOS-16 落地，逐行状态与行内 `【2026-10-31 落地】` 说明为准；编译与测试由主智能体统一执行。
 
 ### 3.5.1 缺口与待裁定
 

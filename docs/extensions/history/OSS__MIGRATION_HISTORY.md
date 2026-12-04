@@ -357,3 +357,16 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 - `delete_session_strict` 逐 key 删除（P2-5 设计决定），大 session 请求数线性增长。
 
 
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> 2026-10-31 全量对齐复核：逐文件核对结论见 §3.5（`OSS-01`…`OSS-20`）与 §4.3（`OSS-D01`…`D04` / `OSS-X01`…`X12`）。结论：5/5 Java 类均已映射、契约齐全；**生产阻断项 1 个（OSS-01，s3 后端在 async 上下文 panic）**，P1 3 个（OSS-02/03 无真 CAS、OSS-04 无超时重试），其余为 P2 与 2 项待裁定。
+> 勘误（不改历史条目）：§2/§3.1 记的「core `AgentStateStore` 无 per-key 删除」已过时——core trait 现含 `delete_key`（`crates/agentscope-core/src/state/store.rs:85`），本 crate 已覆写并返回 `Result`（`src/state_store.rs:390-402`），crate 内固有方法保留为 strict 语义入口。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 测试口径：**既有实测 64 passed（默认，+1 doc-test）/ 75 passed（`--features s3`，+2 doc-test）**；本轮**未运行** cargo，静态计数为默认 76 / `--features s3` **90**（`tests/strict_errors.rs` 12 例 + `tests/async_bridge.rs` 3 例晚于上述实测口径）。
+> **2026-10-31 Round 2 实测（本子智能体，`cargo test -p agentscope-extensions-oss -j 2 --no-fail-fast`）**：默认 **82 passed / 0 failed / EXIT=0 + 1 doc-test**（lib 内联 2 + `agent_state_store` 18 + `base_store` 17 + `conditional_writes` 6 + `guard_and_distributed` 7 + `pagination` 13 + `snapshot` 7 + `strict_errors` 12；`async_bridge`/`s3*` 在默认下 0 例）；`--features s3` **107 passed / 0 failed / EXIT=0 + 2 doc-test**（再加 lib 内联 4 + `s3` 7 + `s3_conditional` 6 + `s3_resilience` 5 + `async_bridge` 3）。
+
+> 2026-10-31 复核归并：本节为 OSS 模块全部「不迁移 / 行为不同」项的集中清单，与 §3.5 缺口编号互不重叠。

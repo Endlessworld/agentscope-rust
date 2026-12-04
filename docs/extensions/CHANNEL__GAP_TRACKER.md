@@ -213,9 +213,7 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-channel` 7 子模块：common / dingtalk / feishu / github / gitlab / wecom / weixin，主代码 92 文件）；Rust 工作树 `crates/agentscope-extensions-channel`（71 个 `.rs`）。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单（G1–G10）保持原样未重新编号**。
 > 编号规则：`CHANNEL-NN`（缺口/复核结论，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；差异另有 `CHANNEL-DNN`（§4.1 设计决定不迁移）/ `CHANNEL-XNN`（§4.2 有意差异）系列。编号本模块内唯一、单调递增，不复用历史 `G<n>`。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 核对面：消息模型（text / image / audio / video / file / folder / media）· 签名与解密算法（HMAC-SHA256 / SHA-256 / SHA-1 + AES-256-CBC）· 回调路由与幂等 · token 获取与 80% TTL 刷新 · 长连接（DingTalk Stream ACK 时序）· 发送 API 字段 · 错误码分类 · 限流/退避重试。
+> 执行记录见 [history/CHANNEL__MIGRATION_HISTORY.md](./history/CHANNEL__MIGRATION_HISTORY.md)。
 
 ### 3.5.1 缺口与待裁定
 
@@ -309,7 +307,6 @@ harness 新增 **`agent/gateway/platform_channel.rs`**（`PlatformChannel` trait
 
 ## 5. 已知限制（只剩「真实租户联调」，离线可测部分已全覆盖）
 
-> 2026-10-31 复核：下列四项都曾有「环境验证」注册，但经核查，它们的**可离线部分均有源码 + 单测**（证据见 §4.3），因此只剩真实租户/真实网关联调。
 
 - **DingTalk**：真实租户的 HTTP 回调验签/解密、`check_url` 加密应答、Stream 连接与退避重连（离线已由 `dingtalk/controller.rs` 与 `dingtalk/stream.rs` 测试覆盖）。
 - **Feishu**：真实事件订阅需配置 `verificationToken`（未配置时普通事件一律 401，与 Java 一致）。

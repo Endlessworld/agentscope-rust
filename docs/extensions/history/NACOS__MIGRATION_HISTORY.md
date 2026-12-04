@@ -173,3 +173,13 @@
 2. **未关闭**：Nacos 长连接（gRPC/`ConfigService` 监听）未实现 —— 以 `poll_once`/`spawn_polling` 代替，属**语义近似**（延时不等于推送）。若要真推送需引入 Nacos gRPC 客户端（无成熟 Rust SDK）。
 3. **未关闭**：`http-client` feature 下的 `reqwest` 传输层无可离线单测（需真实 server），其逻辑极薄（造请求 → 取 status/body），由 `NacosHttpTransport` 假实现覆盖同构路径。
 
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 全量对齐复核**：逐文件复核 Java 11 个主类后新增 §3.5（`NACOS-01..23`）与 §4.3（`D01..D05` / `X01..X09`）。结论修正：原「P1/P2 清零」仅对**模块内**能力成立，跨 crate 互操作（`AgentRegistry`/`AgentCardResolver`）与真实 Nacos 客户端行为（鉴权刷新、namespace、错误码、超时重试）仍有 4 项 P0 / 4 项 P1 待办。存量 §3.1–§3.3 状态列与历史进程未改动。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 复核范围：Java 三子模块 11 个主类（2095 行）/ 8 个测试类（120 个 `@Test`）↔ Rust crate 14 个 `.rs`；测试数沿用既有实测 **92 passed / 0 failed（`--features http-client`，默认构建同）**，本轮未运行 cargo。
+> **2026-10-31 第二轮（仅代码/文档编辑，未运行 cargo/rustc）**：NACOS-01、NACOS-02、NACOS-03、NACOS-04、NACOS-11、NACOS-15、NACOS-16 落地，逐行状态与行内 `【2026-10-31 落地】` 说明为准；编译与测试由主智能体统一执行。

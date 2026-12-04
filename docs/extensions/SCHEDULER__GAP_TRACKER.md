@@ -20,7 +20,7 @@
 | 迁移波次 | C |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 Round 2 实测 **115 passed / 0 failed（lib）**，另 3 个集成；2026-11-01 Round 4 关闭 P2 三项 SCHED-07/08/10 后实测 **lib 120 / 集成 3，0 failed**）—— §3.5.1 已无 `待办` 项（SCHED-02/03/04/11 于 Round 2 关闭），§4.2 无未关闭条目，剩余项全部为「设计决定（不迁移）」并附源码级依据。见 history/SCHEDULER__MIGRATION_HISTORY.md |
 
-> **2026-10-31 全量对齐复核**：§1 状态维持「已完成」口径（历史条目未回改）；本轮新增 §3.5（缺口/待裁定 11 条 + 已对齐抽样 13 条）与 §4.3（不迁移 D01–D06、有意差异 X01–X08）。结论：核心调度链路可用，但仍有 **1 条 P0**（`schedule(AgentConfig)` 入口不可执行，SCHED-01）与 5 条 P1（cancel 联动、misfire、FIXED_RATE 首触发、集群互斥、xxl-job 执行器协议），其中 P1 内 2 条「待裁定」（SCHED-05、SCHED-06），另有 1 条 P2 待裁定（SCHED-09）；编号 `SCHED-01`–`SCHED-24`。
+> 执行记录见 [history/SCHEDULER__MIGRATION_HISTORY.md](./history/SCHEDULER__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 
@@ -116,10 +116,6 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`SCHED-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `SCHED-D<NN>` / `SCHED-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 复核范围：Java 3 子模块 14 个主代码类型（3234 行）+ 13 个测试类（3178 行 / 180 `@Test`）；Rust `src/**/*.rs` 17 个文件（约 4.8k 行）+ `tests/quartz_execution.rs`，测试数沿用既有实测 **lib 100 + 集成 3**（2026-10-31 Round 2 复测：**lib 115 + 集成 3**）。
-> 一致性判定：`scheduler-common` 为本 crate 内共享层（§2.0），非独立 crate；quartz / xxl-job 两侧均为「语义模拟」而非真依赖（Java 依赖 quartz-scheduler、xxl-job-core，Rust 用 tokio 循环 + 手写 cron + 进程内 handler 表），等价性证据见 §4.3.2 `SCHED-X01`/`SCHED-X02` 与 §3.5.2 `SCHED-12`–`SCHED-19`。
 
 ### 3.5.1 缺口与待裁定
 
@@ -207,7 +203,6 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 ### 4.2 下一步与阻塞（2026-10-31 全部收口）
 
 > 原 1–8 条全部关闭；剩余无未关闭条目。裁定依据见 history/SCHEDULER__MIGRATION_HISTORY.md。
-> 2026-11-01 Round 4（SCHED-07/08/10）：无新增阻塞，无跨模块需求（三处改动均在本 crate 内完成）。
 
 | # | 原条目 | 状态 | 落点 / 依据 |
 |---|---|---|---|

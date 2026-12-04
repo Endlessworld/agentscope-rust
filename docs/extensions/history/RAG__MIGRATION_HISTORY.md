@@ -343,3 +343,14 @@ rustfmt --edition 2021 --check <4 文件>                        -> 无 diff
 - **新增依赖**：无（`futures` / `tokio` / `serde_json` 均为既有 workspace 依赖）。
 - **未执行**：按本轮约定**未运行 cargo/rustc/clippy/fmt**；编译与测试由主智能体统一验证。真实后端集成（Qdrant/Milvus/ES/外部解析 API）仍未纳入离线套件，属预期。
 - **跨模块需求**：无（未改 core/harness；`Middleware` 与 `RuntimeContext` 均为公开 API）。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 loop**：新增 `src/hook.rs`（`RagMode` / `GenericRagHook` / `GenericRagMiddleware`）与 `src/reader/external_api.rs`（`ExternalApiReader`），源文件 53 → **55**；该轮新增用例已由主智能体实测（全量 **469 passed / 0 failed**），测试名见 history/RAG__MIGRATION_HISTORY.md。
+> **2026-10-31 RAG-09/RAG-10**：新增 `src/reader/pdf.rs`、`src/reader/docx.rs`（源文件 55 → **57**）与集成测试 `tests/embedding_wire_contract.rs`；`Cargo.toml` 新增 `pdf` / `docx` 两个默认关闭的 feature 与 `agentscope-extensions-model` 的 **path dev-dependency**（workspace 成员，非新三方依赖），**未引入 PDF/DOCX 解析库**。本轮用例数与实测结果由主智能体统一编译/跑测后回填。
+> **2026-11-01 RAG-03**：新增 `src/tool.rs`（`KnowledgeRetrievalTool` + `ConversationHistorySource`），源文件 57 → **58**；表内已追加该行。标题的「55 个源文件」为 2026-10-28 快照，保留不改。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 测试口径：只引用 §1.1/§1.2 已实测 **469 passed / 0 failed**；本轮为只读核对，未运行 cargo（源码 `#[test]`/`#[tokio::test]` 计数同为 469，与实测一致）。

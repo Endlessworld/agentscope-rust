@@ -20,7 +20,7 @@
 | 迁移波次 | C |
 | 当前状态 | **已完成**（P1/P2 清零；2026-11-01 实测 65 passed / 0 failed，另 1 doc-test）—— P1-1 ~ P1-4 已关闭；P2-4/P2-5/P2-6/P2-7 已落地，P2-2 定性为「设计决定（不迁移）」，P2-8 转跨模块需求。**Round 2（2026-10-31）**：HIGRESS-02（P1）、HIGRESS-06、HIGRESS-07 关闭（详见 §3.5.1 / §4.1.2）。**Round 3（2026-11-01）**：HIGRESS-03（P1）、HIGRESS-05（P2）关闭（harness 提供 `convert_call_tool_result` 与 `McpToolInfo.title/output_schema` 后本 crate 改为直接委托，详见 §3.5.1 对应行与 §4.1.3）；余 HIGRESS-01 为下一轮项（§4.2 第 6 条）。**Round 4（2026-11-01）**：HIGRESS-01（P1）、HIGRESS-04（P2）关闭，§3.5.1 缺口表清零（实测 69 passed / 0 failed，详见 §4.1.4）。见 history/HIGRESS__MIGRATION_HISTORY.md |
 
-> 2026-10-31 全量对齐复核：逐类+逐文件核对结论见 §3.5（7 项缺口/待裁定，编号 HIGRESS-01..07）与 §4.3（D01..D04 / X01..X10）；存量 §3.1–§3.4 未改动。当前状态不变（无一票否决级 P0）。
+> 执行记录见 [history/HIGRESS__MIGRATION_HISTORY.md](./history/HIGRESS__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 | Java 类 / 包 | 职责 | Rust 对应 | 说明 |
@@ -70,9 +70,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-higress`，主代码 4 类 / 1050 行）；Rust `crates/agentscope-extensions-higress`（4 个 .rs / ≈3.1k 行，其中测试占大半）。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`HIGRESS-NN`（状态取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `HIGRESS-DNN` / `HIGRESS-XNN` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 测试数口径：沿用既有实测 **60 passed / 0 failed + 1 doc-test**（`client.rs` 41 / `search_result.rs` 9 / `toolkit.rs` 10，本轮按属性计数复核一致）；本轮未运行 cargo。**【2026-10-31 Round 2 更新】实测 63 passed / 0 failed + 1 doc-test**（见 §4.1.2）。
 
 ### 3.5.0 四个 Java 类逐一映射（无漏项）
 

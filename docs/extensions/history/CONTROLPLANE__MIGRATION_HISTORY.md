@@ -389,3 +389,16 @@ cargo fmt   -p agentscope-extensions-controlplane -- --check      # 已 fmt（�
 
 
 
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-11-21（0.2.0）：本 crate 已删除。** 按 `docs/MIGRATION_0.2.0.md` 的 **D6** 决策，
+> `crates/agentscope-extensions-controlplane` 与 `agentscope-rs` 的 `controlplane` feature
+> 已从 workspace 移除（提交 `ea4b1cc`），控制面能力由部署方自备。本文件仅保留为**历史记录**，
+> 不再代表当前可构建的代码；汇总口径见 [`EXTENSIONS_GAP_TRACKER.md`](./EXTENSIONS_GAP_TRACKER.md) §1。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 覆盖面：Java 主 39 类（9518 行）/ 测 14 类（3017 行）逐个映射；Rust 40 个 `.rs`（约 13.5k 行）逐包核对（adapter / transport / bridge / committed_export / event_journal / store / model）。优先级按**业务能力是否可达**判定，不按代码行数。
+> 测试数只引用既有实测：**158 lib passed / 0 failed + 4 e2e**（`tests/committed_export_e2e.rs`），本轮未运行 `cargo`。

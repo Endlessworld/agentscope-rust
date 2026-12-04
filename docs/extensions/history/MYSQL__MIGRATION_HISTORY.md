@@ -447,3 +447,12 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 ### 未关闭项
 - 本轮未跑 cargo：`cargo build -p agentscope-extensions-mysql --features jdbc-bridge` 与 `cargo test -p agentscope-extensions-mysql` 需由主智能体实测；若 `MysqlJdbcStoreBuilder` 的 `IsolationScope` 等类型与方法签名有出入，集中在 `src/jdbc_bridge/real.rs` 一处。
 - `MysqlAsyncBackend` 与 `MysqlJdbcStore` 仍是两套并行入口（分别对应 crate 自有 seam 与 jdbc 门面）；未做相互复用，避免把 jdbc 类型引入默认构建。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 全量对齐复核**：逐文件核对结论见 **§3.5**（唯一编号 `MYSQL-01`..`MYSQL-25`）与 **§4.3**（`MYSQL-D01`..`D05` / `MYSQL-X01`..`X13`）；§3.1–§3.4 历史清单原样保留、未重新编号。**复核后状态修正**：原「P1/P2 清零」不成立——本轮新发现 **1 项 P0（MYSQL-01）** 与 **5 项 P1（MYSQL-02..MYSQL-06）**，模块状态应视为**进行中**；另 §3.2「`saveIfVersion(0)` 无回退」条目的前提已被 Java `main` @ `1524b3191` 推翻（见 MYSQL-01）。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 测试数只引用既有实测（2026-10-31 主智能体：默认构建 **108 passed / 0 failed**；`--features mysql_async` **109 + 5 集成 + 2 doc**）。本轮只做核对，未跑 `cargo`。

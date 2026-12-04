@@ -22,13 +22,7 @@
 | 当前状态 | **存量 §3.1–§3.4 口径：已完成**（P1/P2 清零；2026-10-31 实测 92 passed / 0 failed）—— Socket.IO 真实传输 + OTLP 降级导出 + `TelemetryTracing` 已落地；`StudioManager` 自动装配与多模态抽取为「设计决定（不迁移）」（§4.2 第 4 条），仅 §4.2 第 6 条 `format` span 自动接线保留为**跨模块需求**（core 无 formatter 钩子）。**2026-10-31 全量复核另开 §3.5 缺口（2 P0 / 4 P1 / 5 P2），其中 STUDIO-01/02/04 当日已修复，余 STUDIO-05/06 与 P2，状态以 §3.5.1 为准**。**2026-11-01 Round 4 后 §3.5.1 的 7 项已全部关闭（109 内联 + 1 集成 passed / 0 failed），表中已无 `待办` 行**。历史见 history/STUDIO__MIGRATION_HISTORY.md |
 | 行数口径 | Java 4305/1837 与 Rust 5048 均为**物理行**（含空行/注释）；非空行口径 Java 3738/1554、Rust 4578。汇总 tracker 的 3700/1452 与之同族，需按口径换算 |
 
-> **2026-10-31 全量对齐复核**：上表「当前状态」为当日之前快照；本轮逐文件复核新增 **2 项 P0**（`STUDIO-01` Manager 装配下 Socket.IO 输入回环断链、`STUDIO-02` span 无周期/批量导出），另有 4 P1 / 5 P2 / 2 待裁定，详见 §3.5 与 §4.3。存量 §3.1–§3.4 未改动。
->
-> **2026-10-31 同日本轮落地（studio 子智能体）**：`STUDIO-01` / `STUDIO-02` / `STUDIO-04` 已修复（行内【2026-10-31 落地】）；`STUDIO-12` / `STUDIO-13` 按批次约定跳过（等 core 的 `ExtensionPoint::OnFormat` / `Model::provider_name`）。新增 4 条测试：`tests/manager_input_loop.rs::the_manager_assembly_delivers_user_input_to_wait_for_input`（集成）+ `spans_are_exported_on_the_schedule_without_a_flush` / `a_full_batch_is_exported_immediately` / `cache_reasoning_and_tool_use_usage_are_max_aggregated`（单测）。无新增 crate，仅本 crate dev-dependencies 的 `tokio` 追加 `net` / `test-util` feature（本地假 WS 服务 + `tokio::time::pause`）。
->
-> **2026-11-01 Round 2（Wave B）落地**：关闭 **STUDIO-06**（导出失败重试）/ **STUDIO-12**（框架级 `format` span，走 core `ExtensionPoint::OnFormat`）/ **STUDIO-13**（`Model::provider_name` 生效 + `with_provider_name` 失效可见）。实测 **102 内联 + 1 集成 = 103 passed / 0 failed / 0 ignored**（HEAD 基线实测 95+1=96；上文「92」为旧口径快照）。无新增依赖、未改 core/harness。
->
-> **2026-11-01 Round 4（缺口收敛）落地**：关闭 §3.5.1 剩余 7 项 —— **STUDIO-03**（`connect()` 等命名空间 ACK：`ConnectionState` + `wait_ready` + 10s 默认超时）、**STUDIO-05**（心跳 watchdog：`pingInterval + pingTimeout` 静默即断开重连）、**STUDIO-07**（取消路径 span 状态 `Ok`→`Unset`）、**STUDIO-08**（registerRun 时间戳改用本地时区）、**STUDIO-09**（`StudioManagerBuilder` 增 `transport`/`http_transport` 旋钮，默认仍 `NoopStudioTransport`）、**STUDIO-10**（`structuredInput` 默认 `{}` + `StudioUserAgent::agent_id`）、**STUDIO-11**（终端提示符 + 可注入 `TerminalIo`）。实测 **109 内联 + 1 集成 = 110 passed / 0 failed / 0 ignored**（Round 2 基线 103，+7）。无新增依赖、未改 core/harness。
+> 执行记录见 [history/STUDIO__MIGRATION_HISTORY.md](./history/STUDIO__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 
@@ -118,9 +112,6 @@
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-studio` 主代码 28 文件 / 4305 行；`@Test` 91）；Rust 工作树 `crates/agentscope-extensions-studio` 19 个 `.rs`（本 crate 既有实测 92 用例）。
 > 本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**；与历史结论冲突处以本表为准。
 > 编号规则：`STUDIO-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `STUDIO-D<NN>` / `STUDIO-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 图例：`rg` 零命中均以「命令片段 → 命中情况」形式给出；行号为 2026-10-31 工作树快照。
 
 ### 3.5.1 缺口与待裁定
 

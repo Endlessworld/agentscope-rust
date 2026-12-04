@@ -20,7 +20,7 @@
 | 迁移波次 | A |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 121 passed / 0 failed，另 3 个环境门控集成用例 `tests/live_endpoints.rs`，无 `#[ignore]`）—— 25 个 Java 类 1:1 落地，§3.2 / §3.3 全部条目关闭（14 项 `已完成` + 3 项 `已完成（设计决定，不迁移）`）。历史见 history/MEM__MIGRATION_HISTORY.md 。**2026-10-31 复核批次**：`MEM-01`（P0 框架装配点）/ `MEM-02`（P1 错误上下文）/ `MEM-03`（P2 ReMe 文案）已落地，静态计数 121 → **131** 单测 + 新增 1 个真实装配集成用例（本轮未跑 cargo，实测归汇总方）。**2026-11-01 Round 2**（本轮实测）：`MEM-04`（`is_recordable` 补齐完整 Java 谓词）/ `MEM-06`（Bailian+ReMe client 错误路径用例）已落地，静态计数 131 → **138**；`cargo test -p agentscope-extensions-mem -j 2 --no-fail-fast` → **138 + 3 + 1 passed / 0 failed / EXIT=0**（lib 138 + `tests/live_endpoints.rs` 3 + `tests/long_term_memory_wiring_test.rs` 1）。**2026-11-01 Round 4**（本轮实测）：`MEM-05`（非幂等 `add` 的重试风险明示 + 构造期警示 + 行为用例）已落地，静态计数 138 → **139**；`cargo build -p agentscope-extensions-mem -j 2` EXIT=0、`cargo test -p agentscope-extensions-mem -j 2 --no-fail-fast` → **139 + 3 + 1 passed / 0 failed / EXIT=0**；§3.5.1 六个编号（MEM-01…MEM-06）**全部关闭**。 |
 
-> **2026-10-31 全量对齐复核**：基线 Java `main` @ `1524b3191`，逐文件核对结论见 §3.5（缺口/待裁定 `MEM-01…MEM-06`，已对齐抽样 `MEM-07…MEM-20`）与 §4.3（不迁移 `MEM-D01…D05`、已知差异 `MEM-X01…X09`）。结论：wire 契约与适配语义已对齐；唯一 P0 为 **MEM-01（无框架装配点）**，已于 2026-10-31 落地（`src/middleware.rs`）。
+> 执行记录见 [history/MEM__MIGRATION_HISTORY.md](./history/MEM__MIGRATION_HISTORY.md)。
 
 ### 1.1 Rust crate 文件清单（18 个源文件 + 2 个集成测试；2026-10-31 增 `retry.rs` / `telemetry.rs` / `middleware.rs` / `tests/live_endpoints.rs` / `tests/long_term_memory_wiring_test.rs`）
 | 文件 | 职责 |
@@ -128,16 +128,11 @@
 | `BailianLongTermMemoryConfig.api_key` 为「死字段」 | `BailianLongTermMemory` 构造器校验 `apiKey` | 已完成（2026-10-31） | `BailianLongTermMemory::new` 现在校验 `config.api_key`（`"apiKey cannot be null or blank"`，与 Java 文案逐字对齐）后再校验 `user_id`，字段不再是死字段；空 key + 合法 client 不再能通过。测试：`bailian::memory::tests::new_rejects_blank_api_key` |
 | `Mem0SearchRequest.user_id` 直接赋值绕过 filters 镜像 | `Mem0SearchRequest.setUserId` | 已完成（2026-10-31） | 字段改**私有**，只经 `with_user_id` / `set_user_id`（两者都同步 `filters`）写入，另提供 `user_id()` 读取与 `sync_filters()`（反序列化后补镜像）；`Mem0Client::search` 在序列化前无条件 `sync_filters()`，wire 层不可能丢租户过滤。测试：`mem0::dto::tests::search_request_keeps_user_id_mirrored_into_filters`、`mem0::client::tests::search_wire_payload_always_carries_the_user_id_filter` |
 
-> **2026-10-31 收口**：§3.3 九行全部关闭（8 `已完成` + 1 `已完成（设计决定，不迁移）`）。上文 2026-10-29 的「真实剩余 ①–⑩」已全部消项，明细与测试清单见 history/MEM__MIGRATION_HISTORY.md。
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.3 历史清单保持原样未重新编号**。
 > 编号规则：`MEM-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `MEM-DNN` / `MEM-XNN` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> **2026-10-31 复核后批次（本轮）**：`MEM-01`（P0）、`MEM-02`（P1）、`MEM-03`（P2）已落地并转 `已完成`（明细见各行行内【2026-10-31 落地】注记）；`MEM-04` 于 2026-11-01 Round 2 关闭；`MEM-05` / `MEM-06` 于 2026-11-01 Round 4 / Round 2 关闭（§3.5.1 缺口表清零）。
-> 覆盖范围：Java 3 子模块 25 个主代码类（5543 行，测试 18 类 / 326 个 `@Test`）↔ Rust 17 个 `.rs`（含各子模块 `mod.rs`）+ 1 个集成测试；测试数只引用既有实测（`#[test]`/`#[tokio::test]` 静态计数 **121**，另 `tests/live_endpoints.rs` 3 个环境门控用例），本轮复核未运行 cargo。
 
 ### 3.5.1 缺口与待裁定
 

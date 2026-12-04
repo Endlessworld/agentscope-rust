@@ -23,18 +23,12 @@
 
 ### 1.1 验证基线（2026-09-19 实测；2026-09-21 / 2026-10-12 更新；2026-10-22 静态复核）
 
-> **2026-10-31 基线（主智能体实测）**：**419 passed / 0 failed，另 5 个集成用例**（源码静态计数 416 内联 + 9 集成，含本轮新增 `tests/registry_semantics.rs`；上轮 377 + 5 = 382，本轮 +39 内联 + 4 集成）。
+> 执行记录见 [history/MODEL__MIGRATION_HISTORY.md](./history/MODEL__MIGRATION_HISTORY.md)。
 
-> **2026-10-31 第二轮（MODEL-01 / MODEL-02 / MODEL-11 + MODEL-09 部分）**：新增 **8 个内联用例**（`assembly` 4 / `openai` 2 / `anthropic::parser` 1 / `responses` 1），源码静态计数升至 **424 内联 + 9 集成**；本轮子智能体**禁跑 cargo**，真实 `passed` 数待主智能体统一验证（预期 427）。
 
-> **2026-11-01 Round 6（MODEL-18 流式收尾）**：`cargo build -p agentscope-extensions-model -j 2` → EXITCODE=0（本 crate 0 warning）；`cargo test -p agentscope-extensions-model -j 2 --no-fail-fast` → **471 passed / 0 failed / 0 ignored，EXITCODE=0**（**462 lib** + 5 `model_extensions_integration` + 4 `registry_semantics`）。基线 467（458 lib + 5 + 4）→ 现 471，本轮 **+4 内联用例**（anthropic `parser::tests` 4）。
-> **2026-11-01 Round 5b（MODEL-17 收尾 + CORE-11 收敛）**：`cargo build -p agentscope-extensions-model -j 2` → EXITCODE=0（本 crate 0 warning）；`cargo test -p agentscope-extensions-model -j 2 --no-fail-fast` → **467 passed / 0 failed / 0 ignored，EXITCODE=0**（**458 lib** + 5 `model_extensions_integration` + 4 `registry_semantics`）。基线 465（456 lib + 5 + 4）→ 现 467，本轮 **+2 内联用例**（openai 2）。
 
-> **2026-11-01 Round 5（MODEL-06 / MODEL-10 / MODEL-18）**：`cargo build -p agentscope-extensions-model -j 2` → EXITCODE=0（本 crate 0 warning）；`cargo test -p agentscope-extensions-model -j 2 --no-fail-fast` → **465 passed / 0 failed / 0 ignored，EXITCODE=0**（**456 lib** + 5 `model_extensions_integration` + 4 `registry_semantics`）。基线 457（448 lib + 5 + 4）→ 现 465，本轮 **+8 内联用例**（responses 5 / openai 2 / anthropic 1）。
 
-> **2026-11-01 Round 4（MODEL-05 / 07 / 08 / 10 / 12 / 14 / 15 / 16 / 17）**：`cargo test -p agentscope-extensions-model -j 2 --no-fail-fast` → **457 passed / 0 failed / 0 ignored，EXITCODE=0**（**448 lib** + 5 `model_extensions_integration` + 4 `registry_semantics`）。基线 445（= 436 lib + 5 + 4）→ 现 457，本轮 **+12 内联用例**（anthropic 2 / gemini 1 / dashscope 4 / openai 2 / responses 3）。
 
-> **2026-10-31 Round 2 / Wave B 实测（MODEL-03 / MODEL-04 / MODEL-09 收尾）**：`cargo test -p agentscope-extensions-model -j 2 --no-fail-fast` → **436 lib + 5 `model_extensions_integration` + 4 `registry_semantics` = 445 passed / 0 failed / 0 ignored，EXITCODE=0**（本轮 +8 内联用例：openai 7 + gemini 1）。基线 419（= 410 lib + 5 + 4）→ 现 445。
 
 > ⚠️ **2026-10-22 静态复核**：本节历史 `passed` 数字（198 / 236）为既往会话的编译期结果，本次复核按约定**未执行 `cargo build` / `cargo test`**，仅静态清点测试属性。当前源码静态计数为 **267 个测试属性（262 内联 + 5 集成）**，高于 见 history/MODEL__MIGRATION_HISTORY.md 记录的 236；差额来自 2026-10-12 之后新增的 server-tool / base_url / media 等用例。真实 `passed` 数需下次编译轮确认。
 ```
@@ -51,8 +45,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 
 > **行数口径说明（2026-10-22 静态复核补充）**：本表 `src/` 各行数为**物理行数**（含空行，等价 `wc -l`），42 文件合计 **15004**；**去空行口径为 13833**（rollup / 上游统计使用此口径）。表中 `tests/model_extensions_integration.rs` 原记 **117** 行实为**去空行**口径，其物理行数为 **135**——**该行与 `src/` 各行口径不一致**，已在下表更正为 135 并在「职责」列标注。
 
-> **2026-10-22 复核更正**：旧版记「34 个源文件 / 10473 行 / 198 个单测全部为内联、无 `tests/` 目录」，**三点均已被证伪**。实测 `src/` 为 **42 个 `.rs` / 15004 行**；`tests/model_extensions_integration.rs`（117 行 / 5 例）**已存在**；内联测试 262 个。
-> 相对旧表的增量文件：`src/relay.rs`(435)、`src/common/{base_url 95, capabilities 203, diagnostics 152, error 602, media 125, model_map 191, usage 75}`、`tests/model_extensions_integration.rs`(117)；`src/openai/mod.rs` 1045→1380、`src/anthropic_async/mod.rs` 653→712、`src/responses/mod.rs` 620→691、`src/lib.rs` 33→51。
 | 文件 | 行数 | 职责 | 是否被 `lib.rs` 编译 |
 |---|---|---|---|
 | `src/lib.rs` | 93 | crate 根；声明 `pub mod assembly; anthropic; anthropic_async; common; dashscope; gemini; ollama; openai; openai_official; relay; responses;` + re-export + 设计裁定 / 「Production assembly」文档注释 | — |
@@ -118,7 +110,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 > Java 侧每个子模块另有 `src/main/resources/META-INF/services/io.agentscope.core.model.spi.ModelProvider`（SPI 注册文件，非 Java 类）。
 
 ### 2.1 ollama（22 类 / 5217 行）— **已完成**（2026-10-31；长尾 llama.cpp 参数改由 `OllamaOptions.extra` 透传）
-> **2026-10-22 复核**：Java 类数与旧记一致（22 个 `.java`），但**行数为 5217**（旧记 4412）；测试侧 16 文件 / 5711 行（旧记 4464）。真实缺口 2 项：`OllamaConversationMerger`、`OllamaMultiAgentFormatter`（`<system-info>` 图片提升）。（2026-10-28 已闭环，见 history/MODEL__MIGRATION_HISTORY.md）
 | Java 类 | 职责 | Rust 对应 | 说明 |
 |---|---|---|---|
 | `ollama.OllamaChatModel` | 聊天模型主类（流式/非流式、工具调用） | `ollama::model::OllamaChatModel`（`impl agentscope_core::Model`） | 通过注入的 `SharedTransport` 调 `POST {base_url}/api/chat`，离线可测 |
@@ -146,7 +137,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 | `resources/META-INF/services/...ModelProvider` | SPI 注册 | 无对应机制；改为 `ModelRegistry::register(Arc<dyn ModelProvider>)` 显式注册 | **设计决定**（Rust 无 ServiceLoader） |
 
 ### 2.2 dashscope（29 类 / 8791 行）— **已完成**（2026-10-31；`DashScopeMultiModalTool` 裁定归工具层不迁移）
-> **2026-10-22 复核**：类数一致（29 个 `.java`），**行数为 8791**（旧记 7453）；测试 23 文件 / 13933 行（旧记 11767）。真实缺口：`DashScopeEncryptionUtils` 的 AES-GCM/RSA 加密**未实现**（仅公钥 DTO + 端点常量）、`ConversationMerger`、`MultiAgentFormatter`、`DashScopeMultiModalTool`。（2026-10-31 收口：加密见 history/MODEL__MIGRATION_HISTORY.md、两类 formatter 见 history/MODEL__MIGRATION_HISTORY.md、`DashScopeMultiModalTool` = **设计决定不迁移**，见 §3.2）
 | Java 类 | 职责 | Rust 对应 | 说明 |
 |---|---|---|---|
 | `dashscope.dto.DashScopeRequest` | 顶层请求体 | `dashscope::dto::DashScopeRequest` | 已接线 |
@@ -182,7 +172,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 ### 2.3 openai（53 类 / 9853 行）— **已完成**（2026-09-21 自 core 迁入；2026-10-31 补 `compat` vendor 校正）
 > **状态口径变更（2026-09-21，`d86a578`）**：本节原为「设计决定（不迁移）」，依据是 `EXTENSIONS_GAP_TRACKER.md` §2.2 裁定「core 定 trait + 注册表，本 crate 不重复实现 openai」。该裁定已被本次目录重构取代——core 的 `model/openai.rs`、`model/responses.rs`、`model/anthropic.rs` **实现体已整体迁入本 crate**，core 仅保留 `Model` trait / `ModelRegistry` / provider SPI。因此「不重复实现」的说法不再成立。
 > **注意区分**：迁入的是 **core 既有实现**，不等价于「Java 53 类逐类迁移完成」。下标 4 项均已裁定：`compat.*`（12 类）**已完成**（2026-10-31，`openai::compat` + 7 用例）、`exception.*`（8 类）**已完成（设计决定，不迁移）**（`ModelError` + `ErrorKind` 14 分类）、`OpenAIMultiModalTool` 与 `credential.OpenAICredential` **已完成（设计决定，不迁移）**；见 §3.2 / §3.4。
-> **2026-10-22 复核**：类数一致（53 个 `.java`），**行数 9853**（旧记 8534）；测试 45 文件 / 15793 行（旧记 12886）。`src/openai/mod.rs` 实测 **1380 行**（旧记 1045）。
 
 | Java 类 | 职责 | Rust 对应 | 说明 |
 |---|---|---|---|
@@ -198,7 +187,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 | `resources/META-INF/services/...ModelProvider`（5 行） | SPI 注册 | `crate::openai::default_registry()` / core `ModelRegistry::register` | |
 
 ### 2.4 anthropic（13 类 / 3171 行）— **已完成**（provider 主链路 + 并行拆分 + tool search）
-> **2026-10-22 复核**：Java 侧实为 **13 个类**（旧记 11），**3171 行**（旧记 2192）；测试 16 文件 / 6259 行（旧记 4677）。旧表**漏记 2 类**：`formatter.AnthropicServerToolHelper`、`tool.AnthropicServerTool`。这两类的 provider 侧能力（server-tool 块回显与结果映射）与**声明/校验入口**均已落地（2026-10-29，见 history/MODEL__MIGRATION_HISTORY.md），下表两行已收敛。
 | Java 类 | 职责 | Rust 对应 | 说明 |
 |---|---|---|---|
 | `anthropic.AnthropicChatModel` | 聊天模型主类 | `anthropic::model::AnthropicChatModel`（impl core `Model`） | 经注入的 `SharedTransport` 调 `POST {base_url}/v1/messages`；离线可测 |
@@ -219,7 +207,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 > **传输层裁定**（2026-09-19）：采用 §4.2 选项 (b) —— 复用本 crate 既有 `HttpTransport` seam + `ReqwestTransport`（生产）/`MemoryTransport`（离线测试）手写 Anthropic Messages 协议，**未引入新 HTTP / 厂商 SDK 依赖**。
 
 ### 2.5 gemini（11 类 / 3071 行）— **已完成**（2026-10-31 补 default tool choice）
-> **2026-10-22 复核**：Java 侧实为 **11 个类**（旧记 10），**3071 行**（旧记 2294）；测试 16 文件 / 5769 行（旧记 4113）。旧表**漏记 1 类**：`tool.GeminiServerTool`（内置 server tool 声明）。Rust 侧**有对等物** `gemini::converter::GeminiServerTool`（`GoogleSearch`/`UrlContext`/`CodeExecution`）+ `merge_server_tools` / `build_request_with_server_tools`——**这是 anthropic 侧缺失的那一半**（见 §2.4 `AnthropicServerTool` 行）。其余 10 类映射已核实存在。
 | Java 类 | 职责 | Rust 对应 | 说明 |
 |---|---|---|---|
 | `gemini.GeminiChatModel` | 聊天模型主类 | `gemini::model::GeminiChatModel`（impl core `Model`） | 经 `SharedTransport` 调 `models/{model}:generateContent` / `:streamGenerateContent?alt=sse` |
@@ -238,7 +225,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 > **传输层裁定**（2026-09-19）：同 anthropic，采用 §4.2 选项 (b) —— 复用 `HttpTransport` seam 手写 Gemini REST 协议，**未引入 Google SDK / 新依赖**。
 
 ### 2.6 e2e-tests（0 主代码 / 36 测试文件 / 8556 行）— **设计决定（不迁移）**
-> **2026-10-22 复核**：Java 侧实测 **36 个 `.java` 文件 / 8556 行**（旧记 34 类 / 7136 行）；其中**含 `@Test`/`@ParameterizedTest` 的真正测试类为 17 个**（另有 14 个 `providers/*` 辅助类 + 5 个 util/常量类）。**「必须依赖真实网络/密钥」这一前提已核实成立**：`ProviderFactory` 读取 `OPENAI_API_KEY` / `DASHSCOPE_API_KEY` / `DEEPSEEK_API_KEY` / `GLM_API_KEY` / `GOOGLE_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`；`E2ETestCondition` 另需 `ENABLE_E2E` 环境变量或系统属性，否则用 `assumeTrue` 跳过。**结论：维持「设计决定（不迁移）」成立**（Rust 侧坚持 `HttpTransport` seam + `MemoryTransport` 离线策略）。
 | Java 类 / 包 | 职责 | Rust 对应 | 说明 |
 |---|---|---|---|
 | `io.agentscope.core.e2e.*`（CoreAgentE2ETest、MultiModalE2ETest、StreamingBehaviorE2ETest、StructuredOutputE2ETest、ToolSystemE2ETest、CrossModelCompatibilityE2ETest、AudioCapabilityE2ETest、VideoCapabilityE2ETest、HookE2ETest、HITLBasicE2ETest、InterruptionE2ETest、SkillE2ETest、ToolGroupsE2ETest、ExecutionConfigE2ETest、SpecializedFeaturesE2ETest 等 **17 个含 `@Test` 的测试类**）+ `providers.*`（ModelProvider/BaseModelProvider/AnthropicProvider/DashScopeProvider/OpenRouterProvider 等 14 个辅助类）+ `io.agentscope.extensions.model.*.E2ETest`（DashScopeMultiModalToolE2ETest、GeminiNullableToolSchemaE2ETest） | 真实厂商端到端回归（需真实 API key + `ENABLE_E2E`） | 无 | **设计决定（不迁移）**：Rust 侧统一采用**离线可测**策略——`HttpTransport` seam + `MemoryTransport` 注入，不引入需要密钥的网络测试；各 provider 的真实联调见 §3.2「真实厂商端点联调」= **已完成（设计决定，不迁移）** |
@@ -261,9 +247,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 | `openai-java` 官方 SDK（`openai-official` 子模块） | Responses API 官方客户端 | `async-openai` 0.41（`features` 含 `responses` / `response-types`）+ `crate::responses` 自建 request/stream/parse | **待裁定（2026-10-22 复核）**：见 §2.8；SDK 路径不同但**能力缺口独立存在**。**已完成（2026-10-29 勘误）**：原记「待裁定」，实际已定：不引入官方 SDK，用 `common::HttpTransport` + 自建 wire DTO（见 history/MODEL__MIGRATION_HISTORY.md），provider id / 前缀均对齐（见 history/MODEL__MIGRATION_HISTORY.md）；双实现取舍见 history/MODEL__MIGRATION_HISTORY.md |
 
 ### 2.8 openai-official（14 类 / 3716 行）— **已完成（2026-10-29 勘误；原记「未对照（真实缺口）」）**
-> **2026-10-22 复核新增**：本节此前**完全缺失**（旧版仅在 §1 提到「旧版漏记 `openai-official`」）。Java 侧 `agentscope-extensions-model-openai-official` 是**独立 Maven 子模块**，依赖官方 `openai-java` SDK；provider id = **`openai-official`**，模型 id 前缀 = **`openai-official:`**（`OpenAIOfficialModelProvider` 的 `MODEL_ID` 正则 `openai-official:.+`），并有独立 SPI 注册文件。
-> ⚠️ **关键区分**：Rust 侧 `crate::responses`（`OpenAiResponsesModel` / `OpenAiResponsesProvider`，provider id = core 常量 `openai-responses` = `"openai-responses"`）**不是**本子模块的等价物——provider id、SDK、id 前缀三者全不同，**不可互相顶替**。
-> **已完成（2026-10-29 勘误）**：原记「未对照（真实缺口）」，实际 见 history/MODEL__MIGRATION_HISTORY.md 已 Phase 1 完整落地（`openai_official` 10 文件：provider id `openai-official` 可解析 + `Model` 调用链 + 错误翻译），见 history/MODEL__MIGRATION_HISTORY.md 关闭 Phase 2 三项（ProxyConfig / `x-should-retry` / 枚举白名单）；依据见 history/MODEL__MIGRATION_HISTORY.md / 见 history/MODEL__MIGRATION_HISTORY.md / 见 history/MODEL__MIGRATION_HISTORY.md / 见 history/MODEL__MIGRATION_HISTORY.md，用例 `provider::tests::registers_and_resolves_in_core_registry`、`request::tests::option_enums_are_validated_against_the_java_whitelists`。下表逐行勘误，原缺口描述保留。**单元格内的「部分完成 / 不等价 / 缺失 / 无对应」均为 2026-10-22 原判；同一单元格后半段的「已完成（2026-10-29 勘误）」为最终结论。**
 | Java 类 | 职责 | Rust 对应 | 说明 |
 |---|---|---|---|
 | `openaiofficial.OpenAIResponsesChatModel`（415 行） | Responses 协议聊天模型主类 | `responses::OpenAiResponsesModel`（`src/responses/mod.rs`，691 行） | **部分完成**：请求/流式/解析主干有对等物；但 Java 侧 `ResponsesMultiAgentFormatter` 注入、`List<OpenAIServerTool> serverTools` 注入、`additionalBodyParams` 白名单 fail-fast **无对应**。**已完成（2026-10-29 勘误）**：原记三项「无对应」，实际 `openai_official::model::OpenAIResponsesChatModel` 已覆盖 stream/非流式 + options 合并 + 连接字段校验，formatter / serverTools / `additionalBodyParams` 白名单分别见 history/MODEL__MIGRATION_HISTORY.md 与 见 history/MODEL__MIGRATION_HISTORY.md 第 3 项 |
@@ -354,9 +337,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`MODEL-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `MODEL-D<NN>` / `MODEL-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 本轮方法：枚举 7 个子模块的 Java 主代码文件（anthropic 13 / dashscope 29 / gemini 11 / ollama 22 / openai 53 / **openai-official 15** / e2e-tests 0，合计 **143**；§2.8 记 14 类为历史值，本轮补记 `tool/ResponsesToolHelper.java` 为第 15 个）并逐类映射到 Rust；Rust 侧 62 个 `.rs` 逐文件核对，关键行为用 2–3 个同义词 grep 交叉验证。测试密度**只引用 §1.1 既有实测（419 passed / 0 failed，另 5 个集成用例）与源码静态计数**，本轮未运行 cargo。
 
 ### 3.5.1 缺口与待裁定
 
@@ -500,7 +480,6 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 
 ### 4.2 下一步与阻塞
 
-> **2026-10-31 状态：本表已清零。** 原第 1–9 条全部落为「已完成」或「已完成（设计决定，不迁移）」；第 10–12 条为**跨模块需求**（不阻塞本 crate，纯记录）。
 
 1. **【已完成】anthropic / gemini 的传输与 SDK 选型**：按选项 **(b)** 执行——复用本 crate `HttpTransport` + `reqwest` 手写 wire 协议，未引入新依赖，测试全离线。
 2. **【已完成】原「剩余 P1 细化缺口」**：① anthropic 并行 tool-use 拆分 → `anthropic/converter.rs` 三个新函数 + 2 条单测；② gemini Vertex AI → **设计决定不迁移**（显式报错，`create_rejects_vertex_ai`）；③ 统一远程媒体下载 → `RemoteMediaCache` + `HttpTransport::get_bytes`（三个 provider 均已接入）。

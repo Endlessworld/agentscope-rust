@@ -523,3 +523,11 @@ cargo build -p agentscope-extensions-mysql --features jdbc-bridge            # �
 - **反向验证建议**（主智能体）：把 `column_is_binary` 改为恒 `false` ⇒ `blobs_and_text_share_a_wire_type_and_differ_by_charset` 必 FAILED；把 `to_params` 恒返回 `Params::Positional` ⇒ `empty_parameter_lists_become_params_empty` 必 FAILED。
 - **残余风险**：`mysql_async` 的 `QueryResult::collect` 返回的 future 需 `Send`（`#[async_trait]` 要求）；已按 crate 设计（tokio 多线程）预期成立，若报 E0277 则改为 `while let Some(row) = result.next().await` 循环（同样只需一次性改动 `query`）。
 
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+
+> **2026-10-31 收口口径（优先于下文 1–7 项的历史描述）**：① PostgreSQL 执行后端已落地（`feature = "postgres-executor"`）+ PostgreSQL 集成测试（env 门控）已落地；② 原生锁的宿主装配点已落地（`JdbcDistributedStore::with_native_lock_guard`），端到端已有真实装配路径用例；③ §3.5 三项 P2（`dialect/mod.rs` 文档、`check_table_exists` 默认实现、PG 版本自增断言）全部关闭；④ ~~MySQL 执行后端 + MySQL 集成测试转「跨模块请求」~~ → **2026-10-31 二轮已全部落地**（`feature = "mysql-executor"` + `tests/mysql_integration_tests.rs`，见文末「二轮收口记录」）；⑤ `in_transaction` 前置约束的最终文档措辞已在 `src/backend/mod.rs` 定稿。明细见文末收口记录。

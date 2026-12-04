@@ -23,7 +23,7 @@
 | 迁移波次 | B |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 128 passed / 0 failed（lib）+ 5 个集成用例（`postgres-driver`，`AGENTSCOPE_TEST_POSTGRES_URL` 门控））—— P0 组件接线与离线测试覆盖完成；§3.2 的 4 项 P1 语义偏差与 advisory lock 会话归属、`save_list_sync` 事务原子性均已关闭；P2 余项见 §3.3（`memory::MemoryClient` 门控、组合者形态「待确认」）。历史见 history/POSTGRESQL__MIGRATION_HISTORY.md。**2026-10-31 Round 2 实测：默认 136 passed / 0 failed；`--features postgres-driver` 为 139 lib + 6 集成（全绿）；PG-02 / PG-04 / PG-10 已关闭**。**2026-11-01 Round 4 实测：默认 142 passed / 0 failed / 0 ignored；`--features postgres-driver,postgres-pool` 为 148 lib + 7 集成（全绿；集成用例未设 `AGENTSCOPE_TEST_POSTGRES_URL` 时打印 `skipping` 后 return）；本轮关闭 PG-01（复核确认）/ PG-04（复核确认）/ PG-05 / PG-06 / PG-07 / PG-08 / PG-09** |
 
-> **2026-10-31 全量对齐复核**：本轮逐文件核对结论写入新增 §3.5（`PG-01..PG-20`：1 项 P0 / 3 项 P1 / 6 项 P2，其中 2 项「待裁定」）与 §4.3（`PG-D01..D06` 设计决定不迁移 / `PG-X01..X11` 有意差异）。§1 表格与 §3.1–§3.4 历史清单未改动；本轮为**静态核对**（未编译、未跑 cargo）。
+> 执行记录见 [history/POSTGRESQL__MIGRATION_HISTORY.md](./history/POSTGRESQL__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 | Java 类 / 包 | 职责 | Rust 对应 | 说明 |
@@ -99,8 +99,6 @@
 > 复核基线：Java `main` @ `1524b3191`（本模块 6 个类 / 1589 行；测试 5 个类 / **148** 个 `@Test`）。Rust 侧 `crates/agentscope-extensions-postgresql`（13 个 `.rs` + `tests/postgres_integration_tests.rs`，lib 测试属性 **128** 个）。
 > 本轮**只做静态核对**（未编译、未跑 cargo），测试数取自源码属性统计，非运行结果。存量 §3.1–§3.4 历史清单保持原样、未重新编号。
 > 编号规则：`PG-NN`（缺口/核对项，状态取 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另用 `PG-D<NN>` / `PG-X<NN>`。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 
 ### 3.5.1 缺口与待裁定
 

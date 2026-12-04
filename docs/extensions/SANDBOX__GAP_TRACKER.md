@@ -30,7 +30,7 @@
 
 > 顶层类型数 = 每个 `.java` 主源文件恰含 1 个顶层类型（另有 12 个嵌套类型：K8s 8 个异常类各 1 个 + `SandboxClaimSpec` 3 个静态内部类 + `CreateSandboxOptions.Builder`），故 71 文件 = 71 顶层类型。
 
-> **2026-10-31 全量对齐复核**：Java 四个子模块在 Rust 侧**全部已迁移**（agentrun / daytona / e2b / kubernetes 均有真实 reqwest 后端，证据见 §3.5 首段）。本轮新发现 **3 个 P0** 与 **1 个待裁定（harness 生命周期）**，另有 6 个 P1、5 个 P2 缺口，清单见 §3.5；差异裁定归并到 §4.3。
+> 执行记录见 [history/SANDBOX__MIGRATION_HISTORY.md](./history/SANDBOX__MIGRATION_HISTORY.md)。
 
 ### 1.1 Rust crate 文件清单（12 个源文件，12918 行 / 244 test，2026-10-31 Round 2 实测）
 | 文件 | 职责 | 单测 |
@@ -48,8 +48,6 @@
 | `src/fs_spec.rs` | 本 crate 自建的 `SandboxFilesystemSpec` 等价抽象（client + workspace + snapshot + isolation scope）+ 四个 `*FilesystemSpec` + `SandboxFilesystemAdapter`（impl harness `SandboxFilesystem`，原生传输优先） | 22 |
 | `src/kubernetes_files.rs` | Kubernetes 文件 API（upload/download/list/exists）+ 本 crate 声明并实现的 `SandboxFileTransfer` trait（`KubernetesFileTransfer`），经 `FileApiTransport` seam 离线可测 | 21 |
 | **合计** | **12054 行** | **227** |
-> 2026-10-31 Round 2 实测（`#[test]`+`#[tokio::test]`）：agentrun 19 / daytona 8 / e2b 75 / error 3 / fs_spec 29 / http 6 / kubernetes 51 / kubernetes_files 22 / lib 0 / remote 19 / retry 7 / workspace 5 = **244**，与 `cargo test -p agentscope-extensions-sandbox` 的 244 passed 一致。上表逐文件列为 2026-10-28 快照，以本行为准。
-> 2026-11-01 Round 4 实测：**255 条**（244 + 11：remote 19→22 / e2b 75→77 / agentrun 19→22 / kubernetes 51→53 / error 3→4），与 `cargo test -p agentscope-extensions-sandbox -j 2 --no-fail-fast` 的 **255 passed / 0 failed** 一致。
 
 ## 2. Java 清单与依赖映射
 
@@ -212,9 +210,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`SANDBOX-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `SANDBOX-D<NN>` / `SANDBOX-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> **平台覆盖首要核实（`rg` 三同义词交叉验证）**：① `agentrun|AgentRun|agent-run` 在 `src/` 命中 **100 行** —— `src/agentrun.rs` 780 行、`impl RemoteBackend for AgentRunBackend` @`agentrun.rs:539`、工厂 `agentrun_client` @`agentrun.rs:654`、`src/lib.rs` 声明 `pub mod agentrun;`，**结论：已迁移**（非占位：18 处 reqwest 调用）；② `daytona|Daytona` 命中 **65 行** —— `src/daytona.rs` 489 行、`impl RemoteBackend for DaytonaBackend` @`daytona.rs:324`、`daytona_client` @`daytona.rs:422`、`src/lib.rs` 声明 `pub mod daytona;`，**结论：已迁移**（13 处 reqwest 调用）；③ `e2b`（`e2b.rs:1644`）与 `kubernetes`（`kubernetes.rs:1545`）同样为真实实现。四个 Java 子模块在 Rust 侧**无一遗留**。
 
 ### 3.5.1 缺口与待裁定
 

@@ -25,14 +25,10 @@
 | 迁移波次 | core-adjacent（非 extensions 波次）；ACP 独立为 `crates/agentscope-extensions-acp` |
 | 当前状态 | **主体已迁移、生产可用**；复核发现的 2 处「文件已落盘但未接线」（HARNESS-04/05）与 HARNESS-01/09 装配缺口已于 2026-10-31 完成接线并补真实 `build()` 回归；原 1 处 **P0 待裁定**（HARNESS-15）已去重退役，执行归 acp crate 的 `ACP-01`，本 crate P0 归零 |
 
-> **2026-11-02 Java 提交批次（`0714868cc..HEAD`，10 个提交）**：逐条见 §3.5.3。实际改码：`HARNESS-31`（索引前缀字面量匹配）、`HARNESS-32`（`MEMORY.md` 保留最新条目）、`HARNESS-34`（结构化输出准备端到端回归）；`HARNESS-D07/D08` 为「已具备等价实现」并补回归/引用；`HARNESS-33`（子智能体事件 `source` 实例段）**阻塞**——Rust 尚无子智能体事件回灌父流。实测 `cargo test --workspace -j 2 --no-fail-fast` → **179 targets / 6195 passed / 0 failed / 7 ignored / EXITCODE=0**；分项：harness lib **613**、harness `--tests` 43 targets / 873、core lib 464、sandbox lib 257、model lib 468。反向验证 2 项（索引前缀转义、结构化输出派发）。
+> 执行记录见 [history/HARNESS__MIGRATION_HISTORY.md](./history/HARNESS__MIGRATION_HISTORY.md)。
 
-> 2026-10-31 全量对齐复核：按 Java 包逐包复核完毕（§2），新增缺口/待裁定 17 条（§3.5），差异 8 + 9 条（§4.3）。全量测试数字沿用 `EXTENSIONS_GAP_TRACKER.md` §4.1 实测（workspace 156 targets / 5395 passed / 0 failed / 5 ignored；`agentscope-harness --lib` 519），**本轮未跑 cargo**。
 
-> **2026-11-01 Round 4**：关闭 6 项（HARNESS-07/08/10/11/13/14，逐行见 §3.5.1；新增不迁移条目 D09/D10 与差异 X10）。`cargo build -p agentscope-harness -j 2` EXITCODE=0（无新增 warning），`cargo test -p agentscope-harness --lib -j 2 --no-fail-fast` = **573 passed / 0 failed**（含本批 15 个新用例）+ `--test harness_mcp_bridge_test` 3 passed（含本批 1 个新用例）；反向验证：回退 `PinnedSandboxFilesystem::release()` 的 latch → `pinned_keeps_the_acquired_filesystem_and_rejects_after_release` FAILED → 恢复后绿。同轮修了 core 新增 `ActionObservation.execution_details` 导致的 harness 测试编译错（`agent/verification/mod.rs:239`，非本批功能）。改动仅限 `crates/agentscope-harness/**` + 本 tracker。
 
-> **2026-11-01 Round 6（CORE+HARNESS 路）**：无新缺口编号；配合 core 真闭合 CORE-09（`task_requirement_propose` 此前只落盘、无开关无注册点），`build()` 把 `context_sources.task_context().requirement_proposals`（Java `contextSources.taskContext().requirementProposals()` 的等价物）传给 `ReActAgent::builder().task_requirements_enabled(v)`，并新增 `HarnessAgentBuilder::task_requirements(bool)`（`harness_agent.rs:1085`）作为**显式覆盖**（不设置时按 task-context 投影推导，默认 `false`）。`cargo build -p agentscope-harness -j 2` EXITCODE=0（既有 5 条 warning 未变）；`cargo test -p agentscope-harness --lib -j 2 --no-fail-fast` = **603 passed / 0 failed / 0 ignored**（基线 602，+1）。反向验证：把透传写成恒 `false` → `task_requirements_reaches_the_embedded_agent` FAILED → 恢复后绿。改动仅限 `crates/agentscope-harness/src/agent/harness_agent.rs` + 本 tracker。
-> **2026-11-01 Round 5**：关闭最后 4 项（HARNESS-02/03/06/12，逐行见 §3.5.1），另在 harness 内落地 3 个 core 侧条目（CORE-07/10/12，见 §4.2）。`cargo build -p agentscope-harness -j 2` EXITCODE=0（无新增 warning：既有 5 条与 Round 4 相同），`cargo test -p agentscope-harness --lib -j 2 --no-fail-fast` = **602 passed / 0 failed / 0 ignored**（基线 573，本批 29 个新用例）。反向验证 2 处：① `LocalFilesystemSpec::build` 忽略 `project` 层 → `local_spec_builds_a_copy_on_write_overlay_over_the_project` FAILED；② `agent_spawn` 不写 exposure sink → `a_spawned_subagent_is_announced_as_a_subagent_exposed_event` FAILED；均恢复后绿。改动仅限 `crates/agentscope-harness/**` + 本 tracker。
 
 ## 2. Java 包与 Rust 映射（逐包）
 
@@ -85,15 +81,11 @@
 
 ## 3.5 2026-10-31 全量对齐复核清单（唯一编号）
 
-> **2026-10-31 合并更正（dev `5883c98`）**：HARNESS-15 的 Windows 永久挂起**已在测试侧修复**（不再 sleep 竞态），降为 P1 设计风险；HARNESS-16 的 `acp_stdio_thought_test` 已改为脚本化 SSE，不再依赖 live reasoning（残留只是 `agent_exe()` 断言预构建 bin，见 ACP-05）。
 
-> **2026-10-31 装配层批次**：HARNESS-01 / 04 / 05 / 09 已完成接线，各自补了走真实 `builder().build()` 的回归用例（不再只直接构造中间件）；同轮补齐 `on_agent_built` + `HarnessAgentHandle`、`deliver_with_receipt` + `DeliveryReceipt`。改动均在 `crates/agentscope-harness/**`，未动 core 与 extension crate。
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD `d7f5218`。本表为本轮逐包核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**（本文件为首版，故无历史段）。
 > 编号规则：`<MOD>-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `HARNESS-D<NN>` / `HARNESS-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
 > `HARNESS-15` 已去重退役（2026-10-31）：与 `docs/ACP_AGENT__GAP_TRACKER.md` 的 `ACP-01` 为同一问题，执行归 ACP-01；编号保留、不复用（清单条目 544 → 543）。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 
 ### 3.5.1 缺口与待裁定
 
@@ -134,8 +126,6 @@
 | HARNESS-28 | 中断恢复（pending tool recovery + 逐迭代 checkpoint） | `ReActAgent.java`（pending recovery）、`middleware/StateCheckpoint*.java` | `middleware/state_checkpoint.rs`、`harness_agent.rs:1301`；`tests/resume_dangling_tool_call_test.rs`、`state_checkpoint_per_iteration_test.rs`、`state_checkpoint_conflict_policy_test.rs` | 已完成 |
 | HARNESS-29 | builder 构建回调：外部 crate 在 `build()` 收尾时拿到代理句柄（Java 用 `bindAgent`，无等价回调） | Java 无对应 | `harness_agent.rs:152` `AgentBuiltCallback`、`:160` `HarnessAgentHandle`、`:1500` `on_agent_built`，回调在 build 尾部调用一次；`tests/harness_agent_built_test.rs::builder_hands_the_finished_agent_to_the_host_callback` | 已完成 |
 | HARNESS-30 | 渠道回执：`Channel`/`ChannelSink` 默认 `deliver_with_receipt` + `DeliveryReceipt`（默认 `Unsupported`，自定义 sink 可返回 provider message id / 原始 JSON） | Java `gateway/Channel.java`（发送返回回执） | `agent/gateway/channel/channel.rs`、`agent/gateway/harness_gateway.rs`、`agent/gateway/{channel/mod,mod}.rs`、`agent/mod.rs`、`lib.rs` re-export；`tests/harness_channel_receipt_test.rs` | 已完成 |
-
-## 4. 项目状态与下一步
 
 ### 3.5.3 2026-11-02 Java 提交批次（`0714868cc` 及其后 10 个提交，`0714868cc..HEAD`）
 
@@ -192,11 +182,22 @@
 3. **`e40a11a98` 需产品决策**：read_file 的行分页 vs char 分页是工具契约差异，不是可配置化改造。
 4. **跨 crate 依赖**：本批四处 import `agentscope_core::formatter::{render_message_text, render_document_reference}`（core 侧同批产物）；若 core 侧改名需同步这四处。
 
+## 3.7 2026-12-04 上下文管理与恢复加固（#4399，harness 侧）
+
+> 逐条口径与执行回执见 [`history/HARNESS__MIGRATION_HISTORY.md`](./history/HARNESS__MIGRATION_HISTORY.md) §A/§B；core 侧见 `CORE-34/35`。
+
+| 编号 | 变更 | Rust 落点 | 状态 / 验证 |
+|---|---|---|---|
+| `HARNESS-38` | 未知窗口的输入预算改 `FALLBACK_INPUT_TOKENS = 64_000`（保守起步，溢出后由 `LearnedContextWindows` 抬升） | `agent/context/builder.rs` | 已完成；随 `CORE-35` 一并验证 |
+| `HARNESS-39` | 布局把 `task_delivery` 从 runtime state 拆出单列（conversation → task_delivery → runtime state → references）；`revision` 只在业务版本（非内容哈希）时输出 | `agent/context/render.rs` | 已完成；新增 `a_content_hash_revision_is_not_rendered`、`task_deliveries_are_listed_between_conversation_and_runtime_state` |
+| `HARNESS-40` | 记忆提交门控：`ConsolidationOutput{text,incomplete,saw_tool_block}`，flush/consolidator 在截断或工具调用时一律不落盘、不推进 watermark；两条 prompt 补 provenance/冲突/「记忆是数据」 | `agent/memory/flush.rs`、`agent/memory/consolidator.rs` | 已完成；新增 3 条 `ConsolidationOutput` 单测 |
+| `HARNESS-41` | 记忆类工具输出边界：`memory_get` 12k 总预算 + 2k 单行上限 + `charOffset`/`nextCharOffset` 分页；`memory_search` / `session_search` 三工具统一 12k 序列化预算与截断事实行 | `tool/memory_get.rs`、`tool/memory_search.rs`、`tool/session_search.rs` | 已完成；`cargo test -p agentscope-harness --lib -j 2` → **817 passed / 0 failed / 7 ignored** |
+| `HARNESS-42` | 子代理 materializer 透传调用者 `RuntimeContext`（`materialize(..., rc)`、`resolve_exposed(id, rc)`、新增 `run_subagent_with_context`，删除 stub） | `agent/gateway/harness_gateway.rs`、`agent/gateway/task_bridge.rs` | 已完成 |
+| `HARNESS-43` | shell 输出的 `agentscope_output_sha256` 与落盘保存路径 | — | 待裁定（P2）：需要扩 `Sandbox` 端口才能拿到 digest/保存路径；口径本身列为「不建议照搬 660 行 StreamCapture」 |
+
+> 主题 5 的「压缩保留最新用户输入」按用户裁定**不从 Java 迁移**（Rust 已自研重写，见 `AGENTS.md` §1）；主题 2（停止语义）与主题 6（重复失败护栏）原本已等价/已落地。
+
 ## 4. 项目状态与下一步
-
-### 4.1 当前状态
-
-- **已核实**：Java 295 个类按 24 个包/子包完成映射归类（§2）；11 条抽样能力确认已接线且有走真实装配入口的测试（§3.5.2）。
 - **测试基线**（2026-11-01 Round 6 本轮实测）：
   - `cargo build -p agentscope-harness -j 2` → **EXITCODE=0**，warning 条数未变（既有 5 条：`mcp_client_manager.rs` 的 `SdkResult`、`sandbox/manager.rs` 的三个未使用导入、`gateway/harness_gateway.rs::ExposedSession` 字段未读）。
   - `cargo test -p agentscope-harness --lib -j 2 --no-fail-fast` → **603 passed / 0 failed / 0 ignored**（无 `^failures:` 段；基线 602，本轮 +1）。

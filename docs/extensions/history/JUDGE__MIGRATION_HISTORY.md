@@ -358,3 +358,13 @@
 
 - **无新增**。未要求 core 新增 API（`ToolChoice::Specific`、`ActingInput::results`、`AgentEvent::with_fields`、`Model::supports_native_structured_output` 均为既有能力）。
 - 非阻塞建议一条：见 §12.6 第 2 条（harness 侧注册入口）。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-28 新增目录**（详见 history/JUDGE__MIGRATION_HISTORY.md）：`src/jev/{call,judge,code_review}.rs`、`src/jev/evaluation/**`（10 文件）、`src/jev/context/**`（5）、`src/jev/application/**`（4）、`src/jev/evidence/**`（3）、`src/jev/routing/**`（2）、`src/jev/supervision/**`（3）、`src/jev/integration/**`（2）。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 复核口径（`Get-ChildItem -Recurse -Filter *.java` + `@Test` 计数）：Java `jev` **68** 类（去 `browser` 4 + `example` 4 后 60 类）；`openai-decisions` **13** 类（9 主类 + `example` 4 类，**非** §1 记的 8/9 类）；测试 **17** 文件 / **166** 个 `@Test`。
+> **openai-decisions 结论（本轮首要核对项）**：`src/openai_decisions/**` 已覆盖该子模块**全部 13 类**（含 `example/` 的 `DecisionSupport` + 三个 `OpenAIDecisions*Middleware`——它们是 `MiddlewareBase` 运行时能力，非示例代码），见 `JUDGE-05`。**未迁的是 `jev/example/`（另一子模块）**，见 `JUDGE-01`。

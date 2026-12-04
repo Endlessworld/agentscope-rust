@@ -20,7 +20,7 @@
 | 迁移波次 | B |
 | 当前状态 | **已完成**（P0/P1/P2 清零；2026-11-01 Round 4 实测 **118 passed / 0 failed**：111 lib + 5 live 集成（`tests/mongodb_live.rs`，`AGENTSCOPE_TEST_MONGODB_URL` 门控）+ 2 doc-test（`lib.rs:45` compile / `lib.rs:59`））—— **真驱动已接入**（`src/client_mongodb.rs`，官方 `mongodb = "3"`，18 个方法全实现）；Round 2 关闭 MONGO-04（fail-closed 语义收尾 + 经 harness `SandboxManager` 装配路径的用例）、MONGO-03（`build_with_indexes` / `try_new` 构造期 eager 建索引）、MONGO-06（续约丢锁检测）；**Round 4 关闭 MONGO-05 / 07 / 08 / 09 / 10**（读放大投影 + `$cond/$isArray/$size` 聚合、`ttl_days` 校验、续约寿命上限、`connect_with_options`、文档/清理小项）；`DistributedStore` 五槽投影已完成（§4.2-1 不成立）。详见 §3.3 / §3.5 / §4.1（Round 2 / Round 4 节）与 history/MONGODB__MIGRATION_HISTORY.md |
 
-> **2026-10-31 全量对齐复核**：新增 §3.5（`MONGO-01..MONGO-22`）与 §4.3（`MONGO-D01..D06` / `MONGO-X01..X11`）。结论 **P0=0 / P1=4 / P2=6 / 待裁定=1**；§3.1–§3.4 历史清单未改动。§1「当前状态」行不需调整（能力面仍为已完成，残余为入口默认值、索引自动创建、互斥失败降级与读放大型问题）。
+> 执行记录见 [history/MONGODB__MIGRATION_HISTORY.md](./history/MONGODB__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 | Java 类 / 包 | 职责 | Rust 对应 | 说明 |
@@ -139,9 +139,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`MONGO-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `MONGO-D<NN>` / `MONGO-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 结论摘要（2026-11-01 Round 4 更新）：**P0 = 0，P1 = 0（MONGO-01..MONGO-04 全关闭），P2 = 0（MONGO-05 / 07 / 08 / 09 / 10 全关闭），待裁定 = 0**；Java 9 类（2235 行）已全部有 Rust 对应物，本模块缺口清零。
 
 ### 3.5.1 缺口与待裁定
 
@@ -326,7 +323,6 @@
 
 ### 4.2 下一步与阻塞
 
-> **2026-10-31 收口**：本节原列 3 条（无阻塞 / 已解决 / 剩余缺口）已全部收敛，**现行状态见文末「### 4.2 收口（2026-10-31）」**。历史执行记录（2026-10-26 / 2026-10-28）保留在下方以免丢失上下文；其中「`_cache` 占位保留」「真实 `mongodb` 驱动待接入」两条已作废（前者已删除，后者改判为设计决定并给出接入配方）。
 
 ### 4.2 收口（2026-10-31）
 

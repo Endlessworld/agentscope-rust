@@ -12,9 +12,8 @@
 
 > **当前结论（2026-10-22 静态复核更新）**：P0 组件（state / store / snapshot / sandbox-guard / combiner）均已落地并接线；上一轮补齐 **离线测试覆盖**（`RedisClientAdapter` / `RedisCommands` / `StoreCommands` 三层内存替身）、**`base_store()` 自动接线**（P1）、**`RedisSandboxLease::released` 接线**（P2，已无 warning）。本轮为**静态复核（禁编译、未跑 `cargo build` / `cargo test`）**：实测 Rust `#[test]` + `#[tokio::test]` = **113 个**（上一会话记录的 92 为旧快照，差异见 history/REDIS__MIGRATION_HISTORY.md 勘误 E2）；`find_keys_by_pattern` **确为 SCAN 游标**语义、`base_store()` **确为 `connect_lazy` 自动接线**、`released` **确为 `AtomicBool`**、三层内存替身与 `RedisCommands` / `StoreCommands` 两条缝**均属实存在**。剩余：**真实 Redis 集成测试**（环境受限，待办，见 §4.2）+ **1 项 P1 真实语义分歧**（`save_if_version(expected_version=0)` 与 core 契约冲突，见 §3.3 / history/REDIS__MIGRATION_HISTORY.md）。**已完成（2026-10-29 勘误）**：原记「1 项 P1 未修 + 113 测试」，实际 `save_if_version(0)` 已改为真实 create-if-absent CAS（`UNCONDITIONAL_EXPECTED` 为唯一无条件哨兵，history/REDIS__MIGRATION_HISTORY.md）、SCAN 游标 12 条离线用例（history/REDIS__MIGRATION_HISTORY.md）+ `CLUSTER SLOTS` 拓扑扇出（history/REDIS__MIGRATION_HISTORY.md）已落地，实测 **148 + 2 doc passed**。
 
-> **2026-10-28 第一轮更新（执行会话；P1-3 结论已被下方第二轮取代）**：P1-1（`save_if_version(0)`）已由汇总方修复（history/REDIS__MIGRATION_HISTORY.md）；**P1-2（SCAN 游标循环零单测）已闭合**——游标循环 + 节点扇出抽成 crate 内缝并新增 12 个离线用例（history/REDIS__MIGRATION_HISTORY.md）；**P1-3（Cluster 下 SCAN 漏键）完成「可离线验证的扇出层」**，真实 Cluster 路径**阻塞于驱动 API**（`redis` 1.7 无 primary 枚举接口，且本 crate 未启用 `cluster`/`cluster-async` feature，见 history/REDIS__MIGRATION_HISTORY.md）。实测 **126 passed / 0 failed** + 2 doc-tests。
+> 执行记录见 [history/REDIS__MIGRATION_HISTORY.md](./history/REDIS__MIGRATION_HISTORY.md)。
 
-> **2026-10-28 第二轮更新（执行会话，P1-3 闭合）**：**无需 `cluster` feature**——改用 `CLUSTER SLOTS` 手写拓扑发现：新增 `parse_cluster_slots`（纯函数）、`ClusterTopologySource` / `NodeConnectionFactory` 两条缝、`ClusterScanNodeSource`（每 primary 一条独立单机连接 → 既有 `collect_keys_on_node`）与生产接线 `RedisConnection::connect_cluster(seed_url)`。新增 **19** 个离线用例（拓扑解析 11 + 扇出 5 + URL/端点/种子主机 3）。实测 **148 passed / 0 failed**（lib）+ **2 passed** doc-tests，本 crate **0 warning**，`fmt --check` 干净。**剩余边界**：真实 Cluster 集成测试仍缺（§4.2 缺口 A）；本 crate 不做 slot 路由（单键命令仍只到 seed 节点）。详见 history/REDIS__MIGRATION_HISTORY.md。**2026-10-31 更新（两条残留已关闭）**：① 真实 Cluster 集成测试已补 **env 门控**用例（`tests/redis_cluster_integration.rs`，未设 `AGENTSCOPE_TEST_REDIS_CLUSTER_URL` 即 skip）；② MOVED/ASK slot 路由已落地并接线（`src/state/redirect.rs` + `ClusterRouter`），见文末 «2026-10-31 loop 收口记录»。
 
 ## 1. 模块概览
 | 项 | 内容 |
@@ -26,9 +25,7 @@
 | 迁移波次 | B |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 161 passed / 0 failed（lib）+ 2 个集群集成用例（env 门控）+ 2 doc-tests，本 crate 0 warning）—— P1-1 / P1-2 / P1-3 全部闭合（真实 Cluster 集成测试改为环境门控 + MOVED/ASK slot 路由已落地并接线）；P2 余项仅 §3.3 的 `release()` best-effort 语义「待确认」（Java 无对应 API），非功能缺口。历史见 history/REDIS__MIGRATION_HISTORY.md。**2026-10-31 Round 1 后**：`REDIS-03`（P0）/ `REDIS-02` / `REDIS-04` 已落地（§3.5.3，用例待主智能体跑测），`REDIS-01`（P1，cluster 下 snapshot/guard 绕过 `ClusterRouter`）仍为 `待办`。**2026-10-31 Round 2 后**：`REDIS-05` / `REDIS-06` / `REDIS-11` / `REDIS-13` 已落地（§3.5.1），实测 **186 passed / 0 failed**（lib）+ 7 单机集成（env 门控）+ 2 集群集成（env 门控）+ 2 doc-tests = **197 passed**，`EXITCODE=0`。**2026-11-01 Round 3 后**：`REDIS-07` 已落地（同步 `is_held` 改本地视图 + `try_is_held` 真实 await 探测），并补齐 8 个 `AgentStateStore::try_*` 覆写（§3.5.1），实测 **192 passed / 0 failed**（lib）+ 7 + 2 + 2 doc-tests = **203 passed**，`EXITCODE=0`。**2026-11-01 Round 4 后**：`REDIS-01` / `REDIS-08` / `REDIS-09` / `REDIS-10` / `REDIS-12` / `REDIS-14` 已全部落地（§3.5.1 已无 `待办` 行），实测 **195 passed / 0 failed**（lib）+ 7 单机集成（env 门控）+ 3 集群集成（env 门控）+ 2 doc-tests = **207 passed**，`EXITCODE=0`；`REDIS-06` / `REDIS-07` 复核确认无残余缺口 |
 
-> **2026-10-31 全量对齐复核**：逐文件核对 Java 14 类 → Rust 12 模块，结论见 **§3.5**（新增 14 条缺口编号 `REDIS-01..14`，其中 **P0 × 1**（REDIS-03：`RedisStore` 阻塞连接不重连）、**待裁定 × 2**（REDIS-05 / REDIS-06））与 **§4.3**（`REDIS-D01..D06` / `REDIS-X01..X14`）。故上表「当前状态」的「已完成」应理解为「历史收尾结论」，**能否生产可用以 §3.5.1 未闭合项为准**。本轮只写文档，未改代码、未跑 cargo。
 
-> **2026-10-31 Round 1（并行子智能体）**：闭合 **REDIS-03（P0）**、**REDIS-02**、**REDIS-04** —— 分别落地「阻塞连接断开驱逐 + 重试一次」「`READONLY`/`CLUSTERDOWN`/`TRYAGAIN` 触发 slot 缓存失效并重试一次」「core `delete_key` 覆写」。新增 **13 个离线用例**（修复前必失败）+ **1 个 env 门控 live 用例**；`REDIS-05` / `REDIS-06` 按 brief **跳过**（分别等待 core `try_*` 默认方法族与 harness `SandboxGuard::try_enter -> Result`）。本轮**只改代码与文档，未跑 `cargo` / `rustc` / `git`**，用例数与实测由主智能体回填；明细见 **§3.5.3**。
 
 ### 1.1 基线（2026-09-19 收尾；2026-10-22 静态复核订正，本会话实测）
 | 项 | 值 |
@@ -162,10 +159,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-redis`：主代码 **14 个类 / 3167 非空行**，测试 **7 类 / 26 个 `@Test`**）；Rust `crates/agentscope-extensions-redis`（**13 个 `.rs`**（含 `test_support/mod.rs`）+ `tests/redis_integration.rs`、`tests/redis_cluster_integration.rs`）。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`REDIS-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `REDIS-D<NN>` / `REDIS-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 本轮**只做核对与文档**：未改任何 Rust 代码，未跑 `cargo build` / `cargo test`；测试数量仅引用 tracker 既有实测（161 lib + 2 集群 + 2 doc-tests），不新增运行结论。
-> 逐类映射速览：14 个 Java 类 → 12 个 Rust 模块（`state/{mod,adapter,connection,key_layout,version_support,redirect}`、`store`、`snapshot`、`sandbox`、`raw_client`、`distributed_store`、`lib`）：**已迁移 10**、**合并迁移 2**（三适配器 → `RedisConnection`）、**设计决定不迁移 2**（两个 `@Deprecated` store）。
 
 ### 3.5.1 缺口与待裁定
 

@@ -334,3 +334,11 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 2. `memory::MemoryClient` 未门控（P2，见 10.1）。
 3. 组合者形态偏差（工厂方法 vs 字段式）未改：与 §4.2-3 裁定一致，不入本轮。
 4. Java 侧 JDBC 异常包装（`ResultSet#close` / `rollback` `addSuppressed`）与 null 参数拒绝仍无对应用例：`PostgresClient` seam 无 `ResultSet`/`Connection` 概念，属设计边界。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 全量对齐复核**：本轮逐文件核对结论写入新增 §3.5（`PG-01..PG-20`：1 项 P0 / 3 项 P1 / 6 项 P2，其中 2 项「待裁定」）与 §4.3（`PG-D01..D06` 设计决定不迁移 / `PG-X01..X11` 有意差异）。§1 表格与 §3.1–§3.4 历史清单未改动；本轮为**静态核对**（未编译、未跑 cargo）。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。

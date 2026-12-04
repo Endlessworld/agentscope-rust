@@ -1,3 +1,11 @@
+# CORE 迁移执行历史（归档）
+
+> 本文件是 [`../CORE__GAP_TRACKER.md`](../CORE__GAP_TRACKER.md) 的执行历史归档。
+> **现行状态以 tracker 为准**；本文件只读取证。
+> 最近归档：2026-12-04（#4399 上下文管理与恢复加固）。
+
+## A. 批次 #4399 核证与迁移口径（2026-12-04）
+
 # #4399 上下文管理与恢复加固 —— 迁移口径
 
 > Java 提交 `d29103b30`（`fix(harness): harden context management and recovery (#4399)`），文件 128 个（+15124/−1259）。核实日期 2026-12-04。
@@ -93,3 +101,60 @@
 - **`LocalFilesystemWithShell` 的 `StreamCapture`/`BoundedOutput`/进程树拖杀**：设计决定（待复核执行器归属）。Rust 的 shell 执行走 `Sandbox`/本地进程端口，`pwsh_pool.rs:230-260` 已有 `kill_on_drop` + 显式 kill；把 Java 的字节级捕获搬进 `filesystem/local.rs` 会新建第二套执行路径。若要补「输出摘要 + 有界捕获」，应扩 `Sandbox` 端口（与 #4574 预览通道方向一致），而不是照搬 660 行。
 - **`ModelContextWindows` 的具体模型条目（gpt-6 / claude-*-5 / grok-4.x 等）**：不适用。Rust 用 `crates/agentscope-core/src/model/catalog` 的模型目录（含 provider 元数据）作为单一事实源，`context_windows.rs` 只是前缀表；逐条搬运会形成第三份真相源。只需补「未知时回退值」与「命名空间容忍」这两条算法。
 - **`MemoryConsolidator` 的 `ConsolidationOutput` 类层次**：不适用（仅 Java 内部收集器）；Rust 只需同语义的「incomplete/tool-block 否决」，不必照搬类结构。
+
+## B. 上下文窗口三件套 vs model/catalog 评估（2026-12-04）
+
+# #4399 上下文窗口三件套与 `model/catalog` 的关系评估
+
+> 评估日期 2026-12-04。结论建立在当前代码：`crates/agentscope-core/src/model/catalog/*`、
+> `crates/agentscope-core/src/model/context_windows.rs`、
+> `crates/agentscope-harness/src/agent/context/{learned_windows,builder}.rs`。
+
+## 结论
+
+**不是功能重复，是分层。** 四者职责互不重叠，但**同一事实（某模型的上下文窗口）有四个来源**，
+必须固定优先级，否则会变成多份真相源。
+
+| 组件 | 职责 | 数据来源 |
+| --- | --- | --- |
+| `model/catalog` | 模型元数据的**权威目录**（窗口、max_output、模态、结构化输出、定价…），`ModelDescriptor` 通过 `CatalogAwareModel` 覆写 `Model::context_window_size()` / `max_output_tokens()` | models.dev 快照 + 本地归一化规则（`resolve.rs`） |
+| `ModelContextWindows`（`context_windows.rs`） | 目录**不可用/未命中**时的离线静态前缀表；`DEFAULT_CONTEXT_WINDOW` 的定义处 | 手写常量表 |
+| `LearnedContextWindows` | 运行时从 provider 溢出错误**学习**真实上限；只在模型自己声明 0 时生效 | 进程级 LRU（64 条） |
+| `HarnessContextBuilder` | **消费者**：把可用窗口换算成输入预算（预留输出 + 安全边际 + 学习值） | 只读上面三者 |
+
+固定优先级（现状即如此）：
+
+1. `CatalogAwareModel` / 适配器里的 `descriptor_for(...)` —— 目录命中即为**声明窗口**。
+2. 目录未命中 → 适配器的 `resolve_context_window(name)`（静态表，未知回落 `DEFAULT_CONTEXT_WINDOW`）。
+3. `LearnedContextWindows::effective_window(model)` —— 仅当 1/2 都给出 0 时用到学习值。
+4. `HarnessContextBuilder` 在 `window == 0` 时用 `FALLBACK_INPUT_TOKENS = 64_000` 作为输入预算。
+
+## 真正的重复点（已处理 / 已定性）
+
+1. **未知窗口的输入预算**：`HarnessContextBuilder` 原来直接用 `DEFAULT_CONTEXT_WINDOW = 256_000`，
+   与静态表的“未知即 256k”重复放大。已改为 `FALLBACK_INPUT_TOKENS = 64_000`（保守起步）。
+2. **静态表不应继续长条目**：具体模型（gpt-6 / claude-*-5 / grok-4.x）属于 models.dev 目录，
+   逐条搬进 `CONTEXT_WINDOW_TABLE` 会形成第二/第三份真相源。本轮只补算法（命名空间容忍），
+   不新增模型条目。
+
+## 已知缺口（未修，需裁定）
+
+- 适配器在目录未命中时用 `resolve_context_window` 报出一个**非零**的声明窗口（未知 → 256k），
+  于是 `LearnedContextWindows` 的「声明为 0 才学习」永远不成立：真正很小的未知模型会先被
+  256k 预算打一次 400，却学不到真实上限。若要让「保守起步 + 溢出后学习」闭环成立，
+  需要让静态表在未知时返回 0（或让适配器区分「表命中」与「未知」），这会改变所有
+  `Model::context_window_size()` 的取值与既有断言，属于行为变更而非补缺，本轮未做。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-11-02 Java 提交批次（`0714868cc..HEAD`，10 个提交）**：逐条见 §3.5.4。实际改码：`CORE-31`（`DocumentBlock` + `FileIdSource`）、`CORE-32`（结构化输出 fallback 请求改走中间件链准备，修正此前误记为「已满足、无代码改动」）。实测 `cargo test --workspace -j 2 --no-fail-fast` → **179 targets / 6195 passed / 0 failed / 7 ignored / EXITCODE=0**（无 `failures:` 段）；分项：core lib **464**、harness lib 613、harness `--tests` 43 targets / 873、sandbox lib 257、model lib 468。反向验证 2 项：`like_prefix` 去 `_` 转义 → 2 条 FAILED；fallback 派发改回直连 `model_call_impl` → 3 条 FAILED；均恢复后绿。
+
+> **2026-10-31 全量对齐复核**：按 Java 22 个包逐包核对，新增 §3.5（缺口 CORE-01..14，已对齐抽样 CORE-15..26）与 §4.3（`CORE-D01..D14` / `CORE-X01..X08`）。历史上曾被记录为缺口的两项已确认关闭：`Middleware::on_acting` 零调用（现 `wrap_acting` 已接线，CORE-16）、`GracefulShutdownManager` 无 `bind_state_saver`（现已存在并接线，CORE-17）。
+> **2026-11-01 Round 6（CORE+HARNESS 路）**：**真闭合 CORE-09**——此前 `RequirementProposeTool` 虽已落盘（Round 5）但全仓无开关、无注册点（工具永远装不上），本轮按 Java `ReActAgent.Builder.enableTaskRequirements` 加 `task_requirements_enabled`（默认 `false`）+ `build()` 条件注册，并由 harness `HarnessAgentBuilder::task_requirements(bool)` 透传；新增 3 条 core 单测 + 1 条 harness 用例。实测 `cargo build -p agentscope-core -j 2` / `-p agentscope-harness -j 2` → EXITCODE=0（warning 条数未变：core 2、harness 5）；`cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **546 passed / 0 failed / 3 ignored / EXITCODE=0**；`cargo test -p agentscope-harness --lib -j 2 --no-fail-fast` → **603 passed / 0 failed / EXITCODE=0**。
+> **2026-11-01 Round 5（CORE-2 路）**：关闭 CORE-08（v1 legacy 迁移入口）、CORE-09（`task_requirement_propose`），新增 CORE-29（流式 `ReasoningContext` 保留 thinking metadata，修 MODEL §4.2-15 报的真实缺陷）与 CORE-30（工具可读会话历史的 runtime seam，解锁 RAG-03 保真度），新增 17 条单测。实测 `cargo build -p agentscope-core -j 2` → EXITCODE=0（仅 2 条既有死代码 warning）；`cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **543 passed / 0 failed / 3 ignored / EXITCODE=0**；`cargo build -p agentscope-harness -j 2` → EXITCODE=0（`ToolExecutionContext` 未加字段，12 处字面量构造不受影响）。**§3.5.1 内 P0/P1/P2 全清零**，剩余仅 CORE-10 / CORE-12（归 harness，§4.2）。
+> **2026-11-01 Round 5（CORE 收敛）**：关闭 CORE-05（`tool/search` 迁入）、CORE-11（`FinishReasons`），新增 CORE-27（`JsonSchema.description` + `ImageBlock.detail`，解锁 MODEL-17）与 CORE-28（`stop_on_reject`，HARNESS-12 的 core 侧），新增 20 条单测。实测 `cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **526 passed / 0 failed / 3 ignored / EXITCODE=0**；连带 `agentscope-extensions-model` build EXITCODE=0 + 465 tests 绿，`agentscope-extensions-rag` / `agentscope-harness` build EXITCODE=0。剩余未闭环：CORE-08（v1 legacy 迁移）、CORE-09（`task_requirement_propose`）；CORE-10 / CORE-12 归 harness（§4.2）。
+> **2026-11-01 Round 4（CORE 收敛）**：关闭 CORE-02 / CORE-03 / CORE-04 / CORE-06 / CORE-07（P1 三项 + P2 两项），新增 13 条单测。实测 `cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **507 passed / 0 failed / 3 ignored / EXITCODE=0**（ignore 为既有文档示例）。剩余未闭环：CORE-05（tool/search）、CORE-08（v1 legacy 迁移）、CORE-09（`task_requirement_propose`）、CORE-11（`FinishReasons`）；CORE-10 / CORE-12 归 harness（§4.2）。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。

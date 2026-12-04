@@ -21,7 +21,7 @@
 | 迁移波次 | B |
 | 当前状态 | **进行中（§3.5.1 缺口清零；仅余真实 MySQL 环境下的 live 断言）**。2026-11-01 Round 4 实测：默认 **129 passed / 0 failed**（+2 doc）；`--features mysql_async` **128 lib + 5 集成 + 2 doc / 0 failed**（集成走 `AGENTSCOPE_TEST_MYSQL_URL` 门控、未设即 skip，不用 `#[ignore]`）。Round 1 关闭 MYSQL-01/03；Round 2（2026-11-01）关闭 MYSQL-04/05/10/13；**Round 4（2026-11-01）关闭 MYSQL-02（写事务）/MYSQL-06（标识符含 `-`）/MYSQL-07（`MAX(item_index)+1`）/MYSQL-08（`created_at` 刷新）/MYSQL-09（错误码分类）/MYSQL-11（config 表名单一来源）/MYSQL-12（`get_single_versioned`）**，§3.5.1 已无 `待办` 行；**Round 5（2026-11-01）**：P2 残余 `tracing` 埋点补齐（锁获取/释放失败、CAS/版本冲突、连接建立与重连、方言选择、列表批量写失败回滚），并复核确认本 crate 同源 DDL 三处键列 collation 与 Java 一致（MYSQL-26）；以 §3.5 状态列为准 |
 
-> **2026-10-31 全量对齐复核**：逐文件核对结论见 **§3.5**（唯一编号 `MYSQL-01`..`MYSQL-25`）与 **§4.3**（`MYSQL-D01`..`D05` / `MYSQL-X01`..`X13`）；§3.1–§3.4 历史清单原样保留、未重新编号。**复核后状态修正**：原「P1/P2 清零」不成立——本轮新发现 **1 项 P0（MYSQL-01）** 与 **5 项 P1（MYSQL-02..MYSQL-06）**，模块状态应视为**进行中**；另 §3.2「`saveIfVersion(0)` 无回退」条目的前提已被 Java `main` @ `1524b3191` 推翻（见 MYSQL-01）。
+> 执行记录见 [history/MYSQL__MIGRATION_HISTORY.md](./history/MYSQL__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 | Java 类 / 包 | 职责 | Rust 对应 | 说明 |
@@ -86,9 +86,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-mysql`：11 个主类 / 3 个测试类 / 11 个 `@Test`）；Rust `crates/agentscope-extensions-mysql`（`src/` 19 个 `.rs` + `tests/` 2 个集成测试文件）。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`MYSQL-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `MYSQL-D<NN>` / `MYSQL-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 测试数只引用既有实测（2026-10-31 主智能体：默认构建 **108 passed / 0 failed**；`--features mysql_async` **109 + 5 集成 + 2 doc**）。本轮只做核对，未跑 `cargo`。
 
 ### 3.5.1 缺口与待裁定
 

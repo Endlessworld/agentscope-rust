@@ -22,7 +22,7 @@
 | 迁移波次 | C |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 125 passed / 0 failed（默认 + 双驱动）/ 123（`postgres-driver`）/ 118（`mysql-driver`））—— §3.2 的 P1-01~P1-11 与 P2 全部关闭（P2-01 落为 trait 方法、P2-09 保留 `Result`、P0-01 归 jdbc crate 且已落地），P1-09 测试覆盖已收口。历史见 history/SKILLS__MIGRATION_HISTORY.md。**2026-10-31 round-1**：新增 10 条离线用例（driver 3 / repository 1 / git 3 / postgresql 3），计数待主智能体重测。**2026-10-31 round-2**：关闭 `SKILLS-04`（git 同步单飞 + `clone_count` 观测）、`SKILLS-05`（开场围栏尾随空白）、`SKILLS-07`（MySQL 资源单批写入 + 行数校验），并修 `SyncBridge` drop 期 tokio panic（`Option<Runtime>` + `shutdown_background`）；实测 128（默认）/ 138（`postgres-driver`）/ 133（`mysql-driver`）passed，0 failed。**2026-11-01 round-4**：关闭 `SKILLS-08`（`skill_content` 只存正文 + 资源表排除 `SKILL.md`）、`SKILLS-09`（真库集成测试，`AGENTSCOPE_TEST_PG_URL` / `AGENTSCOPE_TEST_MYSQL_URL` 门控）、`SKILLS-11`（`HarnessAgentBuilder::skill_repository` 真实装配路径用例）；`SKILLS-01` 复核确认；`SKILLS-03` 阻塞（需根 `[workspace.dependencies]` 加 rustls feature）。**2026-11-01 round-5**：关闭 `SKILLS-03`（驱动 TLS：新增完全 opt-in 的 `postgres-tls` / `mysql-tls` feature，**未改根 `Cargo.toml`**，TLS 依赖在本 crate 直接按具体版本声明）。实测 **138（默认）/ 150（`postgres-driver`）/ 154（`postgres-driver,postgres-tls`）/ 146（`mysql-driver`）/ 146（`mysql-driver,mysql-tls`）**passed，0 failed；P1 全清零。
 
-> **2026-10-31 全量对齐复核**：新增 §3.5（`SKILLS-01`~`SKILLS-25`）与 §4.3（`SKILLS-D01`~`D04`、`SKILLS-X01`~`X12`）。结论：P0 **1** 项（`SKILLS-01` SQL 后端在 async 中不可用）、P1 **3** 项（`SKILLS-02/03/04`）、P2 **6** 项、待裁定 **1** 项（`SKILLS-10` git 载体）；存量 §3.2 结论不变。**2026-10-31 round-1 已关闭**：`SKILLS-01`（P0）、`SKILLS-02`（P1）、`SKILLS-10`（裁定 + 落地）；**round-2 已关闭**：`SKILLS-04`（git 同步单飞）、`SKILLS-05`（开场围栏尾随空白）、`SKILLS-07`（MySQL 资源单批写入 + 行数校验）；**round-3（2026-11-01 Wave C Phase 2）已关闭**：`SKILLS-06`（git 按名只读单目录，harness `load_skill_from_dir` 已解锁）；仍为 `待办`：`SKILLS-03`（TLS，需根依赖加 rustls feature → §4.2）、`SKILLS-08`、`SKILLS-09`（需真库 env）、`SKILLS-11`。**2026-11-01 round-4 已关闭**：`SKILLS-08`（Java 形态列）、`SKILLS-09`（env 门控真库用例）、`SKILLS-11`（真实装配路径）；`SKILLS-01` 复检为已完成；`SKILLS-03`（TLS）**2026-11-01 round-5 已关闭**（`postgres-tls` / `mysql-tls` opt-in feature + crate 内 rustls 连接器，不需要改根依赖）——现无剩余 `待办`。
+> 执行记录见 [history/SKILLS__MIGRATION_HISTORY.md](./history/SKILLS__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 
@@ -121,9 +121,6 @@
 > 复核基线：Java `main` @ `1524b3191`（`agentscope-extensions-skills` 三子模块 + core 侧 `skill/repository/AgentSkillRepository.java`、`skill/util/{SkillUtil,MarkdownSkillParser,SkillFileSystemHelper}.java` 消费面）；Rust 工作树 HEAD `d7f5218`，crate 内 `git status` 干净。
 > 本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**；历史 `P0-01 / P1-xx / P2-xx` 编号不再复用。
 > 编号规则：`SKILLS-NN`（缺口 / 待裁定，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `SKILLS-D<NN>` / `SKILLS-X<NN>` 系列。编号本模块内唯一、单调递增。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 规模基线（源码静态统计，本轮未跑 cargo）：Rust 11 个 `.rs`，测试模块 **116** 个 `#[test]`（git 37 / mysql 30 / postgresql 22 / repository 7 / sql 11 / util 9）＋ feature 门控驱动用例 9 个（driver/mod 3、driver/postgres 4、driver/mysql 2）⇒ 既有实测口径 116（默认）/ 123（`postgres-driver`）/ 118（`mysql-driver`）/ 125（双开）；Java **192** 个 `@Test`（git 23 / mysql 61 / pg 108）。
 
 ### 3.5.1 缺口与待裁定
 

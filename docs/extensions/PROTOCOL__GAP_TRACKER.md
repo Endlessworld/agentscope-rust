@@ -21,13 +21,10 @@
 | 迁移波次 | A |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 384 passed / 0 failed：a2a-client 62 / a2a-server 63 / agent-protocol 29 / agui 195 / chat-completions-web 35，facade 0）—— 5 个子 crate 全部落地；`A2aAgent`/`A2aAgentConfig` 门面的 core/harness 卡点以 crate 内适配层绕过（未改 core/harness）；`bytes`/`tracing`/MIME/`AguiTransport` 四条为陈旧或设计决定项。历史见 history/PROTOCOL__MIGRATION_HISTORY.md。**2026-11-01 Round 5**：agent-protocol 用例 36 → **38 passed**（status 词表统一，其余 crate 本轮未重跑） |
 
-> **2026-10-31 全量对齐复核**：见 §3.5。上表「当前状态 = 已完成」只说明**代码已落地且测试全绿**，**不等于与 Java HEAD 对齐**。本轮逐文件核对（Java `main@1524b3191`）共 8 条缺口：**2 个 P0（均与 Java 端互操作直接冲突）/ 3 个 P1 / 3 个 P2**，其中 2 条标 `待裁定`（A2A 版本迁移策略、推送能力取舍）。
+> 执行记录见 [history/PROTOCOL__MIGRATION_HISTORY.md](./history/PROTOCOL__MIGRATION_HISTORY.md)。
 
 ### 1.1 验证基线（2026-10-28 全量批次 + 2026-10-30 增量实测）
 
-> **2026-10-31**：主智能体实测 **384 passed / 0 failed**（a2a-client 62 / a2a-server 63 / agent-protocol 29 / agui 195 / chat-completions-web 35，facade 0）；下方代码块为 2026-10-30 历史批次记录。
-> **2026-10-31 Round 2**：a2a-client **71 passed**（`cargo test -p agentscope-extensions-a2a-client -j 2 --no-fail-fast`，EXIT=0）、a2a-server **70 passed**（同命令，EXIT=0）；两 crate `cargo build -j 2` 均 EXIT=0。本轮新增 6 个 client 用例 + 4 个 server 用例；相对基线（62 / 63）的其余增量来自 Round 1 只改未测的 A2A 1.0 / push 用例（本轮一并跑绿）。
-> **2026-11-01 Round 5**：agent-protocol **38 passed / 0 failed**（`cargo test -p agentscope-extensions-agent-protocol -j 2 --no-fail-fast`，EXIT=0；上轮基线 36，本轮 +2 用例），`cargo build -p agentscope-extensions-agent-protocol -j 2` EXIT=0（无新增 warning；仅存的 `variable does not need to be mutable`（`lib.rs:1589`）为本轮之前既有）。
 ```
 cargo test -p agentscope-extensions-protocol -p agentscope-extensions-a2a-client \
   -p agentscope-extensions-a2a-server -p agentscope-extensions-agent-protocol \
@@ -36,7 +33,6 @@ cargo test -p agentscope-extensions-protocol -p agentscope-extensions-a2a-client
    agui 191 passed / chat-completions-web 35 passed / facade 0 passed
    合计 341 passed; 0 failed; 0 ignored
 ```
-> 2026-10-22 的静态复核（302）已被本次实测取代；`cargo build` 随 `cargo test` 一并通过（0 error）。
 
 **2026-10-30 更新（本次实测，单条命令 -j 2）**
 ```
@@ -147,7 +143,6 @@ cargo test -p agentscope-extensions-protocol -p agentscope-extensions-a2a-client
 | agui 请求/上下文/续跑模型 | `agui/model/{RunAgentInput,AguiContext,AguiResume,...}` | **已完成** | `agui/model.rs`（805 行）含 `RunAgentInput`/`AguiContext`/`AguiResume`/`AguiTool`/`ToolMergeMode`（`ToolMergeMode` 复用 core 枚举） |
 
 ### 3.2 P1（重要）
-> **2026-10-28 状态**：原 7 项 P1（服务端引导层 / `AgentExecuteProperties` / registry 服务发现 / transport 包装层 / `message/stream` SSE 增量 / agent-protocol 落盘仓库 / agui `ProcessResult.interrupt`）**全部关闭**，详见 history/PROTOCOL__MIGRATION_HISTORY.md；仅「A2A 服务端 runner 体系 1:1」与本批无关，仍为部分完成。
 | 缺口项 | Java 参考 | 执行状态 | 交接信息/说明 |
 |---|---|---|---|
 | A2A 服务端 runner 体系 1:1 | `executor.runner.*` | **已完成（2026-10-30，见 history/PROTOCOL__MIGRATION_HISTORY.md）** | 以 `AgentRunner` trait + `A2aTaskRegistry` 抽象；**仍缺**：`BaseReActAgentRunner`（按 `taskId` 缓存 `ReActAgent` + `stop()` 调 `interrupt()` + 流结束移除缓存）、`ReActAgentWithBuilderRunner`（`ReActAgent.Builder` → `buildReActAgent()`）；Rust `AgentRunner` 现有 `agent_name`/`agent_description`/`stream_events`/`stream_events_incremental`/`stop`，但**无 per-task agent 缓存与自动 interrupt 语义**。`stream_events_incremental` 为 2026-10-28 新增（默认 `None`，由 handler 回放 `stream_events`），是接 core 流式 agent 的挂点。→ **2026-10-30 已落地**：上述「仍缺」清单全部实现（`src/runner.rs`，见 history/PROTOCOL__MIGRATION_HISTORY.md） |
@@ -180,9 +175,6 @@ cargo test -p agentscope-extensions-protocol -p agentscope-extensions-a2a-client
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`PROTO-<子模块>-NN`（`A2A` / `AP` / `AGUI` / `CCW`；状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.5 差异另有 `PROTO-D<NN>` / `PROTO-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 复核对齐口径：Java 子模块 = `agentscope-extensions-protocol/{a2a-client,a2a-server,agent-protocol,agui,chat-completions-web}`（a2a 在 `agentscope-extensions-a2a/*` 下）。
 
 ### 3.5.1 缺口与待裁定
 

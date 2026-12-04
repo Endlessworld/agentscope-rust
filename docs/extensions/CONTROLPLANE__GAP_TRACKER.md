@@ -1,9 +1,6 @@
 # CONTROLPLANE 模块迁移 — 跨会话进度跟踪文件（Gap Tracker）
 
-> **2026-11-21（0.2.0）：本 crate 已删除。** 按 `docs/MIGRATION_0.2.0.md` 的 **D6** 决策，
-> `crates/agentscope-extensions-controlplane` 与 `agentscope-rs` 的 `controlplane` feature
-> 已从 workspace 移除（提交 `ea4b1cc`），控制面能力由部署方自备。本文件仅保留为**历史记录**，
-> 不再代表当前可构建的代码；汇总口径见 [`EXTENSIONS_GAP_TRACKER.md`](./EXTENSIONS_GAP_TRACKER.md) §1。
+> 执行记录见 [history/CONTROLPLANE__MIGRATION_HISTORY.md](./history/CONTROLPLANE__MIGRATION_HISTORY.md)。
 
 > **用途**：本文件是 **CONTROLPLANE** 模块迁移的**单一事实来源**。开工前必须先读本文件 + `docs/extensions/EXTENSIONS_GAP_TRACKER.md` + `docs/MIGRATION_PLAN.md`；完成后必须更新对应条目的 `执行状态` 与 `交接信息`。切勿臆断代码现状——以本文件 + `git status` + `cargo build` 实际验证为准。
 > **Java 源码**：`E:\local-github\agentscope-java\agentscope-extensions\agentscope-extensions-controlplane\`（主包 `io.agentscope.extensions.controlplane`，子包 `adapter` / `model` / `store` / `transport`）。**命名历史**：该模块原名 `agentscope-extensions-aistio`，Java 于 commit `a2cbea5c3`（2026-10-08）整体重命名（54 文件全为 rename）；旧版源码可用 `git show a2cbea5c3~1:agentscope-extensions/agentscope-extensions-aistio/...` 取出。
@@ -146,10 +143,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`CP-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.4 差异另有 `CP-D<NN>` / `CP-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 覆盖面：Java 主 39 类（9518 行）/ 测 14 类（3017 行）逐个映射；Rust 40 个 `.rs`（约 13.5k 行）逐包核对（adapter / transport / bridge / committed_export / event_journal / store / model）。优先级按**业务能力是否可达**判定，不按代码行数。
-> 测试数只引用既有实测：**158 lib passed / 0 failed + 4 e2e**（`tests/committed_export_e2e.rs`），本轮未运行 `cargo`。
 
 ### 3.5.1 缺口与待裁定
 

@@ -1,3 +1,11 @@
+# DURABLE 迁移执行历史（归档）
+
+> 本文件是 [`../DURABLE__GAP_TRACKER.md`](../DURABLE__GAP_TRACKER.md) 的执行历史归档。
+> **现行状态以 tracker 为准**；本文件只读取证。
+> 最近归档：2026-12-04（#4443 可恢复执行收口 / #4522 单写者运行时 / #4468 session fork）。
+
+## A. 批次 #4443 / #4522 / #4468 核证与迁移口径（2026-12-04）
+
 # #4443 / #4522 / #4468 —— 迁移口径
 
 > 核实日期 2026-12-04。结论口径见 inventory。Java 证据用 `git show <sha>` 后当前树的行号（`git show <sha>:<path>` 可逐行核对）。
@@ -115,3 +123,105 @@
 第三批（P3 / 待裁定）：
 5. RocketMQ turn topology + 多宿主 turn 调度（需裁定是否引入第二套调度真相源）。
 6. Claude Code 会话适配器 + `DurableWebhookPublisher` + `RedisLiveEvents`：需裁定是否支持外部 Claude 会话与跨进程 live delta；Rust 当前只有 agentscope 适配器和「log-moved」推送，判**不适用**到裁定为止。
+
+## B. P2 核证：工具钩子决策 journal（2026-12-04）
+
+# #4443 P2 核证：工具钩子决策 journal 不是可直接搬运的缺口
+
+> 核实日期 2026-12-04。对象：`docs/extensions/migration-batch4/4443-4522-4468.md` 第 1 节「若缺口的迁移步骤 2 / 第二批 P2-3」。
+
+## 结论
+
+`ToolHookJournal` **不是一个可单独搬运的持久化缺口**：它依赖一套 Rust 目前不存在的工具钩子扩展点
+（Java 的 `AgentScopeToolHooks`：policies / normalizers / version / timeout）。没有钩子就没有
+「决策」可冻结，先做事实层只会得到没有生产者的推测代码。
+
+## 证据
+
+- Rust：`rg -n "normaliz|tool_policy|ToolPolicy|hook|ToolPlan" crates/agentscope-durable crates/agentscope-durable-adapter-agentscope crates/agentscope-core/src/agent -g '*.rs'`
+  只命中无关的 `normalize_agent_id`；durable 适配器的工具路径只有 `with_tool_catalog` / `external_tools` /
+  `ExecutionResult`（`harness_adapter.rs:142/243/961`），没有 policy/normalizer 概念。
+- Java：`…\durable-adapter-harness-agentscope\src\main\java\io\agentscope\durable\agentscope\ToolHookJournal.java`
+  （`PolicyFact{callId,toolName,version,sourceDigest,arguments,effect}`、`ResultFact{executionId,version,sourceDigest,output}`、
+  `prepare`/`normalize`/`normalizeRecovered`），另需 `AgentScopeToolHooks`（policies/normalizers/timeout）与本提交新增的
+  `DurableEventSchemas.TOOL_POLICY` / `TOOL_NORMALIZED` 事件类型。
+- Rust 侧既没有这套钩子 API，也没有 `tool/policy` / `tool/normalized` 事件词汇。
+
+## 两条路（需裁定）
+
+1. **先建扩展点**：在 adapter 增加 `ToolHookPolicy` / `ToolResultNormalizer`（+ version/timeout），
+   决策与规范化输出以 `tool/policy` / `tool/normalized` 事实入 native journal；恢复时按
+   `(callId | executionId + sourceDigest)` 复读，源摘要不一致即 CONFLICT。工作量≈Java 700+ 行，
+   且新增公开 ABI。
+2. **不建钩子**：Rust 的工具决策目前只有「本地执行 / 外部挂起 / provider 端工具」三类，
+   已由 `tool/requested`→`tool/dispatch`→`tool/result` 三个事实完整覆盖；引入可插拔钩子没有真实消费者，
+   判 **不适用** 直到出现需要宿主策略的接入方。
+
+推荐 2（与 `#4399` 主题 2「不迁 `onAgentEvent`」的判定标准一致：没有消费者就不扩 ABI）。
+
+## 同时待裁定的 P2-4
+
+`JournalExporter` 加 `lease_until` / `due_at` / 退避（对齐 `CommittedEventOutbox`）只在**多宿主共用同一个
+外发订阅**时才需要；单宿主下现有「持久游标 + sink 按事件 id 去重」已足够，先加租约只会引入找不到
+消费方的复杂度。
+
+## C. P3 裁定方向（2026-12-04）
+
+# #4443 / #4468 P3 裁定方向
+
+> 核实日期 2026-12-04。对象：`4443-4522-4468.md` 的「第三批（P3 / 待裁定）」。
+> 每条给：Java 做什么 / Rust 现状（证据）/ 不做的后果 / 做的成本与前置 / 触发条件 / 结论。
+
+## 统一判定标准（先定尺子）
+
+1. **是否有真实消费者**：没有接入方就不扩 ABI（同 #4399 主题 2 不迁 `onAgentEvent`、P2 工具钩子的判定）。
+2. **是否引入第二套真相源**：turn 状态、事件、工具结果只能有一份权威记录（store / native journal）。
+3. **是否可复用既有端口**：`SessionBackend`（backend 面）、`JournalExportSink`（外发）、`SessionEventPush`（live 通知）、`Sandbox`（执行）。能挂在端口上就不新建并行路径。
+
+## P3-1 RocketMQ turn 拓扑（dispatch / signal / owner）
+
+- **Java**：`RocketMqTopology.turns()` 给出三组 LiteTopic 与三个 consumer group（`RocketMqTopology.java:88-96`），`route()` 给 commands/controls/updates（`:99`）；配合 `TurnScheduler` 把「何时调度 turn」变成可替换策略。
+- **Rust 现状**：`crates/agentscope-durable-rocketmq` 只有执行事件路由（`route.rs:38 route(session)`，topic=namespace slug+digest、tag=session）、Hands 三 topic（`hands_route.rs:15/20/25` req/reply/wakeup）、`worker.rs`（请求分区→本地执行→回复，ledger 去重）、`wakeups.rs`（outbox 刷出）。调度由 `runtime.rs:464 scan` / `:478 scan_with` + `durable-worker/src/resident.rs:38 ResidentRunner` 轮询，配合 `types/turn.rs` 的 claim（单写者 + `epoch` fencing）互斥。
+- **不做的后果**：**功能没有缺口**。多宿主时每个宿主都轮询 scan，正确性由 claim 租约保证（重复投递天然幂等），代价是 N 个宿主每 tick 扫全表 + 唤醒风暴。
+- **若做**：三组 topic 只做**唤醒与分流**，真相仍是 turn 记录 + 租约：`scan` 候选 → `-turn-signal`；宿主订阅 `-turn-dispatch` 后照旧 `claim`（租约仍是唯一互斥点）；owner 定向唤醒走 `-turn-owner`。
+- **成本/前置**：拓扑命名与校验（`[A-Za-z0-9_-]+`）、发布订阅接线、consumer group 语义、测试需 broker 或 `dyn_broker` mock；前置是**多宿主部署真实存在**。
+- **触发条件**：多宿主部署且 scan 成本/唤醒风暴成为可观测瓶颈，或需要 owner 定向唤醒。
+- **结论：暂缓**（不引入），把触发条件写入契约说明。
+
+## P3-2 Claude Code 会话适配器
+
+- **Java**：`ClaudeSessionEvents/Handler/EventHistory` 把外部 Claude Code 会话的事件历史接进 durable journal，使其可恢复、可观察。
+- **Rust 现状**：无对应模块；但 ACP 已支持外部 agent 通过协议接入（`crates/agentscope-extensions-acp`，含 `ForkSessionRequest`、能力协商、`session.rs` 的 durable 桥）。Claude Code 若以 ACP 客户端身份接入，**不需要专用适配器**。
+- **不做的后果**：不支持「非 ACP 的 Claude Code 原生会话历史」导入/恢复；ACP 路径已覆盖主流用法。
+- **若做**：新增 `agentscope-durable-adapter-claude`，把外部事件映射成 `message` / `tool/requested|dispatch|result` 事实；事件模型差异大，且要定义「外部会话的所有权」与 `owner_instance_id` 语义。
+- **触发条件**：明确要求 durable 里恢复 Claude Code 原生（非 ACP）会话。
+- **结论：不适用**（直到触发）。
+
+## P3-3 `DurableWebhookPublisher`
+
+- **Java**：把提交事件（`webhookNotification`）推给外部 HTTP 订阅方，带游标/重试。
+- **Rust 现状**：端口已存在 —— `core/src/journal/export.rs:23 JournalExportSink` + `:81 JournalExporter`（持久 outbox cursor、按 sink 名 key、批量推进、`accept` 成功后才前进游标）。**没有** HTTP sink 实现，也**没有**租约/退避（P2-4）。
+- **不做的后果**：宿主需要自建一个 sink（几十行：POST + 签名 + 重试）就能拿到同样能力；单宿主下现机制已够。
+- **若做**：实现 `HttpWebhookSink`（POST + HMAC 签名 + 指数退避），并复用 P2-4 的 `lease_until`/`due_at`；否则多宿主共用一个订阅会重复投递。
+- **触发条件**：需要平台内置 webhook 投递（而非宿主自建），**且**多宿主共用订阅（P2-4 同一裁定）。
+- **结论：不适用（由宿主实现 sink）**；与 P2-4 捆绑裁定。
+
+## P3-4 `RedisLiveEvents`
+
+- **Java**：跨进程 live delta 通道（Redis pub/sub），把运行中的增量事件推给任意宿主。
+- **Rust 现状**：live 通道只有 `session_push.rs:34 CommittedLog`（“log moved” 帧：读者据此去读**已提交**事件），**不推 delta**；`preview.rs` 明确 preview 只用于展示、永不入 ledger/journal。`SessionEventPush` 是既有端口。
+- **不做的后果**：读者要自己按 cursor 拉已提交事件（本就是当前契约）；代价是多一次读，收益是不存在第二套事件真相源、也不会出现「delta 与 journal 不一致」。
+- **若做**：在 `SessionEventPush` 后加 Redis 实现，**仍只传 “log moved”（+ 可选 preview 帧）**；任何 delta 都只能作为展示层，不得成为恢复来源。
+- **触发条件**：需要跨进程实时渲染 token 级增量，且接受由 reader 去重/丢弃。
+- **结论：不适用**（当前设计就是「提交后通知 + 读者自取」）。
+
+## 汇总
+
+| 项 | 结论 | 触发条件 | 若做的最小第一步 |
+| --- | --- | --- | --- |
+| P3-1 turn 拓扑 | 暂缓 | 多宿主 + scan/唤醒成为瓶颈 | `topology.rs` 三组名字生成 + `scan` 投递 signal，claim 不变 |
+| P3-2 Claude 适配器 | 不适用 | 需恢复非 ACP 的 Claude 原生会话 | 先定所有权/`owner_instance_id` 语义 |
+| P3-3 Webhook publisher | 不适用（宿主自建） | 需内置投递且多宿主共用订阅 | `HttpWebhookSink` + P2-4 租约 |
+| P3-4 Redis live | 不适用 | 需跨进程 token 级增量 | `SessionEventPush` 的 Redis 实现，只传 log-moved |
+
+**总体建议**：P3 四项都停在「文档化触发条件」；真要动，先动 P2-4（多宿主外发确认后），因为它是 P3-3 的前置。

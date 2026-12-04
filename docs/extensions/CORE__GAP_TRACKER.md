@@ -24,13 +24,8 @@
 | 迁移波次 | 基础底座（无波次编号，早于 extensions 波次 A/B/C） |
 | 当前状态 | 主干可用：agent 循环 / 消息 / 事件 / 工具 / 状态 / 会话日志 / 权限 / 中断 / 关停均已落地；§3.5.1 的 P0/P1/P2 缺口已于 2026-11-01 清零（CORE-10 / CORE-12 已由 harness Round 5 落地，见 §4.2） |
 
-> **2026-11-02 Java 提交批次（`0714868cc..HEAD`，10 个提交）**：逐条见 §3.5.4。实际改码：`CORE-31`（`DocumentBlock` + `FileIdSource`）、`CORE-32`（结构化输出 fallback 请求改走中间件链准备，修正此前误记为「已满足、无代码改动」）。实测 `cargo test --workspace -j 2 --no-fail-fast` → **179 targets / 6195 passed / 0 failed / 7 ignored / EXITCODE=0**（无 `failures:` 段）；分项：core lib **464**、harness lib 613、harness `--tests` 43 targets / 873、sandbox lib 257、model lib 468。反向验证 2 项：`like_prefix` 去 `_` 转义 → 2 条 FAILED；fallback 派发改回直连 `model_call_impl` → 3 条 FAILED；均恢复后绿。
+> 执行记录见 [history/CORE__MIGRATION_HISTORY.md](./history/CORE__MIGRATION_HISTORY.md)。
 
-> **2026-10-31 全量对齐复核**：按 Java 22 个包逐包核对，新增 §3.5（缺口 CORE-01..14，已对齐抽样 CORE-15..26）与 §4.3（`CORE-D01..D14` / `CORE-X01..X08`）。历史上曾被记录为缺口的两项已确认关闭：`Middleware::on_acting` 零调用（现 `wrap_acting` 已接线，CORE-16）、`GracefulShutdownManager` 无 `bind_state_saver`（现已存在并接线，CORE-17）。
-> **2026-11-01 Round 6（CORE+HARNESS 路）**：**真闭合 CORE-09**——此前 `RequirementProposeTool` 虽已落盘（Round 5）但全仓无开关、无注册点（工具永远装不上），本轮按 Java `ReActAgent.Builder.enableTaskRequirements` 加 `task_requirements_enabled`（默认 `false`）+ `build()` 条件注册，并由 harness `HarnessAgentBuilder::task_requirements(bool)` 透传；新增 3 条 core 单测 + 1 条 harness 用例。实测 `cargo build -p agentscope-core -j 2` / `-p agentscope-harness -j 2` → EXITCODE=0（warning 条数未变：core 2、harness 5）；`cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **546 passed / 0 failed / 3 ignored / EXITCODE=0**；`cargo test -p agentscope-harness --lib -j 2 --no-fail-fast` → **603 passed / 0 failed / EXITCODE=0**。
-> **2026-11-01 Round 5（CORE-2 路）**：关闭 CORE-08（v1 legacy 迁移入口）、CORE-09（`task_requirement_propose`），新增 CORE-29（流式 `ReasoningContext` 保留 thinking metadata，修 MODEL §4.2-15 报的真实缺陷）与 CORE-30（工具可读会话历史的 runtime seam，解锁 RAG-03 保真度），新增 17 条单测。实测 `cargo build -p agentscope-core -j 2` → EXITCODE=0（仅 2 条既有死代码 warning）；`cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **543 passed / 0 failed / 3 ignored / EXITCODE=0**；`cargo build -p agentscope-harness -j 2` → EXITCODE=0（`ToolExecutionContext` 未加字段，12 处字面量构造不受影响）。**§3.5.1 内 P0/P1/P2 全清零**，剩余仅 CORE-10 / CORE-12（归 harness，§4.2）。
-> **2026-11-01 Round 5（CORE 收敛）**：关闭 CORE-05（`tool/search` 迁入）、CORE-11（`FinishReasons`），新增 CORE-27（`JsonSchema.description` + `ImageBlock.detail`，解锁 MODEL-17）与 CORE-28（`stop_on_reject`，HARNESS-12 的 core 侧），新增 20 条单测。实测 `cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **526 passed / 0 failed / 3 ignored / EXITCODE=0**；连带 `agentscope-extensions-model` build EXITCODE=0 + 465 tests 绿，`agentscope-extensions-rag` / `agentscope-harness` build EXITCODE=0。剩余未闭环：CORE-08（v1 legacy 迁移）、CORE-09（`task_requirement_propose`）；CORE-10 / CORE-12 归 harness（§4.2）。
-> **2026-11-01 Round 4（CORE 收敛）**：关闭 CORE-02 / CORE-03 / CORE-04 / CORE-06 / CORE-07（P1 三项 + P2 两项），新增 13 条单测。实测 `cargo test -p agentscope-core -j 2 --no-fail-fast` → 14 targets / **507 passed / 0 failed / 3 ignored / EXITCODE=0**（ignore 为既有文档示例）。剩余未闭环：CORE-05（tool/search）、CORE-08（v1 legacy 迁移）、CORE-09（`task_requirement_propose`）、CORE-11（`FinishReasons`）；CORE-10 / CORE-12 归 harness（§4.2）。
 
 ## 2. Java 清单与依赖映射
 
@@ -88,8 +83,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**（本文件内为空）。
 > 编号规则：`CORE-NN`（缺口/已完成，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `CORE-D<NN>` / `CORE-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 
 ### 3.5.1 缺口与待裁定
 
@@ -192,6 +185,15 @@
 3. **跨边界（harness）**：①`AgentSpawnTool` 需在 spawn 时丢弃父 turn 的 `MODEL_ID_CONTEXT_KEY`（Java `stripCallerModel`），当前 harness 未传该键故暂无需改动；②子代理结果保留文档需让 `TaskRecord`/`task_output` 承载内容块（现为 `Option<String>`）；③journal 的 turn inputs 记录时机（中间件之后）属 harness 改动。
 4. **跨边界（其它扩展）**：`render_message_text` 引用格式是**对外可见文本**（进压缩摘要、记忆库、transcript 导出），文案改动即行为变更；`crates/agentscope-extensions-mem/src/document_reference.rs`（并行工作流的 crate 内私有副本）建议改为调用 core 公共实现。
 5. **潜在编译/行为复核点**：core 现会采纳持久化 `AgentState.permission_context`（此前等价 trivial 全放行）；若引入带读限制的 JSON 实现（`simd-json`/`sonic-rs`），须在 `state/agent_state.rs:121` 显式放开单字符串上限，否则复现「存得下、读不回」。
+
+### 3.5.5 2026-12-04 上下文管理与恢复加固（#4399）
+
+> 核证与逐条口径见 [`history/CORE__MIGRATION_HISTORY.md`](./history/CORE__MIGRATION_HISTORY.md) §A/§B。harness 侧见 `HARNESS-38..42`。
+
+| 编号 | 变更 | Rust 落点 | 状态 / 验证 |
+|---|---|---|---|
+| `CORE-34` | 工具失败分类随结果与事件传出：`Error::ToolClassified`（Display 与 `Error::Tool` 逐字一致）+ `tool_classified()` / `tool_failure()`；执行器 malformed/not-found/ungranted/schema/超时全部打 kind，not-found 与 ungranted 复用同一个 `tool_not_found()`（输出字节与元数据完全一致） | `src/error.rs`、`src/tool/executor.rs`、`src/tool/toolkit.rs`、`src/agent/react_agent.rs`（两处 Err 分支补 `.with_error_kind()` 并透传 metadata）、`src/observation/mod.rs`、`src/journal/models.rs` | 已完成；`cargo test -p agentscope-core --lib -j 2` → **649 passed / 0 failed / 4 ignored**；新增 `an_ungranted_tool_is_refused_with_the_not_found_wording` 扩展（字节 + 元数据双断言） |
+| `CORE-35` | 上下文窗口：新增 `FALLBACK_INPUT_TOKENS = 64_000`（未知窗口的输入上限，替代此前的 256k 直接下放）；`resolve_context_window` 容忍 `provider/model`、`model@date`、`model:tag` 命名空间 | `src/model/context_windows.rs`、`src/model/mod.rs` | 已完成；新增 `provider_namespace_and_model_suffixes_are_tolerated`、`the_input_fallback_is_smaller_than_the_default_window`；已知缺口：适配器未知时仍报 256k（>0），使「声明 0 才学习」不成立，见 history §B |
 
 ## 4. 项目状态与下一步
 

@@ -21,12 +21,9 @@
 | 迁移波次 | B |
 | 当前状态 | **已完成**（P1/P2 清零；2026-10-31 实测 105 passed / 0 failed，另 3 个 `no_run` doc；同日 COS-01 落地后静态计数 **113**（61 `#[test]` + 52 `#[tokio::test]`，未运行 cargo））—— 真实 COS HTTP 适配器已落地：`CosHttpObjectStore` + 自建 `q-sign-algorithm=sha1` 签名（金标向量钉住）+ 分段上传 / 预签名 URL / STS token；P2 余项为 core 跨模块（`AgentStateStore::delete`）与实例隔离性说明（见 §4.2 / history/COS__MIGRATION_HISTORY.md） |
 
-> **2026-10-31 全量对齐复核**：结论见 §3.5（`COS-01`…`COS-18`）与 §4.4（`COS-D01`…`COS-D03`、`COS-X01`…`COS-X10`）；P0 = 0，待裁定 = 2（COS-02 / COS-08）。存量章节未改动。
-> **2026-11-01 Round 2**：`COS-02`（`try_*` 方法族）/ `COS-03`（ETag+`If-Match` 版本化 CAS）/ `COS-04`（`exists` 只取 1 个 key）已完成并实测：`cargo build -p agentscope-extensions-cos -j 2` EXITCODE=0；`cargo test -p agentscope-extensions-cos -j 2 --no-fail-fast` → **129 passed / 0 failed**（+3 `no_run` doctest）/ EXITCODE=0。剩余 `待办`：`COS-05` / `COS-06` / `COS-07`（均 P2）。
+> 执行记录见 [history/COS__MIGRATION_HISTORY.md](./history/COS__MIGRATION_HISTORY.md)。
 
-> **2026-11-01 Wave C Phase 2（`wc13-cos`）**：core `AgentStateStore` 新增 8 个 `try_*` 默认方法后，本 crate 覆写其中 **7** 个 —— `try_save` / `try_save_list` / `try_get` / `try_get_list` / `try_exists` / `try_delete` / `try_list_session_ids`；`try_delete_key` **无需覆写**（core 默认精确转发到本 crate 已可失败的 `delete_key`，新增测试钉住其失败为 `Err`）。语义：**无错版继续 best-effort（`tracing::error!` 后降级），`try_*` 如实上抛**（NotFound / 空列表仍是 `Ok(None)` / `Ok(vec![])`，坏 payload 与连接失败是 `Err`）。实测 `cargo build -p agentscope-extensions-cos -j 2` EXITCODE=0；`cargo test -p agentscope-extensions-cos -j 2 --no-fail-fast` → **132 passed / 0 failed**（+3 `no_run` doctest）/ EXITCODE=0。
 
-> **2026-11-01 Round 4**：`COS-05`（单次 PUT 5 GiB 上限校验）/ `COS-06`（ListParts 断点续传 + 分片进度回调）/ `COS-07`（预签名 `response-*` 业务参数）已完成；`COS-08` 复核为「**归 harness，本 crate 不动作**」。实测 `cargo build -p agentscope-extensions-cos -j 2` EXITCODE=0；`cargo test -p agentscope-extensions-cos -j 2 --no-fail-fast` → **139 passed / 0 failed**（+3 `no_run` doctest）/ EXITCODE=0。至此 §3.5.1 缺口表的 P0/P1/P2 `待办` 全部清零（余项仅 `COS-08`，设计决定）。
 
 ## 2. Java 清单与依赖映射
 | Java 类 / 包 | 职责 | Rust 对应 | 说明 |
@@ -137,9 +134,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.4 历史清单保持原样未重新编号**。
 > 编号规则：`COS-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.4 差异另有 `COS-D<NN>` / `COS-X<NN>` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 规模口径（沿用既有实测，本轮未跑 cargo）：Java 5 个主类（882 非空行）+ 4 个测试类 62 个 `@Test`；Rust 13 个 `src/*.rs`（5241 非空行）+ **105** 内联 test（58 `#[test]` + 47 `#[tokio::test]`）+ 3 个 `no_run` doctest（只编译不执行）。
 
 ### 3.5.1 缺口与待裁定
 

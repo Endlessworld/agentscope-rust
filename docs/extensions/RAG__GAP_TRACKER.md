@@ -31,9 +31,7 @@
 > 并扩充了 `embedding.rs`、`reader.rs`、`hash.rs`、`lib.rs`、`Cargo.toml`。新增测试数：
 > openai 12 / dashscope 15 / ollama 8 / embedding::utils 10 / reader::utils 6 / reader::image 8 /
 > hash 1 = **60**。**已完成（2026-10-29 勘误）**：实际 2026-10-28 第二批已实测 **436 passed / 0 failed / 0 ignored**（见 §1.2 / §4.1）；2026-10-31 全量实测 **469 passed / 0 failed**。
-> **2026-10-31 loop**：新增 `src/hook.rs`（`RagMode` / `GenericRagHook` / `GenericRagMiddleware`）与 `src/reader/external_api.rs`（`ExternalApiReader`），源文件 53 → **55**；该轮新增用例已由主智能体实测（全量 **469 passed / 0 failed**），测试名见 history/RAG__MIGRATION_HISTORY.md。
-> **2026-10-31 RAG-09/RAG-10**：新增 `src/reader/pdf.rs`、`src/reader/docx.rs`（源文件 55 → **57**）与集成测试 `tests/embedding_wire_contract.rs`；`Cargo.toml` 新增 `pdf` / `docx` 两个默认关闭的 feature 与 `agentscope-extensions-model` 的 **path dev-dependency**（workspace 成员，非新三方依赖），**未引入 PDF/DOCX 解析库**。本轮用例数与实测结果由主智能体统一编译/跑测后回填。
-> **2026-11-01 RAG-03**：新增 `src/tool.rs`（`KnowledgeRetrievalTool` + `ConversationHistorySource`），源文件 57 → **58**；表内已追加该行。标题的「55 个源文件」为 2026-10-28 快照，保留不改。
+> 执行记录见 [history/RAG__MIGRATION_HISTORY.md](./history/RAG__MIGRATION_HISTORY.md)。
 | 文件 | 职责 |
 |---|---|
 | `src/lib.rs` | crate 根：15 个模块声明 + re-export；说明 Java core `rag` 包已 `@Deprecated(forRemoval)` 且 core 无对应实现 |
@@ -269,9 +267,6 @@ cargo test  -p agentscope-extensions-rag -j 2 --no-fail-fast --features pdf,docx
 
 > 复核基线：Java `main` @ `1524b3191`；Rust 工作树 HEAD 见仓库。本表为本轮逐文件核对结论，**存量 §3.1–§3.3 历史清单保持原样未重新编号**。
 > 编号规则：`RAG-NN`（缺口，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `RAG-DNN` / `RAG-XNN` 系列。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 测试口径：只引用 §1.1/§1.2 已实测 **469 passed / 0 failed**；本轮为只读核对，未运行 cargo（源码 `#[test]`/`#[tokio::test]` 计数同为 469，与实测一致）。
 
 ### 3.5.1 缺口与待裁定
 

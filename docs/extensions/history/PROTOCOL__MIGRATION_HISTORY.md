@@ -420,3 +420,20 @@ cargo test -p agentscope-extensions-protocol -j 2   # facade，仅 re-export
 ```
 
 > 预期新增用例：**a2a-client +22**（agent 8 / result 11 / transport_properties 2 / error 1）、**a2a-server +6**（runner 3 / lib 3 会话解析）、**agui +3**（event 1 / model 2）＝ **+31**；预期总数：a2a-client 40→**62**、a2a-server 57→**63**（含 1 `#[tokio::test]`）、agui 192→**195**（含 19 `#[tokio::test]`）、agent-protocol 29（未动）、chat-completions-web 35（未动）、facade 0 → **合计 353→384**（以主智能体实测为准）。若编译报错，优先关注 `a2a-client/src/agent.rs` 对 core `Agent`/`CallableAgent` 的 trait 形状（`#[async_trait]`、`&str` 返回值）与 `result.rs` 对 `TaskState::as_str()` 的引用。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 全量对齐复核**：见 §3.5。上表「当前状态 = 已完成」只说明**代码已落地且测试全绿**，**不等于与 Java HEAD 对齐**。本轮逐文件核对（Java `main@1524b3191`）共 8 条缺口：**2 个 P0（均与 Java 端互操作直接冲突）/ 3 个 P1 / 3 个 P2**，其中 2 条标 `待裁定`（A2A 版本迁移策略、推送能力取舍）。
+
+> **2026-10-31**：主智能体实测 **384 passed / 0 failed**（a2a-client 62 / a2a-server 63 / agent-protocol 29 / agui 195 / chat-completions-web 35，facade 0）；下方代码块为 2026-10-30 历史批次记录。
+> **2026-10-31 Round 2**：a2a-client **71 passed**（`cargo test -p agentscope-extensions-a2a-client -j 2 --no-fail-fast`，EXIT=0）、a2a-server **70 passed**（同命令，EXIT=0）；两 crate `cargo build -j 2` 均 EXIT=0。本轮新增 6 个 client 用例 + 4 个 server 用例；相对基线（62 / 63）的其余增量来自 Round 1 只改未测的 A2A 1.0 / push 用例（本轮一并跑绿）。
+> **2026-11-01 Round 5**：agent-protocol **38 passed / 0 failed**（`cargo test -p agentscope-extensions-agent-protocol -j 2 --no-fail-fast`，EXIT=0；上轮基线 36，本轮 +2 用例），`cargo build -p agentscope-extensions-agent-protocol -j 2` EXIT=0（无新增 warning；仅存的 `variable does not need to be mutable`（`lib.rs:1589`）为本轮之前既有）。
+
+> 2026-10-22 的静态复核（302）已被本次实测取代；`cargo build` 随 `cargo test` 一并通过（0 error）。
+
+> **2026-10-28 状态**：原 7 项 P1（服务端引导层 / `AgentExecuteProperties` / registry 服务发现 / transport 包装层 / `message/stream` SSE 增量 / agent-protocol 落盘仓库 / agui `ProcessResult.interrupt`）**全部关闭**，详见 history/PROTOCOL__MIGRATION_HISTORY.md；仅「A2A 服务端 runner 体系 1:1」与本批无关，仍为部分完成。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 复核对齐口径：Java 子模块 = `agentscope-extensions-protocol/{a2a-client,a2a-server,agent-protocol,agui,chat-completions-web}`（a2a 在 `agentscope-extensions-a2a/*` 下）。

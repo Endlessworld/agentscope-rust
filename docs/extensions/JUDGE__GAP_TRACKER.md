@@ -48,7 +48,7 @@
 
 > `Cargo.toml` 依赖：`serde` / `serde_json` / `thiserror` / `async-trait` / `tokio` / **`reqwest`（workspace 0.13）** / `futures`（runner 的 `buffered` 顺序并发）/ `sha2`（`FileJevContextArchive` 的 SHA-256 内容寻址）；均走 workspace。`reqwest` 只经 `http::JudgeHttpTransport` seam 触达，单测全离线。`agentscope-core` / `agentscope-harness` 自 **2026-10-30** 起以 path 依赖声明（仅 `jev::runtime` 使用：`BaseStore` 归档、`Tool`、`Middleware`，见 history/JUDGE__MIGRATION_HISTORY.md）；其余模块仍只用本地缝。
 >
-> **2026-10-28 新增目录**（详见 history/JUDGE__MIGRATION_HISTORY.md）：`src/jev/{call,judge,code_review}.rs`、`src/jev/evaluation/**`（10 文件）、`src/jev/context/**`（5）、`src/jev/application/**`（4）、`src/jev/evidence/**`（3）、`src/jev/routing/**`（2）、`src/jev/supervision/**`（3）、`src/jev/integration/**`（2）。
+> 执行记录见 [history/JUDGE__MIGRATION_HISTORY.md](./history/JUDGE__MIGRATION_HISTORY.md)。
 
 ## 2. Java 清单与依赖映射
 
@@ -146,10 +146,6 @@
 
 > 复核基线：Java `main` @ `1524b3191`（本地 `D:\IdeaProjects\agentscope-java`）；Rust 工作树 `crates/agentscope-extensions-judge`（`src` **66** 文件 / **30 033** 行 / **392** 个 `#[test]`；另 `tests/runtime_integration.rs` **5** 例；`#[ignore]` **0**）。本表为本轮逐文件核对结论，**存量 §3.1–§3.3 历史清单保持原样未重新编号**；凡本表结论与历史行冲突，以本表为准，仅在「Rust 现状/下一动作」列说明依据，不改历史原文。
 > 编号规则：`JUDGE-NN`（缺口与待裁定，状态列取值 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；§4.3 差异另有 `JUDGE-D<NN>` / `JUDGE-X<NN>` 系列。编号本模块内唯一、单调递增。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 复核口径（`Get-ChildItem -Recurse -Filter *.java` + `@Test` 计数）：Java `jev` **68** 类（去 `browser` 4 + `example` 4 后 60 类）；`openai-decisions` **13** 类（9 主类 + `example` 4 类，**非** §1 记的 8/9 类）；测试 **17** 文件 / **166** 个 `@Test`。
-> **openai-decisions 结论（本轮首要核对项）**：`src/openai_decisions/**` 已覆盖该子模块**全部 13 类**（含 `example/` 的 `DecisionSupport` + 三个 `OpenAIDecisions*Middleware`——它们是 `MiddlewareBase` 运行时能力，非示例代码），见 `JUDGE-05`。**未迁的是 `jev/example/`（另一子模块）**，见 `JUDGE-01`。
 
 ### 3.5.1 缺口与待裁定
 

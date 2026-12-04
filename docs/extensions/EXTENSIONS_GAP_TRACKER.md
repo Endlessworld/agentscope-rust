@@ -2,6 +2,7 @@
 
 > **用途**：`agentscope-extensions` 迁移的**汇总视图**（22 个模块的状态、跨模块裁定、验收口径）。**不替代**任何模块 tracker。
 > **单一事实来源**：`docs/extensions/<MODULE>__GAP_TRACKER.md`。本文件与独立 tracker 冲突时**以独立 tracker 为准**，并在下次汇总时回填本文。
+> **不在本表内的模块**：`agentscope-durable*`（运行时 / 适配器 / worker / 存储）见 [`docs/DURABLE__GAP_TRACKER.md`](../DURABLE__GAP_TRACKER.md)；ACP 见 [`docs/ACP_AGENT__GAP_TRACKER.md`](../ACP_AGENT__GAP_TRACKER.md)；core / harness 见 `CORE__GAP_TRACKER.md` / `HARNESS__GAP_TRACKER.md`。
 > **开工顺序**：本文件 → 本模块 tracker → `docs/extensions/EXTENSIONS_MIGRATION_PLAN.md`（范围/波次/并行约束）→ `docs/MIGRATION_PLAN.md` + `docs/MIGRATION_GAP_TRACKER.md`（core/harness）。
 > **结论（2026-10-31 全量对齐复核后）**：历史 22 个模块的**存量**缺口清单仍全部关闭；但本轮**逐文件复核**（Java `main` @ `1524b3191` ↔ 本仓 HEAD，覆盖 30 个 crate：22 个 extensions 模块 + core + harness + acp + 6 个 protocol 子 crate）共 **543 行带唯一编号的清单条目**（`HARNESS-15` 去重退役，原 544）：**待办 254 / 设计决定（不迁移）5 / 已完成（本轮确认已对齐）265 / 无显式状态 19 / 待裁定 0**，其中 **P0 30 条**（§3.1）。逐行核对时 `待裁定` 实为 **43 行**（汇总表原把 `ACP-03`/`ACP-04` 并入「待办」）；其中 **41 项已于 2026-10-31 全部裁定**（§3.3），另 2 行按「已修 / 重复」关闭。⇒ 结论：**迁移未真正完成，P0 未清零前不达生产可用**。
 > **0.2.0 发布态（2026-11-21）**：workspace 已到 **40 个 crate + 1 个 `xtask`**（1 门面 + 1 过程宏 + 2 骨架 + 10 个 durable 运行时 + 26 个 extensions），MSRV 1.89。`agentscope-extensions-controlplane`（#14 / #22）已按 0.2.0 的 **D6** 决策从 workspace **删除**，下表该两行仅作历史追溯；`agentscope-extensions-acp` 已升级到 `agent-client-protocol` **5.0.0**（schema 1.15.1）并落地 durable / native 双驱动，现行状态见 [`docs/ACP_AGENT__GAP_TRACKER.md`](../ACP_AGENT__GAP_TRACKER.md)。下文 §1 的测试数与统计是 **2026-10-31 快照**，未随 0.2.0 重跑；新批次以各模块 tracker 为准。

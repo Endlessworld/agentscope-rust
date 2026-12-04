@@ -206,3 +206,17 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 - **跨模块**：core `needs_full_rewrite` Case 3 在「连续第二次纯追加」时仍判全量重写（与 Java 同款，非本 crate 缺陷）——需 core 层裁定，见回执「跨模块需求」。
 - 分片上传长尾（`ListParts` / 分片级重试 / 进度回调）、STS 自动刷新、预签名只签 host：均已在 §4.2/§4.4 记为设计边界，本轮不涉。
 - 真实 COS 云 live 验证仍需凭据。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 全量对齐复核**：结论见 §3.5（`COS-01`…`COS-18`）与 §4.4（`COS-D01`…`COS-D03`、`COS-X01`…`COS-X10`）；P0 = 0，待裁定 = 2（COS-02 / COS-08）。存量章节未改动。
+> **2026-11-01 Round 2**：`COS-02`（`try_*` 方法族）/ `COS-03`（ETag+`If-Match` 版本化 CAS）/ `COS-04`（`exists` 只取 1 个 key）已完成并实测：`cargo build -p agentscope-extensions-cos -j 2` EXITCODE=0；`cargo test -p agentscope-extensions-cos -j 2 --no-fail-fast` → **129 passed / 0 failed**（+3 `no_run` doctest）/ EXITCODE=0。剩余 `待办`：`COS-05` / `COS-06` / `COS-07`（均 P2）。
+
+> **2026-11-01 Wave C Phase 2（`wc13-cos`）**：core `AgentStateStore` 新增 8 个 `try_*` 默认方法后，本 crate 覆写其中 **7** 个 —— `try_save` / `try_save_list` / `try_get` / `try_get_list` / `try_exists` / `try_delete` / `try_list_session_ids`；`try_delete_key` **无需覆写**（core 默认精确转发到本 crate 已可失败的 `delete_key`，新增测试钉住其失败为 `Err`）。语义：**无错版继续 best-effort（`tracing::error!` 后降级），`try_*` 如实上抛**（NotFound / 空列表仍是 `Ok(None)` / `Ok(vec![])`，坏 payload 与连接失败是 `Err`）。实测 `cargo build -p agentscope-extensions-cos -j 2` EXITCODE=0；`cargo test -p agentscope-extensions-cos -j 2 --no-fail-fast` → **132 passed / 0 failed**（+3 `no_run` doctest）/ EXITCODE=0。
+
+> **2026-11-01 Round 4**：`COS-05`（单次 PUT 5 GiB 上限校验）/ `COS-06`（ListParts 断点续传 + 分片进度回调）/ `COS-07`（预签名 `response-*` 业务参数）已完成；`COS-08` 复核为「**归 harness，本 crate 不动作**」。实测 `cargo build -p agentscope-extensions-cos -j 2` EXITCODE=0；`cargo test -p agentscope-extensions-cos -j 2 --no-fail-fast` → **139 passed / 0 failed**（+3 `no_run` doctest）/ EXITCODE=0。至此 §3.5.1 缺口表的 P0/P1/P2 `待办` 全部清零（余项仅 `COS-08`，设计决定）。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 规模口径（沿用既有实测，本轮未跑 cargo）：Java 5 个主类（882 非空行）+ 4 个测试类 62 个 `@Test`；Rust 13 个 `src/*.rs`（5241 非空行）+ **105** 内联 test（58 `#[test]` + 47 `#[tokio::test]`）+ 3 个 `no_run` doctest（只编译不执行）。

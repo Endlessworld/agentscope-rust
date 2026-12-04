@@ -378,3 +378,12 @@ cargo test  -p agentscope-extensions-skills --features mysql-driver      # 预�
 2. **未关闭**：真实库集成测试（需实例/Docker）。建议门控方式：读到 `AGENTSCOPE_TEST_PG_URL` / `AGENTSCOPE_TEST_MYSQL_URL` 时运行完整往返，**不使用 `#[ignore]`**，无变量时直接 `return` 并打印跳过原因（比 `#[ignore]` 诚实且能在 CI 环境自动生效）。
 3. **未关闭（风险）**：`mysql-driver` 用 `minimal`（无 TLS），TLS-only 实例需前置代理；`mysql_async` 与 `tokio-postgres` 未被本地 registry 缓存的部分需首次联网 fetch（已在 §4.2-1 注明）。
 4. **未关闭**：PG `execute_batch` 为“prepare 一次 + 每行一次 round trip”（PG 扩展协议无多值绑定）；与 Java `executeBatch` 的**网络往返次数不同、语义相同**。
+
+## 从 tracker 迁出的执行记录（整理于 2026-12-04）
+
+
+> **2026-10-31 全量对齐复核**：新增 §3.5（`SKILLS-01`~`SKILLS-25`）与 §4.3（`SKILLS-D01`~`D04`、`SKILLS-X01`~`X12`）。结论：P0 **1** 项（`SKILLS-01` SQL 后端在 async 中不可用）、P1 **3** 项（`SKILLS-02/03/04`）、P2 **6** 项、待裁定 **1** 项（`SKILLS-10` git 载体）；存量 §3.2 结论不变。**2026-10-31 round-1 已关闭**：`SKILLS-01`（P0）、`SKILLS-02`（P1）、`SKILLS-10`（裁定 + 落地）；**round-2 已关闭**：`SKILLS-04`（git 同步单飞）、`SKILLS-05`（开场围栏尾随空白）、`SKILLS-07`（MySQL 资源单批写入 + 行数校验）；**round-3（2026-11-01 Wave C Phase 2）已关闭**：`SKILLS-06`（git 按名只读单目录，harness `load_skill_from_dir` 已解锁）；仍为 `待办`：`SKILLS-03`（TLS，需根依赖加 rustls feature → §4.2）、`SKILLS-08`、`SKILLS-09`（需真库 env）、`SKILLS-11`。**2026-11-01 round-4 已关闭**：`SKILLS-08`（Java 形态列）、`SKILLS-09`（env 门控真库用例）、`SKILLS-11`（真实装配路径）；`SKILLS-01` 复检为已完成；`SKILLS-03`（TLS）**2026-11-01 round-5 已关闭**（`postgres-tls` / `mysql-tls` opt-in feature + crate 内 rustls 连接器，不需要改根依赖）——现无剩余 `待办`。
+
+> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
+> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+> 规模基线（源码静态统计，本轮未跑 cargo）：Rust 11 个 `.rs`，测试模块 **116** 个 `#[test]`（git 37 / mysql 30 / postgresql 22 / repository 7 / sql 11 / util 9）＋ feature 门控驱动用例 9 个（driver/mod 3、driver/postgres 4、driver/mysql 2）⇒ 既有实测口径 116（默认）/ 123（`postgres-driver`）/ 118（`mysql-driver`）/ 125（双开）；Java **192** 个 `@Test`（git 23 / mysql 61 / pg 108）。

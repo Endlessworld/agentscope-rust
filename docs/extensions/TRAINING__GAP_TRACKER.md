@@ -113,9 +113,7 @@
 
 > 复核基线：Java `main` @ `1524b3191`（本机 `D:\IdeaProjects\agentscope-java`），模块主代码 **20 个类 / 约 2.9k 行**（backend 5 / reward 1 / runner 8 / strategy 6，含 `TrainingSelectionStrategy`）；Rust 工作树 HEAD 见仓库，`crates/agentscope-extensions-training` **5 个源文件 / 约 3.6k 行 / 82 个测试**（既有实测，本轮未跑 cargo）。存量 §3.1–§3.5 历史清单保持原样，未重新编号。
 > 编号规则：`TRAIN-NN`（缺口/待裁定，状态 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；差异另有 `TRAIN-D<NN>` / `TRAIN-X<NN>` 系列（见 §4.3）。编号本模块内唯一、单调递增，不复用历史编号。
-> **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
-> 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
-> 阅读提示：上文 `### 3.5 runner（P0）` 是 2026-09 的**三级**历史小节，与本节的**二级** `## 3.5` 不是同一章节，历史内容原样保留。
+> 执行记录见 [history/TRAINING__MIGRATION_HISTORY.md](./history/TRAINING__MIGRATION_HISTORY.md)。
 
 ### 3.5.1 缺口与待裁定
 
