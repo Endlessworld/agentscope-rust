@@ -6,7 +6,7 @@ rem
 rem Optional post-processing: UPX-pack the embedded ACP binaries.
 rem
 rem NOT part of the build -- run it by hand, only when the size of the .exe ON
-rem DISK is a hard requirement. Read docs\EMBEDDED_SIZE.md first.
+rem DISK is a hard requirement. Read docs\rust\embedded-size\EMBEDDED_SIZE.md first.
 rem Measured costs: +130 ms per launch, +7.5 MB resident memory, UPX0/UPX1
 rem section names (AV/EDR heuristic), no usable crash dumps or PDB mapping.
 rem

@@ -5,7 +5,7 @@
 //! facts a durable commit already published. Every boundary commits the native `AgentState` as
 //! the thread's checkpoint (see [`crate::checkpoint`]), and [`AgentScopeExecutionHost::open`]
 //! rebuilds it, together with the iteration it was taken in, instead of starting from zero.
-//! Two gaps are deliberate and documented in `docs/DURABLE_MIGRATION_PLAN.md`:
+//! Two gaps are deliberate and documented in `docs/migrations/DURABLE_MIGRATION_PLAN.md`:
 //!
 //! * `input/steer` | `input/inject` signals are folded into the context and marked delivered:
 //!   the `consumed_signals` marker rides the same commit as the state that carries the messages,

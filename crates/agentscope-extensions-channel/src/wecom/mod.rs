@@ -11,7 +11,7 @@
 //! - [`WeComAccessTokenProvider`] — cached `access_token` fetcher
 //!
 //! All of `WeComChannel`, `WeComCallbackController` and the AES-CBC half of `WeComCrypto` are now
-//! ported; see `docs/extensions/CHANNEL__GAP_TRACKER.md` §3 for what remains.
+//! ported; see `docs/migrations/extensions/CHANNEL__GAP_TRACKER.md` §3 for what remains.
 
 pub mod channel;
 pub mod controller;

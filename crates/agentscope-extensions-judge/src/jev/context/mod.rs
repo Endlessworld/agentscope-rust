@@ -8,7 +8,7 @@
 //! * [`compactor`] — the decision orchestration (mode, budget, batching, reduction check).
 //! * [`file_archive`] — a local, content-addressed, atomically published archive.
 //!
-//! Deviations from Java, all tracked in `docs/extensions/JUDGE__GAP_TRACKER.md`:
+//! Deviations from Java, all tracked in `docs/migrations/extensions/JUDGE__GAP_TRACKER.md`:
 //!
 //! * Messages are the crate-local [`message::ContextMessage`] projection instead of
 //!   `agentscope-core`'s `Msg` (this crate does not depend on core).

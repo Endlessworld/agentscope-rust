@@ -52,6 +52,13 @@ pub struct SpawnedAgent {
     /// (a follow-up `agent_send` reuses its session) but is the first thing evicted when the
     /// registry reaches its capacity.
     finished: bool,
+    /// Serializes the turns of this child.
+    ///
+    /// Every turn of one child writes the same journal session, whose writer lease is exclusive.
+    /// Two turns that overlap therefore made the second opener fail with `journal: Session
+    /// already has an active writer` and lose its message. A follow-up turn now queues behind
+    /// the running one instead.
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
     /// Monotonic use counter, so eviction drops the least recently used finished entry.
     last_used: u64,
 }
@@ -549,6 +556,7 @@ impl AgentSpawnTool {
                     pins_parent_model,
                     finished: false,
                     last_used: 0,
+                    turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                 },
             );
     }
@@ -786,6 +794,16 @@ impl AgentSpawnTool {
             }
             None => false,
         }
+    }
+
+    /// The lock that serializes the turns of `key`, when the child is live.
+    fn turn_lock(&self, key: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .get(key)
+            .map(|entry| Arc::clone(&entry.turn_lock))
     }
 
     /// Next background task id for `kind` (`spawn` / `send`).
@@ -1032,6 +1050,7 @@ impl Tool for AgentSpawnTool {
                 });
             }
             header = format!("{}\n", spawn_header(&key, &agent_id, &child_session));
+            let turn_lock = self.turn_lock(&key);
             let live = Arc::clone(&self.live);
             let finished_key = key;
             let event_sink = self.event_sink.clone();
@@ -1048,6 +1067,12 @@ impl Tool for AgentSpawnTool {
                     let _release = FinishedOnDrop {
                         live: Arc::clone(&live),
                         key: finished_key,
+                    };
+                    // One child owns one journal session, and its writer lease is exclusive:
+                    // a turn that overlapped an earlier one used to fail to open the session.
+                    let _serial = match turn_lock {
+                        Some(lock) => Some(lock.lock_owned().await),
+                        None => None,
                     };
                     run_child_turn(
                         exec_agent,
@@ -1548,6 +1573,7 @@ impl Tool for AgentSendTool {
         let events = self.spawn.event_sink.clone();
         let live = Arc::clone(&self.spawn.live);
         let finished_key = key.clone();
+        let turn_lock = self.spawn.turn_lock(&key);
         let spec = TaskRunSpec::Adopted {
             future: tokio::spawn(async move {
                 // A follow-up turn reuses the entry (so `touch` cleared `finished`); release
@@ -1555,6 +1581,13 @@ impl Tool for AgentSendTool {
                 let _release = FinishedOnDrop {
                     live,
                     key: finished_key,
+                };
+                // One child owns one journal session, and its writer lease is exclusive: a
+                // message that arrived while the previous turn was still running used to
+                // fail to open the session instead of waiting for it.
+                let _serial = match turn_lock {
+                    Some(lock) => Some(lock.lock_owned().await),
+                    None => None,
                 };
                 run_child_turn(
                     agent,
@@ -2231,6 +2264,7 @@ mod tests {
                 pins_parent_model: true,
                 finished: false,
                 last_used: 0,
+                turn_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
         );
 
@@ -2536,6 +2570,7 @@ mod tests {
                     pins_parent_model: true,
                     finished: false,
                     last_used: 0,
+                    turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                 },
             );
             live.finish(&key);
@@ -2563,6 +2598,7 @@ mod tests {
                 pins_parent_model: true,
                 finished: false,
                 last_used: 0,
+                turn_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
         );
         for i in 0..(MAX_LIVE_SUBAGENTS + 4) {
@@ -2578,6 +2614,7 @@ mod tests {
                     pins_parent_model: true,
                     finished: false,
                     last_used: 0,
+                    turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                 },
             );
             live.finish(&key);
@@ -2607,6 +2644,7 @@ mod tests {
                     pins_parent_model: true,
                     finished: false,
                     last_used: 0,
+                    turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                 },
             );
             live.finish(&key);
@@ -2626,6 +2664,7 @@ mod tests {
                 pins_parent_model: true,
                 finished: false,
                 last_used: 0,
+                turn_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
         );
         live.finish(extra);

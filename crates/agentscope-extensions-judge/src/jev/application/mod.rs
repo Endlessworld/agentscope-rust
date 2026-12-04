@@ -11,7 +11,7 @@
 //! Every workflow is advice-only: none of them dispatches a subagent, mutates agent state, persists
 //! memory, executes a tool or sends a reply.
 //!
-//! Deviations, all tracked in `docs/extensions/JUDGE__GAP_TRACKER.md` §4.2:
+//! Deviations, all tracked in `docs/migrations/extensions/JUDGE__GAP_TRACKER.md` §4.2:
 //!
 //! * Java threads `RuntimeContext` for observation; the Rust execution seam has no context, so the
 //!   workflows take plain state values and the caller owns observation.

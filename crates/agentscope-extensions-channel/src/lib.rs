@@ -27,7 +27,7 @@
 //!   response handling fully unit-testable with a recording transport.
 //! - All six platform adapters are ported, including their stream/long-poll lifecycles, callback
 //!   controllers (axum) and the AES-CBC payload helpers. Remaining gaps are tracked in
-//!   `docs/extensions/CHANNEL__GAP_TRACKER.md` §3.
+//!   `docs/migrations/extensions/CHANNEL__GAP_TRACKER.md` §3.
 
 pub mod common;
 pub mod dingtalk;

@@ -12,7 +12,7 @@
 //! therefore no trait for this crate to `impl`; instead `MysqlSandboxExecutionGuard`
 //! mirrors the Java guard's public API (`try_enter` / `release` / `is_held`) over a
 //! [`LockBackend`] so lock semantics are real and testable without a live MySQL server.
-//! See `docs/extensions/MYSQL__GAP_TRACKER.md` §4.2 for the noted cross-module item.
+//! See `docs/migrations/extensions/MYSQL__GAP_TRACKER.md` §4.2 for the noted cross-module item.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

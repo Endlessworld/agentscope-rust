@@ -4,7 +4,7 @@
 //! * [`supervisor`] — independent checks and deterministic arbitration (`JevTaskSupervisor`).
 //! * [`middleware`] — `JevSupervisionMiddleware`'s schedule, observation record and the bounded
 //!   output-tail helper; the reactive observer loop itself needs the core middleware/event types
-//!   and is a documented skeleton (`docs/extensions/JUDGE__GAP_TRACKER.md` §4.2).
+//!   and is a documented skeleton (`docs/migrations/extensions/JUDGE__GAP_TRACKER.md` §4.2).
 //!
 //! Every advice value is inert: nothing here interrupts, denies, finishes or writes.
 

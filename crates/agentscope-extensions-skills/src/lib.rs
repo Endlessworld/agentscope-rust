@@ -16,7 +16,7 @@
 //! * [`RepoBackedSkillRepository`] adapts any [`AgentSkillRepository`] into the harness
 //!   `SkillRepository` trait so it can be plugged into `HarnessAgent`'s ordered repository list.
 //!
-//! See `docs/extensions/SKILLS__GAP_TRACKER.md` for the full mapping.
+//! See `docs/migrations/extensions/SKILLS__GAP_TRACKER.md` for the full mapping.
 
 pub mod error;
 pub mod repository;

@@ -3,7 +3,7 @@
 //!
 //! This module only carries the **interface abstraction** (trait, SPI, DTOs).
 //! Concrete provider implementations live in
-//! `agentscope-extensions-model` (see `docs/extensions/MODEL__GAP_TRACKER.md`).
+//! `agentscope-extensions-model` (see `docs/migrations/extensions/MODEL__GAP_TRACKER.md`).
 //!
 //! ## Model identifier vocabulary
 //!

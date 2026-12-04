@@ -63,7 +63,7 @@ cargo run -p agentscope-harness --example session_journal_memory_probe
 
 `0.2.0` 是硬切换版本：`HarnessAgent::session()` / `AgentSession` 已删除，会话历史走 journal
 （`session_log()` / `session_transcript()`），会话文件格式为 v2（0.1.x 会话不可读）。升级前先读
-[`docs/MIGRATION_0.2.0.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/MIGRATION_0.2.0.md)。
+[`docs/rust/release-0.2.0/MIGRATION_0.2.0.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/rust/release-0.2.0/MIGRATION_0.2.0.md)。
 
 ## License
 

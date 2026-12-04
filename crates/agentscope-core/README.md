@@ -67,7 +67,7 @@ cargo run -p agentscope-core --example tool_agent_demo
 
 `0.2.0` 是硬切换版本：journal 事件与头部格式升到 v2（0.1.x 会话不可读），`session` 相关类型已
 全量改名为 `journal` / `thread`。升级前先读
-[`docs/MIGRATION_0.2.0.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/MIGRATION_0.2.0.md)。
+[`docs/rust/release-0.2.0/MIGRATION_0.2.0.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/rust/release-0.2.0/MIGRATION_0.2.0.md)。
 
 ## License
 

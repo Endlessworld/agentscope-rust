@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::middleware::{ExtensionPoint, Middleware};
 
+use crate::agent::workspace::constants::AGENTS_MD;
 use crate::agent::workspace::WorkspaceManager;
 use crate::filesystem::{
     Filesystem, FilesystemKind, LocalFilesystem, LocalFsMode, OverlayFilesystem,
@@ -109,6 +110,16 @@ fn cap_agents_md(content: &str) -> String {
     let mut capped = content[..end].to_string();
     capped.push_str(AGENTS_TRUNCATION_NOTICE);
     capped
+}
+
+/// Reads the project-root `AGENTS.md` when the workspace has no copy of its own.
+///
+/// The agent state directory is the primary location, but a project may keep its instructions
+/// at the repository root. The default filesystem anchors relative paths at the workspace, so
+/// `<cwd>/AGENTS.md` is invisible to [`WorkspaceManager`] unless the builder was given an
+/// overlay spec; reading it here keeps this middleware from injecting nothing at all.
+fn read_project_agents_md(project_root: &Path) -> String {
+    std::fs::read_to_string(project_root.join(AGENTS_MD)).unwrap_or_default()
 }
 
 /// Middleware that appends workspace context to the request-scoped system prompt once
@@ -298,7 +309,14 @@ async fn build_workspace_section(
     // memory tools and the background hooks are off.
     let include_memory_context = !(disable_memory_tools && disable_memory_hooks);
 
-    let agents_content = cap_agents_md(wm.read_agents_md(rc).await.trim());
+    // A project may declare its instructions at the repository root instead of the agent
+    // state directory; fall back to that copy so the section is not injected empty.
+    let mut agents_content = cap_agents_md(wm.read_agents_md(rc).await.trim());
+    if agents_content.is_empty() {
+        if let Some(root) = project_root {
+            agents_content = cap_agents_md(read_project_agents_md(root).trim());
+        }
+    }
     let memory_content = if include_memory_context {
         wm.read_memory_md(rc).await.trim().to_string()
     } else {
@@ -1166,6 +1184,65 @@ mod tests {
         assert!(section.contains("<loaded_context>"));
         assert!(section.contains("<agents_context>"));
         std::fs::remove_dir_all(ws).ok();
+    }
+
+    #[tokio::test]
+    async fn the_project_root_agents_md_is_used_when_the_workspace_has_none() {
+        let root = std::env::temp_dir().join(format!("wctx-project-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("workspace");
+        let project = root.join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("AGENTS.md"), "# Project rules\nUse tabs.").unwrap();
+        let wm = WorkspaceManager::new(ws.clone());
+        let rc = RuntimeContext::new().with_session_id("s1");
+        let section = build_workspace_section(
+            &wm,
+            &rc,
+            "HarnessAgent",
+            None,
+            8000,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            Some(project.as_path()),
+        )
+        .await;
+        assert!(section.contains("Project rules"), "{section}");
+        assert!(section.contains("<agents_context>"), "{section}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_workspace_agents_md_shadows_the_project_root_copy() {
+        let root = std::env::temp_dir().join(format!("wctx-shadow-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("workspace");
+        let project = root.join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "# Workspace persona").unwrap();
+        std::fs::write(project.join("AGENTS.md"), "# Project rules").unwrap();
+        let wm = WorkspaceManager::new(ws.clone());
+        let rc = RuntimeContext::new().with_session_id("s1");
+        let section = build_workspace_section(
+            &wm,
+            &rc,
+            "HarnessAgent",
+            None,
+            8000,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            Some(project.as_path()),
+        )
+        .await;
+        assert!(section.contains("Workspace persona"), "{section}");
+        assert!(!section.contains("Project rules"), "{section}");
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]

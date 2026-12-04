@@ -23,7 +23,7 @@
 //!
 //! The "share one creation across concurrent first callers" half has no Rust
 //! counterpart to port; it is recorded as a cross-module request in
-//! `docs/extensions/MODEL__GAP_TRACKER.md` §4.2 #11.
+//! `docs/migrations/extensions/MODEL__GAP_TRACKER.md` §4.2 #11.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -161,7 +161,7 @@ fn re_registering_a_provider_wins_on_the_next_resolution() {
 fn resolution_is_uncached_so_repeat_calls_build_independent_instances() {
     // This is the Rust contract the Java fix presumes: `resolve` is a factory
     // call, not a cache lookup. If core ever grows a resolution cache, this test
-    // must be revisited together with `docs/extensions/MODEL__GAP_TRACKER.md`
+    // must be revisited together with `docs/migrations/extensions/MODEL__GAP_TRACKER.md`
     // §4.2 #11 (eviction + single-flight would then become mandatory).
     let mut registry = ModelRegistry::new();
     let calls = register(

@@ -6,7 +6,7 @@
 //! An earlier revision of this crate carried a parallel SHA-256-over-canonical-JSON
 //! implementation here; it was removed because it duplicated core **and** diverged
 //! from the Java semantics for the `stored_hash == None && existing_count == 0` case
-//! (see `docs/extensions/MONGODB__GAP_TRACKER.md`).
+//! (see `docs/migrations/extensions/MONGODB__GAP_TRACKER.md`).
 //!
 //! Re-exporting preserves the pre-existing public paths
 //! `crate::list_hash::{compute_hash, needs_full_rewrite}`.

@@ -3,7 +3,7 @@
 //! Provider adapters for [`agentscope_core::model::Model`], mirroring
 //! `io.agentscope.extensions.model.*` from the Java SDK.
 //!
-//! ## Scope (per `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §2.2)
+//! ## Scope (per `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §2.2)
 //! Core owns the [`Model`](agentscope_core::Model) trait, the
 //! [`ModelRegistry`](agentscope_core::ModelRegistry) and the shared provider
 //! SPI. **All concrete model implementations live here**, including the
@@ -16,7 +16,7 @@
 //! inject [`common::MemoryTransport`], so `cargo test -p agentscope-extensions-model`
 //! performs **zero** real HTTP calls.
 //!
-//! See `docs/extensions/MODEL__GAP_TRACKER.md` for the authoritative gap list.
+//! See `docs/migrations/extensions/MODEL__GAP_TRACKER.md` for the authoritative gap list.
 //!
 //! ## Production assembly
 //!
@@ -30,7 +30,7 @@
 //! tools / `tool_search` / `prompt_cache`), instead of the SDK-backed ones.
 //! [`assembly::full_registry`] does the same for
 //! [`ModelRegistry`](agentscope_core::ModelRegistry) based hosts. See
-//! `docs/extensions/MODEL__GAP_TRACKER.md` MODEL-01.
+//! `docs/migrations/extensions/MODEL__GAP_TRACKER.md` MODEL-01.
 //!
 //! ## Registry resolution semantics
 //! [`ModelRegistry`](agentscope_core::ModelRegistry) belongs to core and is
@@ -42,7 +42,7 @@
 //! defect can occur here because there is no cache in the first place. The
 //! invariants a future cache would have to preserve are pinned by
 //! `tests/registry_semantics.rs`; moving to a cached registry is a **core-side**
-//! change, recorded in `docs/extensions/MODEL__GAP_TRACKER.md` §4.2 #11.
+//! change, recorded in `docs/migrations/extensions/MODEL__GAP_TRACKER.md` §4.2 #11.
 
 pub mod anthropic;
 pub mod anthropic_async;

@@ -27,6 +27,7 @@ pub mod mcp_over_acp;
 pub mod mem;
 pub mod model_config;
 mod native_driver;
+pub mod panic_log;
 pub mod permission_store;
 pub mod provider;
 pub mod providers_admin;

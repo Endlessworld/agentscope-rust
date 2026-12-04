@@ -1,4 +1,4 @@
-﻿//! agentscope-extensions-scheduler — scheduled agent execution.
+﻿﻿//! agentscope-extensions-scheduler — scheduled agent execution.
 //!
 //! Rust port of `agentscope-extensions-scheduler` (wave C), composed of three
 //! Java submodules mapped to crate modules:
@@ -27,7 +27,7 @@
 //!   embeds no HTTP server and exposes [`ExecutorBridge`] with the
 //!   [`DispatchRequest`] → `XxlJobContext` field mapping instead.
 //!
-//! See `docs/extensions/SCHEDULER__GAP_TRACKER.md` for migration status.
+//! See `docs/migrations/extensions/SCHEDULER__GAP_TRACKER.md` for migration status.
 
 pub mod common;
 pub mod quartz;

@@ -61,7 +61,7 @@
 //! * `JevStageRouter`'s legacy model-selection mode (needs `example/JevModelRouterMiddleware`); the
 //!   explicit stage entry + `JevPhaseRouting` remain.
 //!
-//! All are tracked in `docs/extensions/JUDGE__GAP_TRACKER.md`.
+//! All are tracked in `docs/migrations/extensions/JUDGE__GAP_TRACKER.md`.
 
 pub mod error;
 pub mod http;

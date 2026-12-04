@@ -1,7 +1,7 @@
 //! agentscope-extensions-postgresql — PostgreSQL-backed distributed persistence for
 //! AgentScope Rust, mirroring the Java `agentscope-extensions-postgresql` module.
 //!
-//! See `docs/extensions/POSTGRESQL__GAP_TRACKER.md` for the migration status.
+//! See `docs/migrations/extensions/POSTGRESQL__GAP_TRACKER.md` for the migration status.
 //!
 //! # Provided components (the shared storage-module contract)
 //! * [`PostgresDistributedStore`] — composer/factory (mirrors Java `PostgresDistributedStore`)

@@ -2,7 +2,7 @@
 //!
 //! Rust port of the Java `agentscope-extensions-rag` module (submodules `bailian`, `dify`,
 //! `haystack`, `ragflow`, `simple`) plus the small `io.agentscope.core.rag` / `embedding`
-//! surface that the extensions implement. See `docs/extensions/RAG__GAP_TRACKER.md` for the
+//! surface that the extensions implement. See `docs/migrations/extensions/RAG__GAP_TRACKER.md` for the
 //! module tracker and the remaining gaps.
 //!
 //! ## What is here
@@ -60,7 +60,7 @@
 //!
 //! * The Java core `rag` package is `@Deprecated(forRemoval)` and has no Rust counterpart in
 //!   `agentscope-core`, so the model/traits live in this crate (see
-//!   `docs/extensions/RAG__GAP_TRACKER.md` §4.2).
+//!   `docs/migrations/extensions/RAG__GAP_TRACKER.md` §4.2).
 //! * All public APIs are `async` (`async_trait` / `tokio`) where Java used Reactor `Mono`.
 //! * Remote backends talk HTTP through an injectable transport trait, so the whole test suite
 //!   runs offline with mocks.

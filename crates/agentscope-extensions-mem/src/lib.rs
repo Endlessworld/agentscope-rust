@@ -7,7 +7,7 @@
 //! - [`bailian`] — `io.agentscope.core.memory.bailian` (Alibaba Cloud Bailian Memory)
 //! - [`reme`] — `io.agentscope.core.memory.reme` (ReMe personal-memory service)
 //!
-//! ## Design decision (see `docs/extensions/MEM__GAP_TRACKER.md` §4.2)
+//! ## Design decision (see `docs/migrations/extensions/MEM__GAP_TRACKER.md` §4.2)
 //!
 //! The Java sources implement `io.agentscope.core.memory.LongTermMemory`, which is
 //! `@Deprecated(forRemoval = true, since = "2.0.0")`; the Java docs state that

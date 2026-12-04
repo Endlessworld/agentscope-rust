@@ -3,7 +3,7 @@
 //! Java mutates `List<Msg>`; this crate does not depend on `agentscope-core`, so the compactor
 //! works on an owned, serializable projection of exactly the fields it reads: id, role, text,
 //! content blocks and metadata. Hosts adapt their `Msg` into it and back (see
-//! `docs/extensions/JUDGE__GAP_TRACKER.md` §4.2).
+//! `docs/migrations/extensions/JUDGE__GAP_TRACKER.md` §4.2).
 
 use std::collections::BTreeMap;
 

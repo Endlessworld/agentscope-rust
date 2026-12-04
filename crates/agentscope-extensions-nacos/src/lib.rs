@@ -18,7 +18,7 @@
 //! seam (mirroring Java's `com.alibaba.nacos.api.ai.AiService`): embedders supply
 //! a real HTTP client, tests use [`service::InMemoryNacosAiService`].
 //!
-//! See `docs/extensions/NACOS__GAP_TRACKER.md` for the migration mapping.
+//! See `docs/migrations/extensions/NACOS__GAP_TRACKER.md` for the migration mapping.
 
 pub mod a2a;
 pub mod http;

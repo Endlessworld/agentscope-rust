@@ -1,7 +1,7 @@
 //! agentscope-extensions-mysql - MySQL/JDBC-backed distributed-store extensions.
 //!
 //! Ports `agentscope-extensions-mysql` (Java) onto the existing core/harness traits, per
-//! `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1 (reuse harness abstractions, do not
+//! `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1 (reuse harness abstractions, do not
 //! rebuild them).
 //!
 //! # Components

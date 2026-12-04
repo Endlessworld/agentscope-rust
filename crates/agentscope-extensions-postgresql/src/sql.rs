@@ -93,7 +93,7 @@ pub fn qualified_table(schema: Option<&str>, table: &str) -> String {
 /// without an explicit version look absent to `save_if_version(.., 0)` and turned the
 /// "create if absent" CAS into a phantom success on an existing row. Java still says
 /// `DEFAULT 0` (its own comment calls that the wrong default); this is a deliberate,
-/// documented DDL difference — see `docs/migrations/postgresql_session_version_default.md`.
+/// documented DDL difference — see `docs/migrations/extensions/POSTGRESQL__GAP_TRACKER.md` §4.4.
 pub fn sessions_ddl(full_table: &str) -> String {
     format!(
         r#"CREATE TABLE IF NOT EXISTS {full_table} (

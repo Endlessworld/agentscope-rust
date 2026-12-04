@@ -4,7 +4,7 @@
 //! Java module `agentscope-extensions-mongodb`.
 //!
 //! This crate **reuses the existing harness traits** rather than inventing parallel
-//! abstractions (see `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1):
+//! abstractions (see `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1):
 //!
 //! | Java component | Rust output | Implements |
 //! |---|---|---|

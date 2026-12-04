@@ -1,4 +1,4 @@
-//! agentscope-extensions-training - see docs/extensions/TRAINING__GAP_TRACKER.md
+//! agentscope-extensions-training - see docs/migrations/extensions/TRAINING__GAP_TRACKER.md
 //!
 //! Rust port of `io.agentscope.core.training`: shadow-traffic training support
 //! on top of the core agent/model/toolkit abstractions.

@@ -5,7 +5,7 @@
 //!
 //! Deviation: this crate does not depend on `agentscope-core`, so [`TraceMessage`] is a neutral,
 //! owned projection of the fields Java reads from `Msg`. Hosts adapt their own message type into
-//! it (see `docs/extensions/JUDGE__GAP_TRACKER.md` §4.2). `role` carries the Java
+//! it (see `docs/migrations/extensions/JUDGE__GAP_TRACKER.md` §4.2). `role` carries the Java
 //! `MsgRole.name()` spelling (`SYSTEM`, `USER`, `ASSISTANT`, `TOOL`, ...).
 
 use std::collections::BTreeMap;

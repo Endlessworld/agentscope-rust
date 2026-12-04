@@ -34,8 +34,8 @@ cargo run -p durable-quickstart           # examples/durable-quickstart
 ```
 
 端到端说明（租约、围栏、恢复矩阵、存储模型）见
-[`docs/DURABLE_QUICKSTART.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/DURABLE_QUICKSTART.md)
-与 [`docs/DURABLE_API_DESIGN.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/DURABLE_API_DESIGN.md)。
+[`docs/rust/durable/DURABLE_QUICKSTART.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/rust/durable/DURABLE_QUICKSTART.md)
+与 [`docs/migrations/extensions/DURABLE_API_DESIGN.md`](https://github.com/Endlessworld/agentscope-rust/blob/main/docs/migrations/extensions/DURABLE_API_DESIGN.md)。
 
 ## 相关 crate
 

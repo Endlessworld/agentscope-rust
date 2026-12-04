@@ -2,7 +2,7 @@
 //!
 //! Mirrors the Java module `io.agentscope.extensions.oss`. Implements the
 //! harness/core storage traits instead of inventing parallel abstractions
-//! (see `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1):
+//! (see `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1):
 //!
 //! | Java class | Rust type | Implements |
 //! |---|---|---|

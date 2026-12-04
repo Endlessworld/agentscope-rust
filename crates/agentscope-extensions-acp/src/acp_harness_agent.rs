@@ -578,16 +578,9 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
 
-    // Prefer an explicitly injected log dir (stable across launch cwds);
-    // fall back to <cwd>/.agentscope/log.
-    let log_dir = std::env::var_os("AGENTSCOPE_LOG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("../../../.."))
-                .join(".agentscope")
-                .join("log")
-        });
+    // Same directory the panic hook writes to: a crash and the trail leading up to it share one
+    // file.
+    let log_dir = agentscope_extensions_acp::panic_log::log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
     let log_file = log_dir.join("acp-agent.log");
     let file = match std::fs::OpenOptions::new()
@@ -742,6 +735,9 @@ fn parse_port(value: &str) -> Result<u16, String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // First thing: a crash (panic under `panic = "abort"`, or one inside the turn) must leave a
+    // record in the log file, otherwise the client only sees the connection disappear.
+    agentscope_extensions_acp::panic_log::install("acp_harness_agent");
     let cli = match CliArgs::parse(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(message) => {

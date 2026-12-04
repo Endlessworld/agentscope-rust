@@ -841,7 +841,7 @@ impl DurableRuntime {
     ///
     /// The durable layer delivers steer and inject the same way (one blended message at the next
     /// reasoning boundary); only the signal key and the accepted event tell them apart. See
-    /// `docs/DURABLE_MIGRATION_PLAN.md` M4-b for the difference this leaves to the host.
+    /// `docs/migrations/DURABLE_MIGRATION_PLAN.md` M4-b for the difference this leaves to the host.
     pub async fn inject(
         &self,
         thread: &ThreadKey,

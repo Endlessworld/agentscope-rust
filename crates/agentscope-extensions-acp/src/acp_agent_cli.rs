@@ -942,6 +942,7 @@ async fn run_repl(session: &mut ActiveSession<'static, Agent>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    agentscope_extensions_acp::panic_log::install("acp_agent_cli");
     agentscope_extensions_acp::mem::runtime().block_on(run())
 }
 

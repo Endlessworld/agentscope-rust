@@ -6,7 +6,7 @@
 //! relevant to a user query. This crate wraps a harness MCP client to surface
 //! that capability and integrates it with the core toolkit.
 //!
-//! See `docs/extensions/HIGRESS__GAP_TRACKER.md`.
+//! See `docs/migrations/extensions/HIGRESS__GAP_TRACKER.md`.
 
 pub mod client;
 pub mod search_result;

@@ -1,7 +1,7 @@
 //! Tencent Cloud COS storage extension for AgentScope Rust, mirroring
 //! `io.agentscope.extensions.cos`.
 //!
-//! Per `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1, this crate **does not**
+//! Per `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1, this crate **does not**
 //! invent parallel abstractions — it implements the existing core/harness traits:
 //!
 //! | This crate | Implements |

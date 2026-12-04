@@ -4,7 +4,7 @@
 //!   plus the agent-visible projection used by `JevKnowledgeTool`.
 //! * [`response`] — the pre-release screening shapes of `JevResponseMiddleware`: its quality state
 //!   builder (fully ported and pure) and its limits; the reactive middleware itself needs the core
-//!   event stream and is a documented skeleton (`docs/extensions/JUDGE__GAP_TRACKER.md` §4.2).
+//!   event stream and is a documented skeleton (`docs/migrations/extensions/JUDGE__GAP_TRACKER.md` §4.2).
 
 pub mod knowledge;
 pub mod response;

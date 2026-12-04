@@ -380,7 +380,7 @@ fn upx(profile: Profile, variant: Variant) -> Result<(), String> {
 /// and therefore not edges here.
 ///
 /// Derived from `cargo metadata`; if a crate gains an internal dependency, the
-/// new edge has to be reflected here (and in `docs/MIGRATION_0.2.0.md`).
+/// new edge has to be reflected here (and in `docs/rust/release-0.2.0/MIGRATION_0.2.0.md`).
 const PUBLISH_ORDER: &[&str] = &[
     "agentscope-core",
     "agentscope-extensions-model",

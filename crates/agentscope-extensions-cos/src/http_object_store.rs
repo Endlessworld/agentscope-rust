@@ -596,7 +596,7 @@ impl CosHttpObjectStore {
     /// with `credentials`.
     ///
     /// Used to roll over STS temporary credentials: the caller refreshes the token
-    /// and swaps it in (`docs/extensions/COS__GAP_TRACKER.md` — automatic refresh is
+    /// and swaps it in (`docs/migrations/extensions/COS__GAP_TRACKER.md` — automatic refresh is
     /// intentionally out of scope). Multipart and signature settings are inherited.
     pub fn with_credentials(&self, credentials: CosCredentials) -> Self {
         Self {

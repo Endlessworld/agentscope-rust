@@ -2,7 +2,7 @@
 //!
 //! This test does not touch the production store. It writes a 20-round session
 //! into a throwaway SQLite database using the layout proposed in
-//! `docs/DURABLE_INFORMATION_MODEL_TRACKER.md` — incremental frames, periodic
+//! `docs/rust/durable/DURABLE_INFORMATION_MODEL_TRACKER.md` — incremental frames, periodic
 //! snapshots, content-addressed blobs — and checks three claims made for that
 //! model:
 //!

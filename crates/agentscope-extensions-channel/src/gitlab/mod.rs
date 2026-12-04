@@ -10,7 +10,7 @@
 //! - [`controller::router`] — axum shell over `POST /api/channels/gitlab/:channel_id/webhook`
 //!
 //! Complete: all five GitLab classes from `io.agentscope.extensions.channel.gitlab` are ported
-//! (see `docs/extensions/CHANNEL__GAP_TRACKER.md` §3).
+//! (see `docs/migrations/extensions/CHANNEL__GAP_TRACKER.md` §3).
 
 pub mod bot_identity;
 pub mod channel;

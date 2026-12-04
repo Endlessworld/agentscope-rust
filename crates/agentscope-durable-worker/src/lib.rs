@@ -35,7 +35,7 @@
 //! steps they take per call: the local host drains the work that is already due, the edge host
 //! takes one step and leaves the rest to its next wakeup. Both stop on the same verdict
 //! ([`StepReport::more_work`]), which the worker computes — so no business branch lives in a
-//! driver (see `docs/cloud/CF_DEPLOYMENT_ARCHITECTURE.md` §18.2).
+//! driver (see `docs/rust/cloudflare-deployment/CF_DEPLOYMENT_ARCHITECTURE.md` §18.2).
 
 pub mod brain;
 pub mod driver;

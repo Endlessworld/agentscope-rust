@@ -4,7 +4,7 @@
 //! which this crate deliberately does not depend on. Everything the hooks *do* is ported here as a
 //! plain state machine: [`TraceCapture`] observes model-call message snapshots, stops on the same
 //! reasons and never retains mutable agent arguments. A host adapts its event stream onto these
-//! methods (see `docs/extensions/JUDGE__GAP_TRACKER.md` §4.2).
+//! methods (see `docs/migrations/extensions/JUDGE__GAP_TRACKER.md` §4.2).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -46,7 +46,7 @@
 //!
 //! # Reused harness/core traits
 //!
-//! Per `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1, this crate **implements** existing
+//! Per `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1, this crate **implements** existing
 //! traits rather than defining parallel ones:
 //! * [`agentscope_core::state::AgentStateStore`]
 //! * [`agentscope_harness::filesystem::remote::BaseStore`]

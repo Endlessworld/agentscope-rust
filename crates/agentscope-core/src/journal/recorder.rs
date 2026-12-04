@@ -43,6 +43,17 @@ pub const PARENT_CONTEXT_KEY: &str = "agentscope.journal.parent";
 /// for a host to give up and send another prompt into an open turn.
 const LEASE: Duration = Duration::from_secs(30);
 
+/// How many times opening a recorder waits for a writer that is still finishing.
+///
+/// A run that is cancelled, times out or unwinds releases its lease from `Drop`, asynchronously:
+/// a follow-up turn can arrive before that release lands and used to fail the whole turn with
+/// `Session already has an active writer`. A writer that is really alive keeps renewing its
+/// lease, so the wait is bounded and still ends in the same error.
+const ACQUIRE_ATTEMPTS: usize = 40;
+
+/// Delay between writer-acquisition attempts when opening a recorder.
+const ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// Lower bound for the renewal tick, so a deliberately short lease (tests) still renews.
 const MIN_RENEW_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -736,6 +747,34 @@ pub struct RecorderBaseline {
     pub resumed_turn: bool,
 }
 
+/// Acquires the execution writer lease, waiting briefly for a lease that is still finishing.
+///
+/// Opening a recorder is the one write path that had no retry, so a run that was cancelled or
+/// timed out and is releasing its lease from `Drop` (asynchronously) made the next turn fail
+/// with `Session already has an active writer`. A lease that is genuinely held stays renewed
+/// by its heartbeat; the wait below is bounded and then returns the original error.
+async fn acquire_writer(
+    log: &Arc<dyn ThreadJournal>,
+    run_id: &str,
+    lease: Duration,
+) -> crate::error::Result<Writer> {
+    let mut last: Option<crate::error::Error> = None;
+    for _ in 0..ACQUIRE_ATTEMPTS {
+        match log.acquire(run_id, lease).await {
+            Ok(writer) => return Ok(writer),
+            Err(error) => {
+                // A busy session is the expected case here; anything else is fatal.
+                if !error.to_string().contains("active writer") {
+                    return Err(error);
+                }
+                last = Some(error);
+                tokio::time::sleep(ACQUIRE_RETRY_DELAY).await;
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| journal_error("Session writer is still busy")))
+}
+
 impl InvocationRecorder {
     /// Opens a recorder for `turn_id`, allocating a fresh run id.
     pub async fn open(
@@ -906,7 +945,7 @@ impl InvocationRecorder {
             return Err(journal_error("Run and turn IDs must not be blank"));
         }
 
-        let writer = log.acquire(run_id, lease).await?;
+        let writer = acquire_writer(&log, run_id, lease).await?;
         // From here on the lease is held by an async function: if the future is dropped (a
         // cancelled run, a panic in the caller) before the recorder exists, nothing would ever
         // release it and the session stays owned for the whole lease, so the next turn fails to

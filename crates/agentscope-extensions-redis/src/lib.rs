@@ -4,7 +4,7 @@
 //! Java module `io.agentscope.extensions.redis`.
 //!
 //! This crate **implements existing harness/core traits** rather than inventing parallel
-//! abstractions (see `docs/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1):
+//! abstractions (see `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §2.1):
 //!
 //! | Component | Implemented trait / harness type |
 //! |---|---|

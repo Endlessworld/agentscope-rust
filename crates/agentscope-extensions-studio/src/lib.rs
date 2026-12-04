@@ -12,7 +12,7 @@
 //!   the OTel message-part model, pure attribute extractors and the streaming
 //!   response aggregator.
 //!
-//! ## Design notes (see `docs/extensions/STUDIO__GAP_TRACKER.md`)
+//! ## Design notes (see `docs/migrations/extensions/STUDIO__GAP_TRACKER.md`)
 //! - Java's `Hook` / `Tracer` interfaces do not exist in Rust core; the equivalents
 //!   are implemented on top of [`agentscope_core::middleware::Middleware`].
 //! - Java uses Socket.IO. Rust has no Socket.IO client in this workspace, so the
