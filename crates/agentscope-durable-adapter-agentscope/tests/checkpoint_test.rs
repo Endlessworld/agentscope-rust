@@ -337,7 +337,8 @@ async fn a_reopened_host_keeps_the_committed_iteration_budget() {
         "the pinned position is the committed one"
     );
 
-    // `max_iters` = 3 is already spent: the invocation summarizes instead of restarting at 0.
+    // `max_iters` = 3 is already spent: the invocation asks for one closing summary (#4272)
+    // instead of restarting at 0.
     let agent = agent("fresh answer", 3);
     let mut extensions = Extensions::new();
     extensions.insert(
@@ -349,8 +350,8 @@ async fn a_reopened_host_keeps_the_committed_iteration_budget() {
     assert_eq!(reply.generate_reason(), GenerateReason::MaxIterations);
     assert_eq!(
         agent.model.calls(),
-        0,
-        "a resumed budget is not reset to zero"
+        1,
+        "the resumed budget is not reset to zero: one closing summary is requested (#4272)"
     );
 }
 

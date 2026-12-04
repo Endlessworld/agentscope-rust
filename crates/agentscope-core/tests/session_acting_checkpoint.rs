@@ -1,9 +1,10 @@
 //! A settled tool batch is checkpointed before the next model step (P0-7).
 //!
-//! Before this test existed the only checkpoints around a tool call were `before_acting`
-//! and `before_model`; the settled tool results reached the journal one model round later,
-//! so a crash in between replayed every dispatch as uncertain even though the tools had
-//! already run and returned.
+//! Before this test existed the settled tool results reached the journal one model round
+//! later, so a crash in between replayed every dispatch as uncertain even though the tools had
+//! already run and returned. Prefix frames then moved the checkpoint payloads onto the byte
+//! interval, so the guarantee is carried by the tool message's own fact instead of an
+//! `after_acting` frame.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -116,48 +117,33 @@ async fn settled_tool_results_are_checkpointed_before_the_next_model_step() {
 
     let head = log.head().await.unwrap();
     let events = log.scan(0, head.seq).await.unwrap();
-    let checkpoints: Vec<(u64, String, String)> = events
+
+    // Prefix frames defer the `state/checkpoint` payload to the byte interval, so the settled
+    // batch reaches the journal as the tool message's own fact rather than an `after_acting`
+    // frame. Recovery splices the fact into the checkpointed state, which is what keeps a crash
+    // between the tool and the next model step from replaying it.
+    let (tool_result_seq, payload): (u64, serde_json::Value) = events
         .iter()
-        .filter(|event| event.event_type == "state/checkpoint")
+        .find(|event| event.event_type == "tool/result")
         .map(|event| {
             let payload: serde_json::Value = event.payload().expect("valid payload");
-            (
-                event.seq,
-                payload["reason"].as_str().unwrap_or_default().to_string(),
-                payload["stateJson"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            )
+            (event.seq, payload)
         })
-        .collect();
+        .expect("the settled tool batch must reach the journal as a tool/result fact");
+    assert!(
+        payload.to_string().contains("echoed"),
+        "the fact carries the executed result, not a placeholder: {payload}"
+    );
 
-    let (after_seq, _, after_state) = checkpoints
+    // It must land before the next model step asks the provider, not after the turn ended.
+    let next_request = events
         .iter()
-        .find(|(_, reason, _)| reason == "after_acting")
-        .expect("the settled tool batch must be checkpointed");
-    let state: AgentState = AgentState::from_json_str(after_state).unwrap();
-    let tool_message = state
-        .context
-        .iter()
-        .find(|message| {
-            message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolResult(_)))
-        })
-        .expect("the checkpoint must already contain the tool result");
-    assert_eq!(tool_message.role, agentscope_core::message::MsgRole::Tool);
-
-    // It must land before the next model step's own checkpoint, not after the turn ended.
-    if let Some((before_model, _, _)) = checkpoints
-        .iter()
-        .filter(|(_, reason, _)| reason == "before_model")
-        .max_by_key(|(seq, _, _)| *seq)
-    {
-        assert!(
-            before_model > after_seq,
-            "before_model ({before_model}) must follow after_acting ({after_seq})"
-        );
-    }
+        .filter(|event| event.event_type == "request/prepared")
+        .nth(1)
+        .expect("the next model step must prepare its request");
+    assert!(
+        tool_result_seq < next_request.seq,
+        "tool/result ({tool_result_seq}) must precede the next request ({})",
+        next_request.seq
+    );
 }

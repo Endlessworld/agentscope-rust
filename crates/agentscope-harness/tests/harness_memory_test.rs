@@ -286,7 +286,14 @@ fn prune_tool_results_preserves_metadata_state_and_usage() {
     let text = block_text(pruned);
     assert!(text.contains("chars pruned"), "expected trimmed preview");
     assert!(text.chars().count() < 1_000);
-    assert_eq!(pruned.metadata, metadata);
+    // The pruner stamps its preview with `METADATA_PRUNED` ("agentscope_pruned", #4361) so a
+    // later pass does not treat the preview as a fresh candidate and rewrite the history again.
+    let mut expected = metadata.clone();
+    expected.insert(
+        "agentscope_pruned".to_string(),
+        serde_json::Value::Bool(true),
+    );
+    assert_eq!(pruned.metadata, expected);
     assert!(pruned.is_suspended());
     assert_eq!(pruned.state, ToolResultState::Error);
     assert_eq!(pruned.id.as_deref(), Some("call-1"));
@@ -386,7 +393,11 @@ fn prune_tool_results_handles_block_without_metadata_or_state() {
     let ContentBlock::ToolResult(pruned) = &out[0].content[0] else {
         panic!("expected tool_result block");
     };
-    assert!(pruned.metadata.is_empty());
+    assert_eq!(pruned.metadata.len(), 1, "only the pruned marker is added");
+    assert_eq!(
+        pruned.metadata.get("agentscope_pruned"),
+        Some(&serde_json::Value::Bool(true))
+    );
     assert_eq!(pruned.state, ToolResultState::Running);
     assert!(block_text(pruned).contains("chars pruned"));
 }

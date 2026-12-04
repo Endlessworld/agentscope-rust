@@ -648,8 +648,8 @@ async fn the_iteration_budget_carries_across_ticks() {
     assert_eq!(outcome, TickOutcome::Settled);
     assert_eq!(
         fixture.model.calls(),
-        2,
-        "the second tick spends the second iteration, not a repeat of the first"
+        3,
+        "the second tick spends the second iteration, then asks for one closing summary (#4272)"
     );
     assert_eq!(fixture.turn().await.status, TurnStatus::Succeeded);
 }

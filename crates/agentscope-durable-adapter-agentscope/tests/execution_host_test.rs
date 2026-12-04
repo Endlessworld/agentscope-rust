@@ -264,12 +264,12 @@ async fn a_committed_iteration_position_continues_the_budget() {
     );
 
     // `max_iters` = 3 and the committed position is 3: the budget is already spent, so the
-    // invocation summarizes without a model call instead of restarting at 0.
+    // invocation asks for one closing summary (#4272) instead of restarting at 0.
     let resumed = fixture("fresh answer", 3);
     let outcome = drive(&resumed, with_host(Arc::new(host))).await;
     let reply = outcome.result.expect("reply");
     assert_eq!(reply.generate_reason(), GenerateReason::MaxIterations);
-    assert_eq!(resumed.model.calls(), 0);
+    assert_eq!(resumed.model.calls(), 1);
 
     // Control: the same agent without a position starts at 0 and does call the model.
     let fresh = fixture("fresh answer", 3);
