@@ -1180,6 +1180,9 @@ async fn run_child_turn(
     }
 
     let mut timed_out = false;
+    // Every frame names the spawned instance: two children of the same type under one parent
+    // must stay apart in the host's rendering (Java `buildSourcePath`).
+    let source = child_source_path(parent.as_deref(), agent.agent_id(), &child_session);
     // Only a streaming turn reports progress: without a sink there is nothing to refresh the
     // idle window with, so such a turn is bounded by `total` alone.
     let refreshed_by_events = sink.is_some();
@@ -1260,7 +1263,7 @@ async fn run_child_turn(
         let _ = events.send(SubagentFrame {
             parent_session: parent,
             child_session,
-            event: finished_event(&outcome, timed_out),
+            event: finished_event(&outcome, timed_out).with_source(source),
         });
     }
     outcome
@@ -1352,6 +1355,9 @@ async fn child_turn(
             let refresh = progress.cloned();
             let child = child_session.to_string();
             let parent = parent.map(str::to_string);
+            // The child's own events carry the spawned instance, not just its type
+            // (Java `buildSourcePath`).
+            let source = child_source_path(parent.as_deref(), agent.agent_id(), child_session);
             let forward = Arc::new(move |event: AgentEvent| {
                 // Every event is progress: it refreshes the turn's idle window.
                 if let Some(progress) = &refresh {
@@ -1360,7 +1366,7 @@ async fn child_turn(
                 let _ = events.send(SubagentFrame {
                     parent_session: parent.clone(),
                     child_session: child.clone(),
-                    event,
+                    event: event.with_source(source.clone()),
                 });
             });
             agent
@@ -1436,6 +1442,16 @@ fn is_unreconciled(error: &agentscope_core::Error) -> bool {
 /// `formatSpawnInfo` block (the model copies `agent_key` verbatim into `agent_send`).
 fn spawn_header(key: &str, agent_id: &str, session_id: &str) -> String {
     format!("agent_key: {key}\nagent_id: {agent_id}\nsession_id: {session_id}\nstatus: accepted")
+}
+
+/// The `source` path a child's forwarded events carry (Java `buildSourcePath`):
+/// `parentSessionId/agentId/subagentSessionId`.
+///
+/// The child's own session id is the final segment, so two instances of the same subagent type
+/// spawned by one parent stay apart. Consumers must treat `source` as one opaque grouping key:
+/// the number of segments is not a call hierarchy.
+fn child_source_path(parent: Option<&str>, agent_id: &str, child_session: &str) -> String {
+    format!("{}/{agent_id}/{child_session}", parent.unwrap_or("main"))
 }
 
 /// Builds the remote agent-protocol run spec for a remote subagent declaration, mirroring
@@ -2118,6 +2134,25 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_child_source_path_names_the_spawned_instance() {
+        // Java `buildSourcePath`: the final segment is the child's own session, so two
+        // instances of one subagent type under one parent keep distinct sources.
+        assert_eq!(
+            child_source_path(Some("sess-1"), "researcher", "sub-a"),
+            "sess-1/researcher/sub-a"
+        );
+        assert_ne!(
+            child_source_path(Some("sess-1"), "researcher", "sub-a"),
+            child_source_path(Some("sess-1"), "researcher", "sub-b")
+        );
+        // A root host that never named its session still gets a stable two-segment prefix.
+        assert_eq!(
+            child_source_path(None, "researcher", "sub-a"),
+            "main/researcher/sub-a"
+        );
+    }
+
     #[tokio::test]
     async fn a_child_turn_streams_its_events_and_closes_them_with_a_finished_marker() {
         // Without the out-of-band channel a host can only see the child's final reply: the
@@ -2150,12 +2185,24 @@ mod tests {
         // intermediate subagent, not the root the host heard from first.
         assert_eq!(first.parent_session.as_deref(), Some("sub-parent"));
         assert_eq!(first.event.event_type(), AgentEventType::TextBlockDelta);
+        // The frame's event names the spawned instance, not just its type, so two children of
+        // one type under one parent do not group together.
+        assert_eq!(
+            first.event.source(),
+            Some("sub-parent/child/sub-1"),
+            "a child event must carry its instance source"
+        );
 
         // Every turn ends with a terminal marker: a host that only saw the announcement would
         // otherwise show the child as running forever.
         let last = rx.recv().await.expect("the terminal marker");
         assert_eq!(last.child_session, "sub-1");
         assert_eq!(last.parent_session.as_deref(), Some("sub-parent"));
+        assert_eq!(
+            last.event.source(),
+            Some("sub-parent/child/sub-1"),
+            "the closing marker carries the same instance source"
+        );
         assert_eq!(last.event.event_type(), AgentEventType::Custom);
         let fields = &last.event.data().fields;
         assert_eq!(

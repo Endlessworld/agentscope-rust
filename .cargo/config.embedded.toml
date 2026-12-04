@@ -11,9 +11,9 @@
 # 必须放这里。放进 [build] rustflags 会被原样转发给 rustc，报
 # "unknown unstable option: `build-std`"。
 [unstable]
-# `panic_unwind`：embedded profile 用 unwind（见 Cargo.toml `[profile.embedded]` 的说明）。
-# 用 panic_abort 会让 std 以 abort 编译，与 profile 的 unwind 冲突。
-build-std = ["std", "panic_unwind"]
+# `panic_abort`：embedded profile 用 abort（体积优先，见 Cargo.toml `[profile.embedded]`）。
+# 与 profile 的 panic 策略必须一致，否则 std 与用户代码的 panic 策略冲突。
+build-std = ["std", "panic_abort"]
 # 注意：不要再写 build-std-features = ["panic_immediate_abort"]。
 # 新版 nightly 已将其废弃，std 里的该 feature 会直接 compile_error。
 

@@ -17,8 +17,18 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Messages endpoint appended to the base URL.
 pub const MESSAGES_ENDPOINT: &str = "/v1/messages";
 
-/// Anthropic API version header value (the SDK's pinned default).
-pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Anthropic API version header value (the adapter's pinned default).
+///
+/// Java `816f98ffe` (#4504) moved the Messages API default to `2026-10-21`;
+/// `2023-06-01` stays available as an explicit opt-out, see
+/// [`LEGACY_ANTHROPIC_VERSION`].
+pub const ANTHROPIC_VERSION: &str = "2026-10-21";
+
+/// The pre-`2026-10-21` Messages API version.
+///
+/// Requesting this value explicitly restores the legacy request shape,
+/// including the sampling knobs `temperature` / `top_p` / `top_k`.
+pub const LEGACY_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Fallback `max_tokens` when the caller does not specify one. Anthropic
 /// requires this field, so it can never be omitted.

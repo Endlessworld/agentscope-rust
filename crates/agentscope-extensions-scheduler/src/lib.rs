@@ -1,4 +1,4 @@
-﻿﻿//! agentscope-extensions-scheduler — scheduled agent execution.
+﻿//! agentscope-extensions-scheduler — scheduled agent execution.
 //!
 //! Rust port of `agentscope-extensions-scheduler` (wave C), composed of three
 //! Java submodules mapped to crate modules:

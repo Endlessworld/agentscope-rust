@@ -1204,10 +1204,22 @@ impl AcpCodingAgent {
     /// rejected. 256 KB keeps that chunking negligible even for multi-megabyte base64 payloads
     /// while still giving back ~7.75 MB of the 8 MB the SDK would reserve per direction.
     pub async fn run_stdio(self) -> agent_client_protocol::Result<()> {
-        const PIPE_CAPACITY: usize = 256 * 1024;
+        // `AGENTSCOPE_ACP_STDIO_PIPE_KB` overrides the pipe capacity (KiB, default 256). The
+        // capacity is a backpressure bound, not a message-size limit: `Unblock` fills the pipe
+        // and parks until the reader drains it, so oversized messages are chunked rather than
+        // rejected. The knob exists so a "buffer too small" hypothesis can be tested by running
+        // the same workload with 8192 (the SDK's 8 MB default) without rebuilding.
+        const DEFAULT_PIPE_CAPACITY_KB: usize = 256;
+        let capacity_kb = std::env::var("AGENTSCOPE_ACP_STDIO_PIPE_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|kb| *kb > 0)
+            .unwrap_or(DEFAULT_PIPE_CAPACITY_KB);
+        let capacity = capacity_kb.saturating_mul(1024);
+        tracing::info!(pipe_kb = capacity_kb, "stdio transport pipe capacity");
         let transport = ByteStreams::new(
-            blocking::Unblock::with_capacity(PIPE_CAPACITY, std::io::stdout()),
-            blocking::Unblock::with_capacity(PIPE_CAPACITY, std::io::stdin()),
+            blocking::Unblock::with_capacity(capacity, std::io::stdout()),
+            blocking::Unblock::with_capacity(capacity, std::io::stdin()),
         );
         self.run_with_transport(transport).await
     }

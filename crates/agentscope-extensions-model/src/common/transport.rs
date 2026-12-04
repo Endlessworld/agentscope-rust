@@ -114,9 +114,21 @@ impl HttpRequestSpec {
         self
     }
 
-    /// Adds a header to the request.
+    /// Sets a header on the request.
+    ///
+    /// Header names are case-insensitive (HTTP semantics): setting an existing
+    /// name replaces its value in place instead of appending a duplicate, so a
+    /// caller can override a provider default such as `anthropic-version`.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
+        let (name, value) = (name.into(), value.into());
+        match self
+            .headers
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+        {
+            Some((_, existing_value)) => *existing_value = value,
+            None => self.headers.push((name, value)),
+        }
         self
     }
 
@@ -603,6 +615,17 @@ mod tests {
         assert_eq!(decode_stream_line(": keep-alive"), None);
         assert_eq!(decode_stream_line(""), None);
         assert_eq!(decode_stream_line("event: message"), None);
+    }
+
+    #[test]
+    fn header_upserts_case_insensitively() {
+        let spec = HttpRequestSpec::new("https://x.test", serde_json::Value::Null)
+            .header("anthropic-version", "2026-10-21")
+            .header("Anthropic-Version", "2023-06-01");
+        assert_eq!(
+            spec.headers,
+            vec![("anthropic-version".to_string(), "2023-06-01".to_string())]
+        );
     }
 
     #[test]

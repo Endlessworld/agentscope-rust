@@ -19,7 +19,10 @@ use crate::anthropic::converter::{
     apply_cache_control, apply_extra_body_params, build_request_with_server_tools, extra_headers,
     to_multi_agent_messages, ChatFormatOptions,
 };
-use crate::anthropic::credential::{AnthropicAuthMode, DEFAULT_BASE_URL, MESSAGES_ENDPOINT};
+use crate::anthropic::credential::{
+    AnthropicAuthMode, ANTHROPIC_VERSION, DEFAULT_BASE_URL, LEGACY_ANTHROPIC_VERSION,
+    MESSAGES_ENDPOINT,
+};
 use crate::anthropic::dto::{AnthropicMessageResponse, AnthropicStreamEvent};
 use crate::anthropic::parser::{parse_message, AnthropicStreamIncrementer};
 use crate::anthropic::server_tool::AnthropicServerTool;
@@ -184,6 +187,9 @@ impl AnthropicChatModel {
     ) -> Result<HttpRequestSpec> {
         let effective = GenerateOptions::merge_options(options, &self.default_options);
         let fmt = ChatFormatOptions::from_options(&effective, self.cache_ttl.as_deref());
+        let headers = extra_headers(&[&self.default_options, options]);
+        let version = resolve_anthropic_version(&headers)?;
+        let legacy_protocol = version.eq_ignore_ascii_case(LEGACY_ANTHROPIC_VERSION);
         let mut request = build_request_with_server_tools(
             &self.model_name,
             &messages,
@@ -208,27 +214,77 @@ impl AnthropicChatModel {
         apply_cache_control(&mut request.messages, &fmt);
 
         let mut body = serde_json::to_value(&request).unwrap_or(serde_json::Value::Null);
+        // The `2026-10-21` protocol drops the sampling knobs: the Messages API no
+        // longer accepts them (Java `816f98ffe` #4504). Only the explicit legacy
+        // version keeps sending them. An `additional_body_params` entry is applied
+        // afterwards, i.e. an explicit raw wire override still wins.
+        if !legacy_protocol {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("temperature");
+                object.remove("top_p");
+                object.remove("top_k");
+            }
+        }
         apply_extra_body_params(&mut body, &[&self.default_options, options]);
 
         let mut spec = HttpRequestSpec::new(self.endpoint_url(), body)
             .streaming(stream)
             .provider("anthropic")
             .header("content-type", "application/json")
-            .header(
-                ANTHROPIC_VERSION_HEADER,
-                crate::anthropic::credential::ANTHROPIC_VERSION,
-            );
+            .header(ANTHROPIC_VERSION_HEADER, version.as_str());
         spec = match self.auth_mode {
             AnthropicAuthMode::ApiKey => spec.header("x-api-key", self.secret.clone()),
             AnthropicAuthMode::AuthToken => {
                 spec.header("authorization", format!("Bearer {}", self.secret))
             }
         };
-        for (name, value) in extra_headers(&[&self.default_options, options]) {
+        for (name, value) in headers {
+            // Already applied above in its normalised (trimmed) form.
+            if name.eq_ignore_ascii_case(ANTHROPIC_VERSION_HEADER) {
+                continue;
+            }
             spec = spec.header(name, value);
         }
         Ok(spec)
     }
+}
+
+/// Resolves the `anthropic-version` header from the layered option headers.
+///
+/// Later layers win (`options` overrides the model defaults) and the name is
+/// matched case-insensitively. A blank value is rejected before any request is
+/// sent, mirroring Java's fail-fast validation.
+fn resolve_anthropic_version(headers: &[(String, String)]) -> Result<String> {
+    let value = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(ANTHROPIC_VERSION_HEADER))
+        .map(|(_, value)| value.trim());
+    match value {
+        Some("") => Err(Error::Model(
+            "anthropic-version header must not be blank".to_string(),
+        )),
+        Some(value) => Ok(value.to_string()),
+        None => Ok(ANTHROPIC_VERSION.to_string()),
+    }
+}
+
+/// Builds a model error from an Anthropic error envelope.
+///
+/// Anthropic reports the trace id at the envelope top level (`request_id`) and
+/// may add an `error.code`; `ModelError` has no dedicated request-id slot, so it
+/// is folded into the message (Java `816f98ffe` #4504 surfaces both).
+fn anthropic_error(
+    message: String,
+    kind: String,
+    code: Option<String>,
+    request_id: Option<&str>,
+) -> Error {
+    let message = match request_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => format!("{message} (request_id={id})"),
+        None => message,
+    };
+    crate::common::error::ModelError::from_parts("anthropic", 0, message, Some(kind), code)
+        .to_core()
 }
 
 impl Model for AnthropicChatModel {
@@ -259,6 +315,14 @@ impl Model for AnthropicChatModel {
                             return;
                         }
                     };
+                    let request_id = value
+                        .get("request_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let code = value
+                        .pointer("/error/code")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     let event: AnthropicStreamEvent = match serde_json::from_value(value) {
                         Ok(event) => event,
                         Err(e) => {
@@ -267,14 +331,12 @@ impl Model for AnthropicChatModel {
                         }
                     };
                     if let Some(error) = &event.error {
-                        yield Err(crate::common::error::ModelError::from_parts(
-                            "anthropic",
-                            0,
+                        yield Err(anthropic_error(
                             error.message.clone(),
-                            Some(error.kind.clone()),
-                            None,
-                        )
-                        .to_core());
+                            error.kind.clone(),
+                            code,
+                            request_id.as_deref(),
+                        ));
                         return;
                     }
                     if let Some(chunk) = incrementer.accumulate(&event) {
@@ -286,23 +348,31 @@ impl Model for AnthropicChatModel {
                 }
             } else {
                 match self.transport.post_json(spec).await {
-                    Ok(value) => match serde_json::from_value::<AnthropicMessageResponse>(value) {
-                        Ok(response) => {
-                            if let Some(error) = &response.error {
-                                yield Err(crate::common::error::ModelError::from_parts(
-                                    "anthropic",
-                                    0,
-                                    error.message.clone(),
-                                    Some(error.kind.clone()),
-                                    None,
-                                )
-                                .to_core());
-                            } else {
-                                yield Ok(parse_message(&response));
+                    Ok(value) => {
+                        let request_id = value
+                            .get("request_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let code = value
+                            .pointer("/error/code")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        match serde_json::from_value::<AnthropicMessageResponse>(value) {
+                            Ok(response) => {
+                                if let Some(error) = &response.error {
+                                    yield Err(anthropic_error(
+                                        error.message.clone(),
+                                        error.kind.clone(),
+                                        code,
+                                        request_id.as_deref(),
+                                    ));
+                                } else {
+                                    yield Ok(parse_message(&response));
+                                }
                             }
+                            Err(e) => yield Err(Error::from(e)),
                         }
-                        Err(e) => yield Err(Error::from(e)),
-                    },
+                    }
                     Err(e) => yield Err(e),
                 }
             }
@@ -405,7 +475,7 @@ mod tests {
         assert!(spec
             .headers
             .iter()
-            .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
+            .any(|(k, v)| k.eq_ignore_ascii_case("anthropic-version") && v == "2026-10-21"));
     }
 
     #[tokio::test]
@@ -481,7 +551,12 @@ mod tests {
     async fn error_payload_surfaces_as_model_error() {
         let transport = MemoryTransport::with_response(serde_json::json!({
             "type": "error",
-            "error": { "type": "authentication_error", "message": "bad key" }
+            "error": {
+                "type": "authentication_error",
+                "message": "bad key",
+                "code": "invalid_api_key"
+            },
+            "request_id": "req_123"
         }));
         let model = model_with(transport, "claude");
         let out = collect(
@@ -498,6 +573,114 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(err.contains("bad key"), "unexpected error: {err}");
+        assert!(
+            err.contains("code=invalid_api_key"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("request_id=req_123"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn anthropic_version_headers(spec: &HttpRequestSpec) -> Vec<&str> {
+        spec.headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(ANTHROPIC_VERSION_HEADER))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn new_protocol_defaults_to_2026_10_21_and_drops_sampling() {
+        let model = AnthropicChatModel::from_api_key(
+            "claude",
+            "sk",
+            None,
+            Arc::new(MemoryTransport::default()),
+        );
+        let options = GenerateOptions {
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            top_k: Some(5),
+            ..Default::default()
+        };
+        let spec = model
+            .build_http_request(vec![Msg::user("hi")], Vec::new(), &options, false)
+            .unwrap();
+        assert_eq!(anthropic_version_headers(&spec), vec!["2026-10-21"]);
+        assert!(spec.body.get("temperature").is_none());
+        assert!(spec.body.get("top_p").is_none());
+        assert!(spec.body.get("top_k").is_none());
+    }
+
+    #[test]
+    fn legacy_version_is_opt_in_and_keeps_sampling() {
+        let model = AnthropicChatModel::from_api_key(
+            "claude",
+            "sk",
+            None,
+            Arc::new(MemoryTransport::default()),
+        );
+        let options = GenerateOptions {
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            top_k: Some(5),
+            additional_headers: [("anthropic-version".to_string(), "2023-06-01".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let spec = model
+            .build_http_request(vec![Msg::user("hi")], Vec::new(), &options, false)
+            .unwrap();
+        assert_eq!(anthropic_version_headers(&spec), vec!["2023-06-01"]);
+        assert_eq!(spec.body["temperature"], serde_json::json!(0.3));
+        assert_eq!(spec.body["top_p"], serde_json::json!(0.9));
+        assert_eq!(spec.body["top_k"], serde_json::json!(5));
+    }
+
+    #[test]
+    fn version_header_override_is_case_insensitive_and_not_duplicated() {
+        let model = AnthropicChatModel::from_api_key(
+            "claude",
+            "sk",
+            None,
+            Arc::new(MemoryTransport::default()),
+        );
+        let options = GenerateOptions {
+            additional_headers: [("Anthropic-Version".to_string(), "2023-06-01".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let spec = model
+            .build_http_request(vec![Msg::user("hi")], Vec::new(), &options, false)
+            .unwrap();
+        assert_eq!(anthropic_version_headers(&spec), vec!["2023-06-01"]);
+    }
+
+    #[test]
+    fn blank_version_header_is_rejected_before_sending() {
+        let model = AnthropicChatModel::from_api_key(
+            "claude",
+            "sk",
+            None,
+            Arc::new(MemoryTransport::default()),
+        );
+        let options = GenerateOptions {
+            additional_headers: [("anthropic-version".to_string(), "   ".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let err = model
+            .build_http_request(vec![Msg::user("hi")], Vec::new(), &options, false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("anthropic-version"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

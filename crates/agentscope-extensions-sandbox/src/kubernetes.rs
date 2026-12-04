@@ -89,6 +89,10 @@ const CAPABILITY_MAX_ATTEMPTS: u32 = 3;
 /// sub-2s read timeout tuned for short exchanges can trip on a loaded host even when the runtime
 /// is healthy; only the probe is widened — command exchanges keep the configured budget.
 const CAPABILITY_PROBE_MIN_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Fixed allowance substituted for the runtime's advertised cleanup budget when the capabilities
+/// endpoint is missing (Java `CommandExecutor.LEGACY_EXCHANGE_MARGIN`, #4028). The transport
+/// allowance is added on top, exactly like the modern budget.
+const LEGACY_EXCHANGE_MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// Exit code reported when the runtime killed the command at its deadline (Java
 /// `ExecuteResponse.TIMEOUT_EXIT_CODE` / `timeout(1)`). The harness derives "timed out" from it,
 /// so a confirmed runtime timeout must surface as a result carrying this code.
@@ -598,6 +602,27 @@ pub fn select_pod_ip(pod_ips: &[String]) -> Option<String> {
 /// the process.
 pub fn build_execute_body(command: &str, timeout_seconds: u64) -> Value {
     json!({ "command": command, "timeout_seconds": timeout_seconds })
+}
+
+/// How the runtime answered the execution-timeout capability probe (Java #4028).
+///
+/// Each variant carries the whole-exchange budget; the variant selects the request shape. `404`
+/// means the runtime predates the capabilities endpoint, so the legacy command-only protocol is
+/// used and the fixed [`LEGACY_EXCHANGE_MARGIN`] stands in for the advertised cleanup budget.
+#[derive(Debug, Clone, Copy)]
+enum ExecutionTimeoutContract {
+    /// `200` with a valid contract: send `timeout_seconds` with the modern budget.
+    Advertised(std::time::Duration),
+    /// `404`: send the legacy command-only request with the legacy budget.
+    Legacy(std::time::Duration),
+}
+
+impl ExecutionTimeoutContract {
+    fn exchange_budget(self) -> std::time::Duration {
+        match self {
+            Self::Advertised(budget) | Self::Legacy(budget) => budget,
+        }
+    }
 }
 
 /// Wraps a command so it runs inside `root` (mirrors Java `KubernetesSandbox#doExec`, which
@@ -1534,25 +1559,27 @@ impl KubernetesBackend {
         extracted
     }
 
-    /// Verifies the runtime execution-timeout contract and returns the whole-exchange budget.
+    /// Negotiates the runtime execution-timeout contract (Java #4028).
     ///
-    /// Mirrors the Java `CommandExecutor#executionRequestTimeout`: `GET /capabilities` must
-    /// advertise `execute.timeout_seconds == true`, a positive `max_timeout_seconds` and a
-    /// non-negative `cleanup_timeout_seconds`, otherwise the command is never submitted. The
-    /// budget covers queueing, execution, the runtime's cleanup allowance and one transport
-    /// attempt, and bounds response headers **and** the response body.
-    async fn execute_exchange_budget(
+    /// Mirrors the Java `CommandExecutor#executionRequestTimeout`: `GET /capabilities` returning
+    /// `200` with `execute.timeout_seconds == true`, a positive `max_timeout_seconds` and a
+    /// non-negative `cleanup_timeout_seconds` selects the modern contract. A `404` selects the
+    /// legacy command-only protocol with a fixed allowance in place of the advertised cleanup
+    /// budget; every other failure rejects the command before it is submitted. The returned
+    /// budget covers queueing, execution, the cleanup allowance and one transport attempt, and
+    /// bounds response headers **and** the response body.
+    async fn execution_timeout_contract(
         &self,
         base: &str,
         headers: &[(String, String)],
         timeout_seconds: u64,
-    ) -> SandboxResult<std::time::Duration> {
+    ) -> SandboxResult<ExecutionTimeoutContract> {
         let url = join_url(base, CAPABILITIES_ENDPOINT);
         let attempt_timeout = std::time::Duration::from_secs(self.options.read_timeout_seconds)
             .max(CAPABILITY_PROBE_MIN_ATTEMPT_TIMEOUT);
         let client = self.client.clone();
         let headers = headers.to_vec();
-        let value = with_retries(
+        let value = match with_retries(
             &RetryPolicy::kubernetes(CAPABILITY_MAX_ATTEMPTS),
             move || {
                 let client = client.clone();
@@ -1572,22 +1599,41 @@ impl KubernetesBackend {
             },
         )
         .await
-        .map_err(|e| match e.status() {
-            Some(status) => SandboxExtensionError::Runtime(
-                SandboxErrorCode::CommandExecutionError,
-                format!(
-                    "Runtime does not advertise execution timeout support; command was not \
-                     submitted. Upgrade the sandbox runtime (status={status})."
-                ),
-            ),
-            None => SandboxExtensionError::Runtime(
-                SandboxErrorCode::CommandExecutionError,
-                format!(
-                    "Cannot verify runtime execution timeout support; command was not \
-                     submitted: {e}"
-                ),
-            ),
-        })?;
+        {
+            Ok(value) => value,
+            // 404 is not transient, so the probe runs once; the runtime simply predates the
+            // capabilities endpoint and keeps running commands with the legacy request shape.
+            Err(e) if e.status() == Some(404) => {
+                tracing::warn!(
+                    "kubernetes: runtime capabilities returned 404; using the legacy execution \
+                     protocol without a guaranteed remote timeout"
+                );
+                let budget = timeout_seconds
+                    .saturating_add(LEGACY_EXCHANGE_MARGIN.as_secs())
+                    .saturating_add(self.options.read_timeout_seconds);
+                return Ok(ExecutionTimeoutContract::Legacy(
+                    std::time::Duration::from_secs(budget),
+                ));
+            }
+            Err(e) => {
+                return Err(match e.status() {
+                    Some(status) => SandboxExtensionError::Runtime(
+                        SandboxErrorCode::CommandExecutionError,
+                        format!(
+                            "Runtime does not advertise execution timeout support; command was \
+                             not submitted. Upgrade the sandbox runtime (status={status})."
+                        ),
+                    ),
+                    None => SandboxExtensionError::Runtime(
+                        SandboxErrorCode::CommandExecutionError,
+                        format!(
+                            "Cannot verify runtime execution timeout support; command was not \
+                             submitted: {e}"
+                        ),
+                    ),
+                });
+            }
+        };
 
         let execute = value.get("execute").unwrap_or(&Value::Null);
         let max = execute.get("max_timeout_seconds").and_then(Value::as_u64);
@@ -1620,7 +1666,9 @@ impl KubernetesBackend {
         let budget = timeout_seconds
             .saturating_add(cleanup)
             .saturating_add(self.options.read_timeout_seconds);
-        Ok(std::time::Duration::from_secs(budget))
+        Ok(ExecutionTimeoutContract::Advertised(
+            std::time::Duration::from_secs(budget),
+        ))
     }
 
     async fn decode_json(response: Response, url: &str) -> SandboxResult<Value> {
@@ -1830,20 +1878,27 @@ impl RemoteBackend for KubernetesBackend {
         }
         let base = self.connector_base_url(handle).await?;
         let headers = self.router_headers(handle);
-        // The runtime must advertise that it enforces `timeout_seconds` before a command is
-        // submitted, and the returned budget bounds the whole HTTP exchange (headers and body).
-        let budget = self
-            .execute_exchange_budget(&base, &headers, timeout_seconds)
+        // Negotiate the runtime contract first: a command is only submitted once the runtime either
+        // advertises `timeout_seconds` support or turns out to predate the capabilities endpoint.
+        // The returned budget bounds the whole HTTP exchange (headers and body).
+        let contract = self
+            .execution_timeout_contract(&base, &headers, timeout_seconds)
             .await?;
         let url = join_url(&base, EXECUTE_ENDPOINT);
         // A caller-supplied cwd is the workspace root: run the command inside it like Java does.
         // Internal archive/hydrate commands pass no cwd and keep their absolute paths.
-        let body = match cwd.filter(|c| !c.trim().is_empty()) {
-            Some(root) => {
-                build_execute_body(&wrap_workspace_command(root, command), timeout_seconds)
-            }
-            None => build_execute_body(command, timeout_seconds),
+        let command = match cwd.filter(|c| !c.trim().is_empty()) {
+            Some(root) => wrap_workspace_command(root, command),
+            None => command.to_string(),
         };
+        let body = match contract {
+            // Java #4028: legacy runtimes only understand `{"command": "..."}`.
+            ExecutionTimeoutContract::Legacy(_) => json!({ "command": command }),
+            ExecutionTimeoutContract::Advertised(_) => {
+                build_execute_body(&command, timeout_seconds)
+            }
+        };
+        let budget = contract.exchange_budget();
         // Command submissions are single-attempt and never follow redirects (Java
         // `SandboxConnector.commandHttpClient`): a replayed POST could start the command twice.
         // The per-request budget overrides the client-level read timeout, so a long command is
@@ -2662,15 +2717,47 @@ mod tests {
         mock.assert_async().await;
     }
 
-    /// java #3951: a runtime that does not advertise timeout support is never asked to run.
+    /// Java #4028: a runtime without a capabilities endpoint keeps running legacy command-only
+    /// requests; the 404 probe is not retried.
     #[tokio::test]
-    async fn exec_fails_closed_when_the_runtime_does_not_advertise_timeouts() {
+    async fn exec_falls_back_to_the_legacy_request_when_capabilities_is_missing() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let capabilities = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/capabilities");
+                then.status(404).body("not found");
+            })
+            .await;
+        // The exact legacy body proves `timeout_seconds` is absent: an unmatched request would
+        // surface as an unknown outcome instead of a successful run.
+        let execute = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/execute")
+                    .json_body(json!({"command": "ls"}));
+                then.status(200).json_body(json!({"exit_code": 0}));
+            })
+            .await;
+        let backend = file_api_backend(&server.base_url(), DEFAULT_WORKSPACE_ROOT);
+        let output = backend
+            .exec_in(&handle_with_pod_ip("10.0.0.5"), "ls", None, 5)
+            .await
+            .expect("legacy runtimes still run commands");
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(capabilities.hits_async().await, 1);
+        assert_eq!(execute.hits_async().await, 1);
+    }
+
+    /// Only a `404` degrades: any other capability failure still rejects before submission.
+    #[tokio::test]
+    async fn exec_fails_closed_when_the_capability_probe_fails() {
         use httpmock::prelude::*;
         let server = MockServer::start_async().await;
         server
             .mock_async(|when, then| {
                 when.method(GET).path("/capabilities");
-                then.status(404).body("not found");
+                then.status(500).body("boom");
             })
             .await;
         let execute = server

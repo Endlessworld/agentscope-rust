@@ -86,15 +86,19 @@ Windows MSVC / nightly，`acp_harness_agent.exe` 实测（同一台机器）：
 
 ## panic 策略与体积（2026-12-04 调整）
 
-`[profile.embedded]` 由 `panic = "abort"` 改为 `panic = "unwind"`：
+`[profile.embedded]` 最终保持 **`panic = "abort"`**（体积优先）；此前曾短暂改为 `unwind` 以让
+子代理 panic 可被 `catch_unwind` 捕获，之后根据实际日志（进程消失是客户端断开
+`stdio loop ended error=None`，不是 panic）改回 abort：
 
-- 原因：embedded 是 ACP 服务进程的发布产物，子代理回合跑在独立 tokio 任务上；`abort` 时任务内
-  任何 panic 都会静默终止整个进程（客户端只看到连接断开、父代理永久等待、`catch_unwind` 与
-  `panic_log` 都来不及回报）。
-- 代价：`acp_harness_agent.exe` 14,887,936 → **25,283,584** 字节（+10.4 MB，+70%）；
-  `acp_agent_cli.exe` 3,907,072 → **6,036,992** 字节。`strip="symbols"` 与
-  `-Zlocation-detail=none` 仍生效，因此 backtrace 只有地址（无函数名/行号），但 panic 消息
-  （unwrap/expect 的类型与文案）足以定位问题；需要完整栈时用 `--profile acp`（调试/release 同源）。
+- 代价：子代理任务内任何 panic 都会直接终止进程，`agent_spawn` 的 `catch_unwind` 失效；
+  父代理拿不到该子代理的错误结果。
+- 仍保留的诊断：`panic_log` 钩子在 abort 前执行，`acp-agent.log` 有 `PANIC ...` + backtrace；
+  Windows 未处理异常过滤器记录栈溢出/访问冲突（`[unhandled-exception] code=0x...`）。
+- 需要完整 unwind 语义（`catch_unwind` 生效）时用 `--profile acp`。
+- 体积：`acp_harness_agent.exe` 约 **14.9 MB**（unwind 版本为 25.3 MB，+10.4 MB）；
+  `acp_agent_cli.exe` 约 **3.9 MB**（unwind 版本 6.0 MB）。`strip="symbols"` 与
+  `-Zlocation-detail=none` 仍生效，backtrace 只有地址（无函数名/行号），panic 消息本身
+  足以定位问题。
 
 ## rustls 只保留一个加密后端
 

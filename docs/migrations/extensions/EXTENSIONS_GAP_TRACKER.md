@@ -4,7 +4,7 @@
 > **单一事实来源**：`docs/migrations/extensions/<MODULE>__GAP_TRACKER.md`。本文件与独立 tracker 冲突时**以独立 tracker 为准**，并在下次汇总时回填本文。
 > **不在本表内的模块**：`agentscope-durable*`（运行时 / 适配器 / worker / 存储）见 [`docs/migrations/extensions/DURABLE__GAP_TRACKER.md`](DURABLE__GAP_TRACKER.md)；ACP 见 [`docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`](ACP_AGENT__GAP_TRACKER.md)；core / harness 见 `CORE__GAP_TRACKER.md` / `HARNESS__GAP_TRACKER.md`。
 > **开工顺序**：本文件 → 本模块 tracker → `docs/migrations/extensions/EXTENSIONS_MIGRATION_PLAN.md`（范围/波次/并行约束）→ `docs/migrations/MIGRATION_PLAN.md` + `docs/migrations/MIGRATION_GAP_TRACKER.md`（core/harness）。
-> **结论（2026-10-31 全量对齐复核后）**：历史 22 个模块的**存量**缺口清单仍全部关闭；但本轮**逐文件复核**（Java `main` @ `1524b3191` ↔ 本仓 HEAD，覆盖 30 个 crate：22 个 extensions 模块 + core + harness + acp + 6 个 protocol 子 crate）共 **543 行带唯一编号的清单条目**（`HARNESS-15` 去重退役，原 544）：**待办 254 / 设计决定（不迁移）5 / 已完成（本轮确认已对齐）265 / 无显式状态 19 / 待裁定 0**，其中 **P0 30 条**（§3.1）。逐行核对时 `待裁定` 实为 **43 行**（汇总表原把 `ACP-03`/`ACP-04` 并入「待办」）；其中 **41 项已于 2026-10-31 全部裁定**（§3.3），另 2 行按「已修 / 重复」关闭。⇒ 结论（历史快照）：**迁移未真正完成，P0 未清零前不达生产可用**。**现行口径见 §3.1「P0 现状」：30 条 P0 已于 2026-10-31 Round 1 全部关闭（P0 清零），但 P0 清零 ≠ 生产可用，仍有 P1/P2 长尾与本轮新增 P1（MODEL-34 / SANDBOX-28）未关闭**。
+> **结论（2026-10-31 全量对齐复核后）**：历史 22 个模块的**存量**缺口清单仍全部关闭；但本轮**逐文件复核**（Java `main` @ `1524b3191` ↔ 本仓 HEAD，覆盖 30 个 crate：22 个 extensions 模块 + core + harness + acp + 6 个 protocol 子 crate）共 **543 行带唯一编号的清单条目**（`HARNESS-15` 去重退役，原 544）：**待办 254 / 设计决定（不迁移）5 / 已完成（本轮确认已对齐）265 / 无显式状态 19 / 待裁定 0**，其中 **P0 30 条**（§3.1）。逐行核对时 `待裁定` 实为 **43 行**（汇总表原把 `ACP-03`/`ACP-04` 并入「待办」）；其中 **41 项已于 2026-10-31 全部裁定**（§3.3），另 2 行按「已修 / 重复」关闭。⇒ 结论（历史快照）：**迁移未真正完成，P0 未清零前不达生产可用**。**现行口径见 §3.1「P0 现状」：30 条 P0 已于 2026-10-31 Round 1 全部关闭（P0 清零），但 P0 清零 ≠ 生产可用，仍有 P1/P2 长尾；本轮新增 P1（MODEL-34 / SANDBOX-28）已于 2026-12-04 关闭**。
 > **0.2.0 发布态（2026-11-21）**：workspace 已到 **40 个 crate + 1 个 `xtask`**（1 门面 + 1 过程宏 + 2 骨架 + 10 个 durable 运行时 + 26 个 extensions），MSRV 1.89。`agentscope-extensions-controlplane`（#14 / #22）已按 0.2.0 的 **D6** 决策从 workspace **删除**，下表该两行仅作历史追溯；`agentscope-extensions-acp` 已升级到 `agent-client-protocol` **5.6.0**（schema **1.22.0**，`-http` 5.6.0）并落地 durable / native（v1/v2）双驱动，现行状态见 [`docs/migrations/extensions/ACP_AGENT__GAP_TRACKER.md`](ACP_AGENT__GAP_TRACKER.md)（2026-12-04 复核：`Cargo.lock` 实测 5.6.0 / 1.22.0；原记 5.0.0 / 1.15.1 为 0.2.0 时点口径）。下文 §1 的测试数与统计是 **2026-10-31 快照**，未随 0.2.0 重跑；新批次以各模块 tracker 为准。
 > **2026-12-04 模块 tracker 静态复核（未跑 cargo，三组并行）**：25 份 `*__GAP_TRACKER.md` 已按代码逐模块核对，结论以各模块 tracker 为准（本表 §1 的测试数仍是 2026-10-31 实测口径，未重跑）。要点：①`CONTROLPLANE` 的 crate 已于 2026-11-14 随 `ea4b1cc` 删除（对齐 Java `a4306d63d`），`CONTROLPLANE__GAP_TRACKER.md` 转为只读归档、`CP-*` 一律不适用；`AISTIO__GAP_TRACKER.md` 同步改为「模块已下线」；②各模块 §1 的规模/用例数改为「静态计数（2026-12-04）」并保留旧实测值作参照；③Java 源码路径统一为 `D:\IdeaProjects\agentscope-java`；④本轮新增/改判的缺口：MODEL-34（anthropic `ANTHROPIC_VERSION` 仍 `2023-06-01`，Java 已 `2026-10-21`）、SANDBOX-28（Java `ca2d6378f` capabilities 404 回退 legacy command-only，Rust 仍 fail-closed）、DURABLE-13（Durable→AG-UI 适配器缺）、DURABLE-14（`durable/protocol` 契约向量缺）、CORE-14 改判「进行中」（`agentscope-macros` 已存在但未接线）；前一轮新增但汇总漏登记、本轮补录：RAG-23（`ReaderUtils.generateDocId` 算法宽度仅 MD5/SHA-256，P2 待办）、PROTO-A2A-15（Java `StreamTrackingHttpClient` 无对应类型，判设计决定不迁移）；⑤压缩相关一律「设计决定（不迁移）」（Rust 已自研重写，见根 `AGENTS.md`）。
 > **本轮续（2026-12-04）三组并行复核成果（未跑 cargo，逐文件静态核对；结论以各独立 tracker 为准）**：在上条基础上，A/B/C 三组对其余 20 份 tracker 做第二轮复核，全部已按真实代码更新；新增/改判缺口统一登记：
@@ -12,6 +12,7 @@
 > - **B 组（存储杂项 + 非存储）**：`SCHED-25`（P2，Java `5154934f1` #4532 Quartz 找不到 scheduler/task 由静默 return 改为 `JobExecutionException` 可观测失败，Rust 仅 `tracing::error!`），状态「已完成」；COS/OSS/SKILLS/STUDIO/TRAINING/NACOS/HIGRESS 无新缺口，TRAINING 旧 Java 路径已更正为 `D:\IdeaProjects\agentscope-java`，NACOS-B02 仍因缺环境阻塞（非代码缺口）。
 > - **C 组（core/harness/acp）**：`HARNESS-33`（P1，子代理事件 `source` 缺实例判别段 + 事件回灌生产链路未接线）、`HARNESS-44`（P2，压缩阈值窗口只在 `build()` 算一次、不随 per-call 选模 `RuntimeContext.model_id` 重算）、`HARNESS-45`（P2，skill curator 悬空引用 `D10`，已给 Rust 落点）、`ACP2-13`（P1，能力-方法契约表驱动测试缺）；`CORE-14` 改判「进行中」复核确认（`agentscope-macros` 已落盘未接线）；`JUDGE-X11`（Java `5a7e8e533` `JevClient.endpointPath`，Rust 已对齐，已完成）；CONTROLPLANE/AISTIO 归档表述修正。
 > - **汇总表 §1 状态列同步**：MODEL / SANDBOX / MONGODB 由「已完成」改「进行中」（各有未关闭 P1）；§1.1 的 2026-10-31 数字仍为历史快照，现行数见各 tracker §1。
+> - **2026-12-04 关闭进展**：`MODEL-34`（anthropic 版本头默认 `2026-10-21` / 显式退回 `2023-06-01` / 空白拒绝 / 大小写不敏感覆盖 / 非 legacy 移除采样字段 / 错误带 `code=`+`request_id=`）、`SANDBOX-28`（capabilities `404` → legacy command-only 请求）、`MONGO-23`（trait `delete_key` 覆写，`dyn` 路径可用）均已落地，三者 §1 状态回到「已完成」；`HARNESS-33` 本地段（事件 `source` 补 `subagentSessionId` 实例段）已落地、远程 `.../taskId` 段仍阻塞于「远程子代理无事件流传输」；`ACP2-13`（能力-方法契约表驱动测试）同日新增 `tests/acp_v2_contract_test.rs` 关闭。
 > **历史**：裁剪前的完整历史快照存档于 [`history/EXTENSIONS_MIGRATION_HISTORY.md`](./history/EXTENSIONS_MIGRATION_HISTORY.md)（只读，仅供追溯）。
 
 ## 0. 如何阅读本文件
@@ -28,15 +29,15 @@
 
 | # | 波次 | 模块 | crate | 状态 | 测试数（实测） | 独立 tracker |
 |---|---|---|---|---|---|---|
-| 1 | A | MODEL | `agentscope-extensions-model` | `进行中`（新增 P1：MODEL-34） | 419（另 5 集成） | [MODEL](./MODEL__GAP_TRACKER.md) |
+| 1 | A | MODEL | `agentscope-extensions-model` | `已完成`（2026-12-04 MODEL-34 关闭，P1/P2 清零） | 419（另 5 集成） | [MODEL](./MODEL__GAP_TRACKER.md) |
 | 2 | A | PROTOCOL | `agentscope-extensions-protocol`（facade + 5 子 crate） | `已完成` | 384（62 / 63 / 29 / 195 / 35） | [PROTOCOL](./PROTOCOL__GAP_TRACKER.md) |
 | 3 | A | RAG | `agentscope-extensions-rag` | `已完成` | 469 | [RAG](./RAG__GAP_TRACKER.md) |
-| 4 | A | SANDBOX | `agentscope-extensions-sandbox` | `进行中`（新增 P1：SANDBOX-28；P2 阻塞：SANDBOX-12） | 227（另 1） | [SANDBOX](./SANDBOX__GAP_TRACKER.md) |
+| 4 | A | SANDBOX | `agentscope-extensions-sandbox` | `已完成`（2026-12-04 SANDBOX-28 关闭）；仅 SANDBOX-12 阻塞于 harness `WorkspaceSpec` 无 bind-mount 入口 | 227（另 1） | [SANDBOX](./SANDBOX__GAP_TRACKER.md) |
 | 5 | A | CHANNEL | `agentscope-extensions-channel` | `已完成` | 405 | [CHANNEL](./CHANNEL__GAP_TRACKER.md)（历史：[CHANNEL__MIGRATION_HISTORY](./history/CHANNEL__MIGRATION_HISTORY.md)） |
 | 6 | A | MEM | `agentscope-extensions-mem` | `已完成` | 121（另 3 env 门控） | [MEM](./MEM__GAP_TRACKER.md) |
 | 7 | B | JDBC | `agentscope-extensions-jdbc` | `已完成` | 217（+1 doc；另 env 门控 13） | [JDBC](./JDBC__GAP_TRACKER.md) |
 | 8 | B | REDIS | `agentscope-extensions-redis` | `已完成` | 162 lib + 6 单机 live + 2 集群 live（+2 doc） | [REDIS](./REDIS__GAP_TRACKER.md) |
-| 9 | B | MONGODB | `agentscope-extensions-mongodb` | `进行中`（新增 P1：MONGO-23） | 99 lib + 5 live（真驱动）+ 2（另 1 doc） | [MONGODB](./MONGODB__GAP_TRACKER.md) |
+| 9 | B | MONGODB | `agentscope-extensions-mongodb` | `已完成`（2026-12-04 MONGO-23 关闭，P1/P2 清零） | 99 lib + 5 live（真驱动）+ 2（另 1 doc） | [MONGODB](./MONGODB__GAP_TRACKER.md) |
 | 10 | B | MYSQL | `agentscope-extensions-mysql` | `已完成` | 108 默认 / 109 + 5（`--features mysql_async`） | [MYSQL](./MYSQL__GAP_TRACKER.md) |
 | 11 | B | POSTGRESQL | `agentscope-extensions-postgresql` | `已完成` | 127（含 `--features postgres-driver`；tracker 上次记 123 @10-30） | [POSTGRESQL](./POSTGRESQL__GAP_TRACKER.md) |
 | 12 | B | COS | `agentscope-extensions-cos` | `已完成` | 105（+3 `no_run` doc） | [COS](./COS__GAP_TRACKER.md) |

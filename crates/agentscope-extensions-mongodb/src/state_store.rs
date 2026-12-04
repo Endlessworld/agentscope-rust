@@ -617,6 +617,25 @@ impl AgentStateStore for MongodbAgentStateStore {
         let _ = self.client.delete_one(&self.collection, &filter).await;
     }
 
+    /// Per-key delete over the trait path (`Arc<dyn AgentStateStore>`).
+    ///
+    /// The core default refuses this operation, so a backend that can honour it must
+    /// override it — Java `MongoAgentStateStore.delete(userId, sessionId, key)` does
+    /// (MONGO-23). The error channel stays visible: a rejected key is reported instead
+    /// of being logged away.
+    async fn delete_key(
+        &self,
+        user_id: Option<&str>,
+        session_id: &str,
+        key: &str,
+    ) -> agentscope_core::error::Result<()> {
+        MongodbAgentStateStore::delete_key(self, user_id, session_id, key)
+            .await
+            .map_err(|e| {
+                agentscope_core::error::Error::Other(format!("MongoDB per-key delete failed: {e}"))
+            })
+    }
+
     async fn list_session_ids(&self, user_id: Option<&str>) -> Vec<String> {
         let filter = FindFilter::eq(FIELD_USER_ID, json!(normalize_user(user_id)));
         match self
@@ -1122,6 +1141,67 @@ mod tests {
         let s = store();
         assert!(s.delete_key(Some("u"), "sess", "bad.key").await.is_err());
         assert!(s.delete_key(Some("u"), "sess", "").await.is_err());
+    }
+
+    /// MONGO-23: reached through `Arc<dyn AgentStateStore>`, a per-key delete must hit
+    /// the backend instead of the core default ("does not support per-key delete").
+    #[tokio::test]
+    async fn dyn_agent_state_store_delete_key_unsets_value_version_and_hash() {
+        let raw = Arc::new(InMemoryMongoClient::new());
+        let store = MongodbAgentStateStore::with_defaults(raw.clone());
+        let s: Arc<dyn AgentStateStore> = Arc::new(store);
+
+        s.save(Some("u"), "sess", "value_key", json!(1)).await;
+        s.save_list(Some("u"), "sess", "list_key", &[json!(1), json!(2)])
+            .await;
+
+        s.delete_key(Some("u"), "sess", "value_key")
+            .await
+            .expect("the trait path must delete a single key");
+        assert_eq!(s.get(Some("u"), "sess", "value_key").await, None);
+        // Re-creating from version 0 proves the CAS counter went away with the value.
+        assert_eq!(
+            s.get_versioned(Some("u"), "sess", "value_key")
+                .await
+                .version,
+            0
+        );
+        assert_eq!(
+            s.save_if_version(Some("u"), "sess", "value_key", json!(9), 0)
+                .await,
+            1
+        );
+
+        // `$unset` covers all three sub-documents, not just `states`.
+        s.delete_key(Some("u"), "sess", "list_key").await.unwrap();
+        let doc = raw
+            .find_one(
+                crate::constants::SESSIONS_COLLECTION,
+                &slot_filter(Some("u"), "sess"),
+            )
+            .await
+            .unwrap()
+            .expect("session document");
+        assert!(doc.get("states").and_then(|v| v.get("list_key")).is_none());
+        assert!(doc
+            .get("versions")
+            .and_then(|v| v.get("list_key"))
+            .is_none());
+        assert!(doc.get("hashes").and_then(|v| v.get("list_key")).is_none());
+        assert!(s.get_list(Some("u"), "sess", "list_key").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dyn_agent_state_store_delete_key_reports_an_invalid_key() {
+        let s: Arc<dyn AgentStateStore> = Arc::new(store());
+        let err = s
+            .delete_key(Some("u"), "sess", "bad.key")
+            .await
+            .expect_err("an invalid key must be rejected");
+        assert!(
+            err.to_string().contains("MongoDB per-key delete failed"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]

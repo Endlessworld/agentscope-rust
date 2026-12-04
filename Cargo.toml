@@ -181,15 +181,16 @@ inherits = "release"
 opt-level = "z"        # 已定：体积优先
 lto = true            # 启用链接时优化，跨 crate 消除死代码
 codegen-units = 1
-# panic 策略：unwind，而不是 abort。
+# panic 策略：abort（体积优先）。
 #
-# `embedded` 是 ACP 服务进程的发布产物，而 ACP 把每个子代理回合都跑在独立的 tokio 任务上：
-# `panic = "abort"` 时任务里任何 panic（unwrap/expect、模型或 serde 解析失败）都会直接终止
-# 整个进程——客户端只看到连接断开、父代理永久等待，`coding_agent` 的 catch_unwind 与
-# panic_log 钩子都来不及回报（曾在子代理运行中出现过这种静默消失）。unwind 让 `agent_spawn`
-# 的 catch_unwind 把 panic 变成该子代理的 error 结果，panic hook 也能落下 backtrace。
-# 代价：std 走 panic_unwind，产物略增（体积换可诊断性）。
-panic = "unwind"
+# 代价：子代理回合跑在独立 tokio 任务上，任务内任何 panic（unwrap/expect、模型或 serde
+# 解析失败）都会直接终止整个进程——父代理拿不到该子代理的错误结果，`agent_spawn` 里的
+# `catch_unwind` 也不再生效（abort 策略下它捕获不到）。
+#
+# 诊断能力仍然保留：`panic_log` 钩子在 abort 前执行，`acp-agent.log` 会留下 `PANIC ...`
+# 与 backtrace；栈溢出/访问冲突由 Windows 未处理异常过滤器记 `[unhandled-exception]`。
+# 需要「panic 只影响单个子代理」或完整 unwind 语义时，用 `--profile acp`（panic = unwind）。
+panic = "abort"
 strip = "symbols"
 debug = false     # 关键：不生成调试信息
 

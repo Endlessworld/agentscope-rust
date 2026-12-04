@@ -733,11 +733,14 @@ pub fn to_tool_choice(
 }
 
 /// Merges extra headers declared on [`GenerateOptions`] into the request spec.
+///
+/// Header names compare case-insensitively (HTTP semantics), so a later option
+/// set can override a provider default such as `anthropic-version`.
 pub fn extra_headers(options: &[&GenerateOptions]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for opts in options {
         for (name, value) in &opts.additional_headers {
-            out.retain(|(n, _)| n != name);
+            out.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
             out.push((name.clone(), value.clone()));
         }
     }
@@ -2070,6 +2073,27 @@ mod tests {
         };
         let headers = extra_headers(&[&a, &b]);
         assert_eq!(headers, vec![("x-a".to_string(), "2".to_string())]);
+    }
+
+    #[test]
+    fn extra_headers_deduplicate_case_insensitively() {
+        let a = GenerateOptions {
+            additional_headers: [("anthropic-version".to_string(), "2026-10-21".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let b = GenerateOptions {
+            additional_headers: [("Anthropic-Version".to_string(), "2023-06-01".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let headers = extra_headers(&[&a, &b]);
+        assert_eq!(
+            headers,
+            vec![("Anthropic-Version".to_string(), "2023-06-01".to_string())]
+        );
     }
 
     // ── Server tools ───────────────────────────────────────────────────────
