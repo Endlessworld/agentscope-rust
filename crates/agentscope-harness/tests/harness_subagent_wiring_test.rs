@@ -324,6 +324,102 @@ async fn workspace_subagents_md_folder_is_scanned_and_spawnable() {
     assert!(detail.contains("child reply"), "out: {detail}");
 }
 
+/// A model whose single response carries reasoning and text together.
+struct ThinkingModel;
+
+#[async_trait::async_trait]
+impl Model for ThinkingModel {
+    fn stream(
+        &self,
+        _messages: Vec<Msg>,
+        _tools: Vec<ToolSchema>,
+        _options: GenerateOptions,
+    ) -> futures::stream::BoxStream<'_, agentscope_core::error::Result<ChatResponse>> {
+        Box::pin(futures::stream::once(async move {
+            Ok(ChatResponse::builder()
+                .content(vec![
+                    CoreBlock::Thinking(agentscope_core::message::ThinkingBlock::new(
+                        " regenerate. But",
+                    )),
+                    CoreBlock::Text(TextBlock::new("done")),
+                ])
+                .build())
+        }))
+    }
+
+    fn model_name(&self) -> &str {
+        "thinking"
+    }
+}
+
+#[tokio::test]
+async fn a_child_thinking_delta_reaches_the_sink_exactly_once() {
+    // A host renders the child's reasoning out of these frames; forwarding one delta twice
+    // makes the client show the same thought chunk twice.
+    let dir = temp_dir("thinking-delta");
+    let (events, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    let agent = HarnessAgent::builder()
+        .name("main")
+        .model(Arc::new(ThinkingModel))
+        .cwd(dir.to_path_buf())
+        .workspace(dir.join("ws"))
+        .max_iters(2)
+        .subagent(SubagentDeclaration::new("worker", "does work", "You work."))
+        .subagent_events(events)
+        .build();
+    let ctx = ToolExecutionContext {
+        runtime: serde_json::Map::from_iter([(
+            "sessionId".to_string(),
+            serde_json::Value::String("sess-1".to_string()),
+        )]),
+        ..Default::default()
+    };
+    let started = agent
+        .toolkit()
+        .get_tool("agent_spawn")
+        .expect("agent_spawn registered")
+        .call(
+            args(&[
+                ("agent", serde_json::json!("worker")),
+                ("prompt", serde_json::json!("go")),
+            ]),
+            ctx.clone(),
+        )
+        .await
+        .expect("spawn ok")
+        .text_content();
+    let task_id = task_id_of(&started);
+    let detail = agent
+        .toolkit()
+        .get_tool("task_output")
+        .expect("task_output registered")
+        .call(
+            args(&[
+                ("task_id", serde_json::json!(task_id)),
+                ("block", serde_json::json!(true)),
+                ("timeout", serde_json::json!(5000)),
+            ]),
+            ctx,
+        )
+        .await
+        .expect("task_output ok")
+        .text_content();
+    assert!(detail.contains("status: Completed"), "out: {detail}");
+
+    let mut thoughts = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        if frame.event.event_type() == agentscope_core::event::AgentEventType::ThinkingBlockDelta {
+            thoughts.push(
+                frame.event.data().fields["delta"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+    }
+    assert_eq!(thoughts, vec![" regenerate. But".to_string()]);
+}
+
 #[tokio::test]
 async fn declared_model_override_uses_the_resolver() {
     let dir = temp_dir("model");

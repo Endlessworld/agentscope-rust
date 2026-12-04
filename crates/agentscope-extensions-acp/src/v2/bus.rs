@@ -69,10 +69,24 @@ pub(crate) fn publish_routed(key: &str, frame: Frame) {
 pub(crate) fn attach(session_id: v2::SessionId, cx: ConnectionTo<Client>) {
     let mut rx = {
         let mut registry = lock();
-        registry
+        let sender = registry
             .entry(session_id.0.to_string())
-            .or_insert_with(|| broadcast::channel(CAPACITY).0)
-            .subscribe()
+            .or_insert_with(|| broadcast::channel(CAPACITY).0);
+        // Attaching the same session twice (a client that sends `session/new` and then
+        // `session/resume` on one connection) makes every frame go out twice: the duplicate is
+        // invisible here but shows up as adjacent, identical `session/update` notifications.
+        // There is no connection identity on `ConnectionTo<Client>`, so this cannot be rejected —
+        // it is reported instead, so a client bug is visible in the log rather than on screen.
+        let subscribers = sender.receiver_count();
+        if subscribers > 0 {
+            tracing::warn!(
+                session = %session_id.0,
+                subscribers = subscribers + 1,
+                "v2 session bus: session already has an attached connection; every update will be \
+                 sent more than once"
+            );
+        }
+        sender.subscribe()
     };
     tracing::debug!(session = %session_id.0, "v2 session bus: connection attached");
     let task_cx = cx.clone();
