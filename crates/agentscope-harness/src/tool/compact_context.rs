@@ -1,3 +1,10 @@
+//! `compact_context` — **retired** (kept for reference).
+//!
+//! The harness no longer registers this tool: a request that carries no hand-over record has
+//! nothing to put in place of the discarded history, so compaction moved to
+//! [`compact_conversation`](super::compact_conversation) plus
+//! [`ContextPressureMiddleware`](crate::agent::middleware::ContextPressureMiddleware).
+//!
 //! `compact_context` — the model's way to ask for a conversation compaction.
 //!
 //! The tool does **not** rewrite the history itself. A tool runs in the middle of the

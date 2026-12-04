@@ -47,11 +47,12 @@ use super::memory::{
 };
 use super::middleware::{
     AgentTraceMiddleware, AsyncToolMiddleware, AtPathExpansionMiddleware,
-    ConversationCompactionMiddleware, DynamicSubagentsMiddleware, GracefulShutdownMiddleware,
+    ContextPressureMiddleware, DynamicSubagentsMiddleware, GracefulShutdownMiddleware,
     HarnessSkillMiddleware, InboxMiddleware, MemoryFlushMiddleware, MemoryMaintenanceMiddleware,
-    PlanModeConfig, PlanModeMiddleware, SandboxLifecycleMiddleware, SkillCuratorMiddleware,
-    SkillUsageMiddleware, StateCheckpointMiddleware, SubagentsMiddleware, TeamsMiddleware,
-    ToolCallPairSanitizerMiddleware, ToolResultEvictionMiddleware, WorkspaceContextMiddleware,
+    PlanModeConfig, PlanModeMiddleware, SandboxLifecycleMiddleware, SharedContextPressure,
+    SkillCuratorMiddleware, SkillUsageMiddleware, StateCheckpointMiddleware, SubagentsMiddleware,
+    TeamsMiddleware, ToolCallPairSanitizerMiddleware, ToolResultEvictionMiddleware,
+    WorkspaceContextMiddleware,
 };
 use super::sandbox::{SandboxContext, SandboxManager};
 use super::session::WorkspaceThreadJournalStore;
@@ -75,7 +76,7 @@ use super::workspace::{
     PlanModeManager, WorkspaceIndex, WorkspaceManager, WorkspacePathNormalizer,
 };
 use crate::tool::{
-    AgentListTool, AgentSendTool, AgentSpawnTool, ArtifactDeliveryTool, CompactContextTool,
+    AgentListTool, AgentSendTool, AgentSpawnTool, ArtifactDeliveryTool, CompactConversationTool,
     FilesystemTool, MemoryGetTool, MemorySaveTool, MemorySearchTool, PlanModeHandle,
     SessionSearchTool, ShellExecuteTool, SubagentEventSink, SubagentExposureSink, TeamTool,
     WebFetchTool, WebSearchTool,
@@ -125,9 +126,12 @@ pub struct HarnessAgent {
     plan_mode_manager: Option<Arc<PlanModeManager>>,
     /// The memory configuration used for the flush/consolidation pipeline.
     memory_config: MemoryConfig,
-    /// Handle a prompt shortcut or the `compact_context` tool sets to request an
-    /// out-of-band compaction (`None` when compaction is disabled).
+    /// Set by a host prompt shortcut such as `/compact` to request an out-of-band
+    /// compaction (`None` when compaction is disabled).
     compaction_request: Option<Arc<AtomicBool>>,
+    /// Handle to the in-dialogue compaction middleware, so a host shortcut can queue the same
+    /// reminder the budget threshold produces (`request_in_dialogue_compaction`).
+    in_dialogue_compaction: Option<Arc<ContextPressureMiddleware>>,
     /// Compactor and config kept so a host can compact without starting a turn.
     compaction: Option<(Arc<ConversationCompactor>, CompactionConfig)>,
     /// The path normalizer used by filesystem tools (workspace-relative projection).
@@ -318,11 +322,13 @@ impl HarnessAgent {
         self.compaction.is_some()
     }
 
-    /// Requests a compaction before the next request, bypassing the token trigger.
+    /// Requests a compaction before the next request.
     ///
-    /// The `compact_context` tool sets the same flag from inside a turn; a host sets it for
-    /// a prompt-level shortcut such as `/compact`. Returns `false` when compaction is
-    /// disabled, in which case the request would never be honoured.
+    /// The retired `compact_context` tool used to set this flag from inside a turn; only a
+    /// host prompt shortcut such as `/compact` sets it today. The retired
+    /// `ConversationCompactionMiddleware` is what honours it, so an agent built without that
+    /// middleware accepts the request and never acts on it. Returns `false` when compaction
+    /// is disabled.
     pub fn request_compaction(&self) -> bool {
         match &self.compaction_request {
             Some(request) => {
@@ -333,13 +339,34 @@ impl HarnessAgent {
         }
     }
 
+    /// Whether this agent can compact in-dialogue (the middleware is wired).
+    pub fn can_compact_in_dialogue(&self) -> bool {
+        self.in_dialogue_compaction.is_some()
+    }
+
+    /// Queues the in-dialogue compaction reminder for the next model request.
+    ///
+    /// This is the host shortcut path (`/compact`). The model writes its hand-over record and
+    /// calls `compact_conversation` on its next turn, so the host gets exactly the compaction
+    /// the budget threshold produces: no second model call and no immediate history rewrite.
+    /// Returns `false` when compaction is disabled or a reminder is already queued.
+    pub fn request_in_dialogue_compaction(&self) -> bool {
+        self.in_dialogue_compaction
+            .as_ref()
+            .is_some_and(|middleware| middleware.request())
+    }
+
     /// Compacts the live conversation immediately, without starting a turn.
     ///
-    /// This is the host shortcut path (`/compact`): the summarizer runs right away and the
-    /// caller learns the quantified outcome, instead of paying a model turn just to have the
-    /// middleware do the same work one step later. `Ok(None)` means compaction is disabled
-    /// or the conversation is empty. A returned outcome whose `after_msg_count` equals
-    /// `before_msg_count` means nothing could be compacted (the history fits the tail).
+    /// **Retired**: the host shortcut (`/compact`) now goes through
+    /// [`HarnessAgent::request_in_dialogue_compaction`], which queues the same reminder the
+    /// budget threshold produces and lets the model write its own hand-over record. This entry
+    /// point still runs the summarize-and-replace pass for hosts that call it explicitly, so it
+    /// is kept for reference; the default path never reaches it.
+    ///
+    /// `Ok(None)` means compaction is disabled or the conversation is empty. A returned outcome
+    /// whose `after_msg_count` equals `before_msg_count` means nothing could be compacted (the
+    /// history fits the tail).
     pub async fn compact_now(&self) -> agentscope_core::error::Result<Option<CompactedHistory>> {
         let (Some((compactor, config)), Some(agent)) = (&self.compaction, &self.agent) else {
             return Ok(None);
@@ -2767,30 +2794,41 @@ impl HarnessAgentBuilder {
             maintenance.sessions_only()
         }));
 
-        // ---- Conversation compaction ----
-        // Java `CompactionMiddleware` performs the real summarize-and-replace pass.
-        // `disable_compaction()` must gate this path, not a prompt marker.
+        // ---- Conversation compaction (in-dialogue) ----
+        // The model writes its own hand-over record and calls `compact_conversation`; the
+        // middleware rebuilds the history from that record. No second model call is involved,
+        // and the fixed prefix stays byte-identical so the provider cache survives.
         //
-        // The same compactor is handed to the context compiler as the budget-overflow
-        // fallback: if a request still exceeds the model budget (a long tool loop, a
-        // threshold drift, a model switch), the request is compacted and retried
-        // instead of surfacing a hard error.
-        let mut overflow_compaction: Option<(Arc<ConversationCompactor>, CompactionConfig)> = None;
-        let mut compaction_request: Option<Arc<AtomicBool>> = None;
+        // Retired in place: `ConversationCompactionMiddleware` and the compactor's
+        // summarize-and-replace pass are kept for hosts that call `HarnessAgent::compaction()`
+        // explicitly, but are no longer wired into the agent. `disable_compaction()` gates the
+        // new path too.
         let mut compaction: Option<(Arc<ConversationCompactor>, CompactionConfig)> = None;
+        let mut pressure_config: Option<CompactionConfig> = None;
         if let Some((compactor, cfg)) = compaction_pieces {
-            let compaction_middleware = ConversationCompactionMiddleware::new(
-                Arc::clone(&compactor),
-                cfg.clone(),
-                name.clone(),
-            );
-            // The tool (and a host shortcut) request a compaction through this handle;
-            // the middleware performs it on the next step so the journal and the
-            // pending TOOL results stay consistent.
-            compaction_request = Some(compaction_middleware.request_handle());
-            middleware.add(Box::new(compaction_middleware));
             compaction = Some((Arc::clone(&compactor), cfg.clone()));
-            overflow_compaction = Some((compactor, cfg));
+            pressure_config = Some(cfg);
+        }
+        // The tool is only registered for an agent that configured compaction: without a
+        // trigger the model would be offered a tool that never has a reason to be called.
+        let in_dialogue_compaction = pressure_config.is_some();
+        let mut pressure_handle: Option<Arc<ContextPressureMiddleware>> = None;
+        if let Some(cfg) = pressure_config {
+            let window = self
+                .model
+                .as_ref()
+                .map(|model| {
+                    crate::agent::context::LearnedContextWindows::global()
+                        .effective_window(model.as_ref())
+                })
+                .unwrap_or(0);
+            let pressure = Arc::new(ContextPressureMiddleware::new(
+                &cfg,
+                window,
+                agent_id.clone(),
+            ));
+            middleware.add(Box::new(SharedContextPressure(Arc::clone(&pressure))));
+            pressure_handle = Some(pressure);
         }
 
         // ---- Tool-result eviction ----
@@ -3137,11 +3175,13 @@ impl HarnessAgentBuilder {
             ToolFilter::apply(&toolkit, config);
         }
 
-        // ---- Out-of-band compaction (`compact_context`) ----
-        // Registered after governance so a `tools.json` allow list cannot make the model's
-        // compaction request unanswerable.
-        if let Some(request) = &compaction_request {
-            toolkit.register_tool(Arc::new(CompactContextTool::new(Arc::clone(request))));
+        // ---- In-dialogue compaction (`compact_conversation`) ----
+        // Registered after governance so a `tools.json` allow list cannot hide the only way
+        // the model has to shrink its own context. The retired `compact_context` tool is no
+        // longer registered: its request carried no hand-over record, so nothing could replace
+        // the discarded history.
+        if in_dialogue_compaction {
+            toolkit.register_tool(Arc::new(CompactConversationTool));
         }
 
         // ---- Meta tool (reset_equipped_tools) ----
@@ -3418,11 +3458,12 @@ impl HarnessAgentBuilder {
         // registration is the innermost model-call middleware. It validates and budgets the final
         // request, after every other rewrite has been applied.
         if let Some(pipeline) = context_pipeline {
-            let mut context_middleware = crate::agent::context::ContextMiddleware::new(pipeline);
-            if let Some((compactor, config)) = overflow_compaction {
-                context_middleware = context_middleware.with_overflow_compaction(compactor, config);
-            }
-            middleware.add(Box::new(context_middleware));
+            // No overflow-compaction fallback is wired any more: the request compiler no
+            // longer judges a preset window, and an over-window conversation is reduced by
+            // the model itself through `compact_conversation`.
+            middleware.add(Box::new(crate::agent::context::ContextMiddleware::new(
+                pipeline,
+            )));
         }
 
         // Initial state: pin a stable session/user id so restart-resume can
@@ -3584,8 +3625,11 @@ impl HarnessAgentBuilder {
             workspace_manager: Some(workspace_manager),
             plan_mode_manager,
             memory_config,
-            compaction_request,
+            // The out-of-band request handle is retired with `compact_context`; the field stays
+            // so hosts that still read it keep compiling.
+            compaction_request: None,
             compaction,
+            in_dialogue_compaction: pressure_handle,
             path_normalizer,
             skill_repositories: ordered_skill_repos,
             skill_promoter: pending_skill_promoter,
@@ -4077,10 +4121,13 @@ mod tests {
         assert!(agent.can_compact());
         let tool = agent
             .toolkit()
-            .get_tool("compact_context")
-            .expect("the compaction tool is registered");
+            .get_tool("compact_conversation")
+            .expect("the in-dialogue compaction tool is registered");
         assert!(!tool.is_read_only(), "compaction rewrites the history");
-        assert!(agent.request_compaction());
+        assert!(
+            !agent.request_compaction(),
+            "the out-of-band request handle is retired with compact_context"
+        );
 
         // An empty conversation has nothing to compact, so the immediate path is a no-op.
         assert!(agent.compact_now().await.unwrap().is_none());
@@ -4120,9 +4167,61 @@ mod tests {
             .build();
         assert!(!plain.can_compact());
         assert!(!plain.request_compaction());
-        assert!(plain.toolkit().get_tool("compact_context").is_none());
+        assert!(plain.toolkit().get_tool("compact_conversation").is_none());
         assert!(plain.compact_now().await.unwrap().is_none());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn compact_context_is_not_offered_to_the_model() {
+        let root = temp_root("no_legacy_compact");
+        let agent = HarnessAgent::builder()
+            .name("compaction-agent")
+            .model(Arc::new(NoopModel))
+            .compaction(
+                CompactionConfig::builder()
+                    .trigger_tokens(1_000_000)
+                    .keep_messages(2)
+                    .build(),
+            )
+            .cwd(root.clone())
+            .workspace(root.join("workspace"))
+            .disable_web_tools()
+            .build();
+        assert!(agent.toolkit().get_tool("compact_conversation").is_some());
+        assert!(
+            agent.toolkit().get_tool("compact_context").is_none(),
+            "the retired tool must not reach the model"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_host_shortcut_queues_the_in_dialogue_reminder() {
+        let root = temp_root("host_shortcut");
+        let agent = HarnessAgent::builder()
+            .name("compaction-agent")
+            .model(Arc::new(NoopModel))
+            .compaction(
+                CompactionConfig::builder()
+                    .trigger_tokens(1_000_000)
+                    .keep_messages(2)
+                    .build(),
+            )
+            .cwd(root.clone())
+            .workspace(root.join("workspace"))
+            .disable_web_tools()
+            .build();
+        assert!(agent.can_compact_in_dialogue());
+        assert!(
+            agent.request_in_dialogue_compaction(),
+            "the host shortcut queues the reminder"
+        );
+        assert!(
+            !agent.request_in_dialogue_compaction(),
+            "a second request while one is queued is refused, not duplicated"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

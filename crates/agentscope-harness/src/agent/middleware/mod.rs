@@ -11,6 +11,7 @@ use agentscope_core::middleware::{ExtensionPoint, Middleware};
 pub mod agent_trace;
 pub mod async_tool;
 pub mod at_path;
+pub mod context_pressure;
 pub mod conversation_compaction;
 pub mod dynamic_subagents;
 pub mod graceful_shutdown;
@@ -30,6 +31,10 @@ pub mod workspace_context;
 pub use agent_trace::AgentTraceMiddleware;
 pub use async_tool::AsyncToolMiddleware;
 pub use at_path::AtPathExpansionMiddleware;
+pub use context_pressure::{
+    ContextPressureMiddleware, SharedContextPressure, CONTEXT_PRESSURE_REMINDER_KIND,
+    DEFAULT_TRIGGER_RATIO,
+};
 pub use conversation_compaction::ConversationCompactionMiddleware;
 pub use dynamic_subagents::DynamicSubagentsMiddleware;
 pub use graceful_shutdown::{GracefulShutdownMiddleware, SHUTDOWN_REJECTION_PREFIX};

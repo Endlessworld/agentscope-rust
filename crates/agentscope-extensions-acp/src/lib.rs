@@ -43,9 +43,9 @@ pub mod turn_driver;
 pub mod v2;
 
 pub use coding_agent::{
-    compaction_trigger_for, compaction_window_tokens, release_catalog_if_unused, AcpCodingAgent,
-    AcpCodingAgentBuilder, AcpCodingAgentService, ImageSupport, SessionBuild,
-    ACP_CONTEXT_WINDOW_TOKENS,
+    compaction_context_window, compaction_trigger_for, compaction_window_tokens,
+    release_catalog_if_unused, AcpCodingAgent, AcpCodingAgentBuilder, AcpCodingAgentService,
+    ImageSupport, SessionBuild, ACP_CONTEXT_WINDOW_TOKENS,
 };
 pub use elicitation::{AskUserTool, ElicitationClient, ElicitationSlot};
 pub use mcp_over_acp::{McpAcpConnection, McpAcpTool};

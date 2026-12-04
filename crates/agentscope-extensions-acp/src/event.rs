@@ -150,15 +150,15 @@ pub(crate) fn compaction_marker(ev: &AgentEvent) -> Option<(String, String)> {
 /// Slash commands the agent advertises to the client (`available_commands_update`).
 ///
 /// Today there is exactly one: `/compact`. It is a host-level shortcut
-/// (`session.rs::run_prompt_shortcut`) that compacts the conversation without paying a model
-/// turn, so clients have to be told it exists — otherwise their `/` menu stays empty.
+/// (`session.rs::run_prompt_shortcut`) that queues the in-dialogue compaction reminder, so
+/// clients have to be told it exists — otherwise their `/` menu stays empty.
 pub fn available_commands(session_id: impl Into<SessionId>) -> SessionNotification {
     SessionNotification::new(
         session_id,
         SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
             AvailableCommand::new(
                 super::session::COMPACT_COMMAND_NAME,
-                "Compact the conversation context and keep a summary",
+                "Ask the model to compact the conversation into a hand-over record",
             ),
         ])),
     )
@@ -1345,7 +1345,7 @@ mod tests {
                 assert_eq!(u.available_commands.len(), 1);
                 let cmd = &u.available_commands[0];
                 assert_eq!(cmd.name, "compact");
-                assert!(cmd.description.contains("Compact"));
+                assert!(cmd.description.to_lowercase().contains("compact"));
                 assert!(cmd.input.is_none());
             }
             other => panic!("expected AvailableCommandsUpdate, got {other:?}"),

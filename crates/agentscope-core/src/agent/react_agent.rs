@@ -4086,6 +4086,31 @@ async fn acting_phase(
     if let Some(message) = snapshot.error {
         return Err(Error::Agent(message));
     }
+    // A middleware answered the round itself and asked the conversation to be compacted
+    // (in-dialogue compaction). Only the shape travels: the phase owns the writable copy of
+    // `AgentState`, so the cut runs here, on the history that already contains this round's
+    // assistant message. Applying it before any result is appended keeps the synthetic
+    // `tool_result` paired with its `tool_use`.
+    if let Some(compaction) = snapshot.compaction {
+        let before = state.context().len();
+        let compacted = crate::message::keep_recent_tail(state.context(), compaction.keep_last);
+        let after = compacted.len();
+        if after < before {
+            tracing::info!(
+                before,
+                after,
+                keep_last = compaction.keep_last,
+                "conversation compacted by the acting phase"
+            );
+        } else {
+            tracing::debug!(
+                messages = before,
+                keep_last = compaction.keep_last,
+                "compaction requested but the history already fits the tail"
+            );
+        }
+        *state.context_mut() = compacted;
+    }
     // A stopped phase is a completed turn, not a broken one: whatever ran before the stop is
     // kept (paired with its `tool_use`) and the turn ends with the requested reason. Without
     // this the empty result set used to surface as "acting phase produced no result".

@@ -640,6 +640,11 @@ impl CompactionMetrics {
 /// Algorithm: truncate args -> prune tool results -> check trigger -> compute a safe
 /// cutoff (never splitting ASSISTANT tool-call/TOOL-result pairs) -> summarize the
 /// prefix (best-effort via an optional [`Model`]) -> return `[summary] + preserved_tail`.
+/// **Retired (kept for reference):** the agent no longer summarizes through a second model
+/// call. Compaction is applied in-dialogue from the model's own hand-over record
+/// (`compact_conversation`), so the summary is written by the model that continues the work and
+/// no uncached summarization request is paid. The type stays for hosts that call
+/// `HarnessAgent::compaction()` explicitly.
 pub struct ConversationCompactor {
     model: Option<Arc<dyn Model>>,
 }

@@ -4658,47 +4658,20 @@ impl AcpAgentSession {
         if !is_compact_command(content) {
             return None;
         }
-        // Serialize with a running turn: rewriting the history under an in-flight request
-        // would make the model answer from a prefix the client already dropped.
+        // Serialize with a running turn: the queued reminder must not race a request that is
+        // already being built (the middleware reads the queue when it constructs the request).
         let _guard = Arc::clone(&self.turn.prompt_lock).lock_owned().await;
-        let report = match self.agent.compact_now().await {
-            Ok(None) => {
-                "Nothing to compact: context compaction is unavailable in this session or the \
-                 history is empty."
-                    .to_string()
-            }
-            Ok(Some(outcome)) => {
-                let metrics = &outcome.metrics;
-                let shrank = metrics
-                    .after_msg_count
-                    .is_some_and(|after| after < metrics.before_msg_count);
-                if shrank && self.support.supports_compaction() {
-                    // The same capability-gated updates the in-turn path sends: a client that
-                    // renders a compaction card sees the summary once here too, instead of only
-                    // a plain message.
-                    for notification in event::compaction_notifications(
-                        self.session_id.clone(),
-                        &metrics.compaction_id,
-                        &outcome.summary,
-                    ) {
-                        emit(notification);
-                    }
-                }
-                match metrics.after_msg_count {
-                    Some(after) if shrank => format!(
-                        "Context compacted: {} → {} messages (~{} → ~{} tokens).",
-                        metrics.before_msg_count,
-                        after,
-                        metrics.before_token_count,
-                        metrics.after_token_count.unwrap_or(0)
-                    ),
-                    _ => format!(
-                        "Nothing to compact yet: all {} messages fit inside the preserved tail.",
-                        metrics.before_msg_count
-                    ),
-                }
-            }
-            Err(error) => format!("Context compaction failed: {error}"),
+        // The host shortcut takes the same path the budget threshold takes: queue the reminder
+        // and let the model write its own hand-over record and call `compact_conversation` on
+        // its next turn. Nothing is rewritten here and no second model call happens.
+        let report = if self.agent.request_in_dialogue_compaction() {
+            "Compaction requested: the model will write its hand-over record and compact the \
+             conversation on its next turn."
+                .to_string()
+        } else {
+            "Nothing to compact: context compaction is unavailable in this session or a \
+             compaction is already queued."
+                .to_string()
         };
         emit(event::message_chunk(self.session_id.clone(), report, None));
         Some(StopReason::EndTurn)

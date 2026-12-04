@@ -347,10 +347,13 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
 
     // 初始模型即绑定当前 ACP sessionId（x-opencode-session）。
     let model: Arc<dyn Model> = build_model(&model_id, &base_url, &api_key, protocol, session_id);
-    let context_window = model.context_window_size();
-    // 压缩阈值跟随模型自己的上下文窗口（catalog 已知 opencode-go/deepseek-v4.1-flash 为 1M），
-    // 与编译器预算同源；`AGENTSCOPE_ACP_COMPACTION_WINDOW` 仍可显式封顶（见
-    // `compaction_trigger_for`）。
+    // 压缩阈值与上下文编译器同源：`LearnedContextWindows` 的生效窗口（模型声明优先，未声明时
+    // 回退到学习值/保守值），避免「编译器按 256k、压缩按 1M」两条窗口导致压缩永远滞后于
+    // 真实上限。`AGENTSCOPE_ACP_COMPACTION_WINDOW` 仍可显式封顶（见 `compaction_trigger_for`）。
+    let context_window = agentscope_extensions_acp::compaction_context_window(
+        agentscope_harness::agent::context::LearnedContextWindows::global()
+            .effective_window(model.as_ref()),
+    );
     let compaction_trigger = compaction_trigger_for(context_window);
     tracing::info!(
         "compaction-config: model='{}' context_window={} trigger_tokens={}",
@@ -434,13 +437,14 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
         .register_filesystem_tools(true)
         .register_shell_tool(true)
         .disable_memory_hooks()
-        // 对话压缩：上下文 token 数达到 256k 窗口上限时由 LLM 总结早期对话并保留最近 tail，
-        // 控制 AgentState.context 的持续增长（保留 tail 不破坏前缀 KV 缓存）。
+        // 对话内压缩：上下文 token 数达到阈值时，中间件插入一条提示，由同一个模型自己写
+        // 交接记录并调用 `compact_conversation`；中间件重建历史（固定前缀 + 安全 tail），
+        // 不产生第二个模型调用。`keep_messages` 即保留的最近消息条数（上限 20）。
         .conversation_compaction(
             CompactionConfig::builder()
                 .trigger_messages(0)
                 .trigger_tokens(compaction_trigger)
-                .keep_messages(25)
+                .keep_messages(6)
                 .keep_tokens(-1)
                 .keep_tokens_min(2_000)
                 .keep_tokens_max(8_000)

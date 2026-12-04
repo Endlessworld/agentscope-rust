@@ -1,9 +1,18 @@
 //! The middleware that puts the context compiler on the real model-call path.
 //!
+//! **Retired in part:** the budget pass is gone. The compiler assembles the request but no
+//! longer estimates its size or refuses it against a preset window; context size is judged from
+//! the provider-reported `input_tokens` and the model compacts its own history through
+//! `compact_conversation` (see [`ContextPressureMiddleware`]). The overflow-compaction fallback
+//! below (`with_overflow_compaction` / [`ContextOverflowCompaction`]) is kept for reference but
+//! is no longer wired by `HarnessAgent`, so `overflow` stays `None` in every built agent.
+//!
 //! `ReActAgent` builds every reasoning request through `MiddlewareChain::wrap_model_call`, so
-//! this is the last point where the request can still be assembled from material and fitted
-//! into the budget. Registering the compiler here (rather than duplicating it inside the
-//! agent) keeps a single compiler and a single manifest.
+//! this is the last point where the request can still be assembled from material. Registering
+//! the compiler here (rather than duplicating it inside the agent) keeps a single compiler and
+//! a single manifest.
+//!
+//! [`ContextPressureMiddleware`]: crate::agent::middleware::ContextPressureMiddleware
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -313,6 +322,10 @@ impl ContextMiddleware {
     }
 
     /// Installs the budget-overflow compaction fallback.
+    ///
+    /// **Retired (kept for reference):** `HarnessAgent` no longer calls this. The compiler does
+    /// not produce a budget outcome any more, so the fallback would never run; compaction moved
+    /// in-dialogue to `compact_conversation`.
     ///
     /// A reasoning request that exceeds the local budget is logged as a warning, the
     /// conversation is compacted, and the request is compiled again. This is the last
@@ -955,6 +968,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "retired: the local budget pass no longer refuses a request"]
     async fn a_budget_failure_surfaces_instead_of_calling_the_model() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let model: Arc<dyn Model> = Arc::new(StubModel {
@@ -1026,6 +1040,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "retired: the local budget pass no longer refuses a request"]
     async fn a_rejected_request_announces_a_failed_build_and_never_calls_the_model() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let model: Arc<dyn Model> = Arc::new(StubModel {
@@ -1070,6 +1085,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "retired: overflow compaction is no longer wired"]
     async fn a_budget_overflow_compacts_the_state_and_retries() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let model: Arc<dyn Model> = Arc::new(StubModel {
@@ -1201,6 +1217,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "retired: overflow compaction is no longer wired"]
     async fn the_fallback_compacts_the_request_it_was_handed() {
         // The shared state still carries every message, but an earlier middleware already
         // dropped one from the request. Compacting the state snapshot would resurrect it in
@@ -1265,6 +1282,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "retired: overflow compaction is no longer wired"]
     async fn the_agent_keeps_the_current_turn_and_persists_the_compaction() {
         // Reproduction of the real path: prior turns already exceed the window, and the
         // question of *this* turn is the tail compaction must preserve. The loop runs on a
@@ -1342,6 +1360,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "retired: overflow compaction is no longer wired"]
     async fn an_over_budget_request_is_compacted_until_it_fits() {
         // One pass keeps the configured tail, and that tail alone can still be oversized. The
         // middleware must compact again over the shortened history instead of sending the
@@ -1503,6 +1522,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "retired: the local budget pass no longer refuses a request"]
     async fn a_compacted_conversation_above_the_preset_window_is_sent_anyway() {
         // The window is a preset, not a measurement: this one (10 tokens) cannot even hold the
         // compaction summary. Compaction still runs, and when even the shortest form does not

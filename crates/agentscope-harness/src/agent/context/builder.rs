@@ -268,12 +268,12 @@ impl ContextPipeline {
         }
     }
 
-    /// Compiles one model request, reporting an over-budget reasoning request as an
-    /// outcome instead of an error.
+    /// Compiles one model request and reports the outcome.
     ///
-    /// The caller owns the recovery policy: the real model-call path compacts the
-    /// conversation and retries, while auxiliary (summary) calls are truncated by the
-    /// compiler itself because they cannot compact.
+    /// The outcome is always [`PrepareOutcome::Prepared`] now: the compiler no longer refuses a
+    /// request against a locally estimated budget. Context size is judged from the provider's
+    /// reported `input_tokens`, and the model reduces its own history through
+    /// `compact_conversation`. The enum survives so hosts that match on it keep compiling.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_with_task_outcome(
         &self,
@@ -284,17 +284,15 @@ impl ContextPipeline {
         options: GenerateOptions,
         task_state: Option<&TaskContextState>,
     ) -> crate::Result<PrepareOutcome> {
-        self.compile(model, request, messages, tools, options, task_state, true)
+        self.compile(model, request, messages, tools, options, task_state)
             .await
     }
 
-    /// Compiles a request that already went through overflow compaction, without judging it
-    /// against the local budget again.
+    /// Compiles a request that already went through overflow compaction.
     ///
-    /// The window is a preset, not a measurement: an unknown model keeps the default window,
-    /// so a compacted conversation that still estimates above it is sent anyway and the
-    /// provider decides. A genuine overflow comes back as a context-length rejection, which
-    /// the model-call path already turns into one forced compaction and retry.
+    /// Retired in place: the compiler no longer measures a request against the local budget, so
+    /// this call is identical to [`Self::prepare_with_task_outcome`]. It stays for hosts that
+    /// still call it.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_best_effort(
         &self,
@@ -306,18 +304,18 @@ impl ContextPipeline {
         task_state: Option<&TaskContextState>,
     ) -> crate::Result<PreparedRequest> {
         match self
-            .compile(model, request, messages, tools, options, task_state, false)
+            .compile(model, request, messages, tools, options, task_state)
             .await?
         {
             PrepareOutcome::Prepared(prepared) => Ok(prepared),
-            // `enforce_budget == false` never refuses a reasoning request.
             PrepareOutcome::BudgetExceeded(overflow) => Err(overflow.into_error()),
         }
     }
 
-    /// The single compiler body. `enforce_budget` decides whether an over-budget reasoning
-    /// request is refused or compiled best effort (the compiled request is what the caller
-    /// then sends, after compaction already ran).
+    /// The single compiler body.
+    ///
+    /// It assembles material, evicts oversized tool results, projects task state, validates tool
+    /// pairing and lays the request out. It does **not** budget: nothing here estimates text.
     #[allow(clippy::too_many_arguments)]
     async fn compile(
         &self,
@@ -327,7 +325,6 @@ impl ContextPipeline {
         tools: Vec<ToolSchema>,
         options: GenerateOptions,
         task_state: Option<&TaskContextState>,
-        enforce_budget: bool,
     ) -> crate::Result<PrepareOutcome> {
         agentscope_core::diag::mark("context:enter");
         let purpose = request.purpose;
@@ -349,10 +346,7 @@ impl ContextPipeline {
         // request does, so it needs the same reductions: without them the one request that
         // runs on the sessions that already ran long can only fail on the local budget
         // (#4272). Task projections stay reasoning-only.
-        let reducible = matches!(
-            purpose,
-            ContextPurpose::Reasoning | ContextPurpose::Summary
-        );
+        let reducible = matches!(purpose, ContextPurpose::Reasoning | ContextPurpose::Summary);
 
         // 2. A duplicate source id would silently overwrite another provider's material.
         let mut seen: HashSet<String> = HashSet::new();
@@ -371,17 +365,7 @@ impl ContextPipeline {
         // `with_materials` consumes and rebuilds the list, so handing it the owned list avoids
         // a deep copy of the whole conversation on every compile. The original is only needed
         // again if the budget-omission pass may rebuild the list.
-        let omission_candidates = if reducible {
-            self.config.selection.omission_order(&selected)
-        } else {
-            Vec::new()
-        };
-        let mut base = Some(messages);
-        let mut current = if omission_candidates.is_empty() {
-            self.with_materials(base.take().expect("base present"), &selected)
-        } else {
-            self.with_materials(base.as_ref().expect("base present").clone(), &selected)
-        };
+        let mut current = self.with_materials(messages, &selected);
         agentscope_core::diag::mark("context:materials");
         if reducible {
             if let Some(eviction) = &self.config.eviction {
@@ -412,72 +396,11 @@ impl ContextPipeline {
             transforms.push("task_state_projection".to_string());
         }
         agentscope_core::diag::mark("context:project");
+        // No local budget pass: the provider-reported `input_tokens` is the only authority on
+        // how full the context is, and a request is never refused against a preset window. The
+        // model reduces its own history through `compact_conversation` when a reminder tells it
+        // the budget is reached.
         let limit = self.input_limit(model.as_ref(), &options);
-        let mut local_estimate = self
-            .config
-            .policy
-            .estimator
-            .estimate(&EstimateInput::new(&current, &tools));
-        // Omission decisions use the same provider-anchored count as the final budget
-        // check, so optional material is dropped before a conversation is compacted.
-        let mut observed_tokens = context_usage(&current, &tools, Some(model.model_name())).tokens;
-
-        if reducible && observed_tokens > limit {
-            let order = omission_candidates;
-            // Validate every candidate before touching the list: an eviction order that names
-            // required/System material is a policy bug, not something to silently skip.
-            {
-                let by_id: HashMap<String, &ContextItem> = selected
-                    .iter()
-                    .map(|item| (item.source_id.clone(), item))
-                    .collect();
-                let mut seen: HashSet<&str> = HashSet::new();
-                for id in &order {
-                    let item = by_id.get(id.as_str()).ok_or_else(|| {
-                        crate::Error::Agent(format!("Invalid context omission candidate: {id}"))
-                    })?;
-                    if item.required
-                        || item.placement == ContextItemPlacement::System
-                        || !seen.insert(id.as_str())
-                    {
-                        return Err(crate::Error::Agent(format!(
-                            "Invalid context omission candidate: {id}"
-                        )));
-                    }
-                }
-            }
-            for id in order {
-                if observed_tokens <= limit {
-                    break;
-                }
-                selected.retain(|candidate| candidate.source_id != id);
-                transforms.push(format!("omitted_for_budget:{id}"));
-                let rebuilt =
-                    self.with_materials(base.as_ref().expect("base present").clone(), &selected);
-                current = if purpose == ContextPurpose::Reasoning {
-                    self.project_task(rebuilt, task_state)
-                } else {
-                    rebuilt
-                };
-                local_estimate = self
-                    .config
-                    .policy
-                    .estimator
-                    .estimate(&EstimateInput::new(&current, &tools));
-                observed_tokens = context_usage(&current, &tools, Some(model.model_name())).tokens;
-            }
-        }
-
-        // Auxiliary requests cannot compact a conversation. Shrink the request itself so a
-        // summary prompt never fails on the local input budget: drop the oldest chat turns
-        // first, then trim the largest remaining text block (the prompt body).
-        let current = if purpose != ContextPurpose::Reasoning && local_estimate.tokens > limit {
-            let shrunk = self.shrink_auxiliary(current, &tools, limit);
-            transforms.push("auxiliary_truncated_for_budget".to_string());
-            shrunk
-        } else {
-            current
-        };
 
         // 4. Stable layout: one System message, conversation, state, references.
         let mut prepared = layout_messages(current);
@@ -485,24 +408,15 @@ impl ContextPipeline {
         if self.config.project_plan_state && purpose == ContextPurpose::Reasoning {
             prepared = remove_synthetic(prepared, &[MessageKind::PlanState]);
         }
-        // The provider's latest `usage.input_tokens` is the authority for everything up
-        // to the assistant message that carried it; only the suffix added afterwards is
-        // locally estimated. Without any provider usage (first call, or just after a
-        // compaction invalidated the anchor) the local estimator is the fallback.
-        let local_estimate = self
-            .config
-            .policy
-            .estimator
-            .estimate(&EstimateInput::new(&prepared, &tools));
+        // The provider's latest `usage.input_tokens` is the only count. Without a provider
+        // report (first call, or just after a compaction invalidated the anchor) the size is
+        // unknown: `context_usage` returns `0`, which callers must read as "no data".
         let usage = context_usage(&prepared, &tools, Some(model.model_name()));
         if usage.is_provider_anchored() {
             tracing::debug!(
                 model = %model.model_name(),
                 provider_input_tokens = usage.provider_input_tokens.unwrap_or(0),
-                suffix_tokens = usage.suffix_tokens,
-                local_tokens = usage.local_tokens,
-                anchored_tokens = usage.tokens,
-                "context size anchored on provider usage"
+                "context size reported by the provider"
             );
         }
         let estimate = Estimate::new(usage.tokens, usage.method(), false)?;
@@ -526,82 +440,6 @@ impl ContextPipeline {
             self.observe(&manifest);
             return Err(crate::Error::Agent(error));
         }
-        if estimate.tokens > limit {
-            if purpose == ContextPurpose::Reasoning && enforce_budget {
-                validation = "budget_exceeded".to_string();
-                let manifest = self.manifest(
-                    &request,
-                    model.as_ref(),
-                    &estimate,
-                    limit,
-                    &prepared,
-                    &tools,
-                    &selected,
-                    &transforms,
-                    &validation,
-                    task_revision,
-                );
-                self.observe(&manifest);
-                let (window, reserved, safety, budget_limit) =
-                    self.budget_breakdown(model.as_ref(), &options);
-                let catalog_key = model
-                    .descriptor()
-                    .map(|descriptor| descriptor.key.as_str())
-                    .unwrap_or("-")
-                    .to_string();
-                let overflow = BudgetExceeded {
-                    model: model.model_name().to_string(),
-                    catalog_key,
-                    estimated: estimate.tokens,
-                    local_estimated: local_estimate.tokens,
-                    limit: budget_limit,
-                    window,
-                    reserved_output: reserved,
-                    safety_margin: safety,
-                    manifest,
-                };
-                // A local budget miss is a recoverable condition on the reasoning path:
-                // the caller compacts the conversation and retries. Log it as a warning
-                // (the ACP log file), never as the agent's terminal error.
-                tracing::warn!(
-                    model = %overflow.model,
-                    catalog_key = %overflow.catalog_key,
-                    estimated = overflow.estimated,
-                    local_estimated = overflow.local_estimated,
-                    limit = overflow.limit,
-                    window = overflow.window,
-                    reserved_output = overflow.reserved_output,
-                    safety_margin = overflow.safety_margin,
-                    "model input exceeds the local budget; conversation compaction is required"
-                );
-                return Ok(PrepareOutcome::BudgetExceeded(overflow));
-            } else if purpose == ContextPurpose::Reasoning {
-                // Best effort after compaction. The window is a preset (an unknown model keeps
-                // the default window), so a compacted conversation that still estimates above
-                // it is sent anyway and the provider decides: a real overflow comes back as a
-                // context-length rejection, which already triggers one forced compaction and
-                // one retry. Refusing here would turn a guess into a terminal agent error.
-                validation = "budget_exceeded_best_effort".to_string();
-                tracing::warn!(
-                    model = %model.model_name(),
-                    estimated = estimate.tokens,
-                    local_estimated = local_estimate.tokens,
-                    limit,
-                    "sending a compacted request above the local budget; the provider decides"
-                );
-            } else {
-                // A summary call has no conversation to compact. Send the best-effort,
-                // truncated request rather than failing the compaction it is serving.
-                validation = "budget_exceeded_truncated".to_string();
-                tracing::warn!(
-                    model = %model.model_name(),
-                    estimated = estimate.tokens,
-                    limit,
-                    "auxiliary request remains above the local budget after truncation; sending best effort"
-                );
-            }
-        }
-
         let manifest = self.manifest(
             &request,
             model.as_ref(),
@@ -626,10 +464,10 @@ impl ContextPipeline {
 
     /// Shrinks an auxiliary request that cannot fit the local budget.
     ///
-    /// Auxiliary calls (conversation summarization, memory extraction) have no
-    /// conversation to compact, so the compiler trims the request itself: it drops
-    /// the oldest chat turns while keeping the last message, then truncates the
-    /// largest remaining text block (head + tail) until the estimate fits.
+    /// **Retired (kept for reference):** the compiler no longer estimates a request, so a
+    /// summary prompt is sent as written and the provider decides. The method stays so the
+    /// old behavior is still readable next to the code that replaced it.
+    #[allow(dead_code)]
     fn shrink_auxiliary(
         &self,
         mut messages: Vec<Msg>,
@@ -1041,9 +879,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn optional_material_is_omitted_to_fit_the_budget() {
-        // A small window forces the reference material out while the required instruction
-        // (System) survives.
+    async fn optional_material_is_kept_without_a_budget_pass() {
+        // The compiler no longer drops optional material against an estimated budget: every
+        // source survives and the provider alone decides whether the request is too large.
         let big = "x".repeat(4000);
         let sources = ContextSources::empty()
             .with_instruction("policy", "keep me")
@@ -1074,13 +912,12 @@ mod tests {
             .await
             .unwrap();
 
-        // Memory is evicted before knowledge.
         assert!(
-            prepared
+            !prepared
                 .manifest
                 .transforms
                 .iter()
-                .any(|t| t.starts_with("omitted_for_budget:source/biz/memory/a")),
+                .any(|t| t.starts_with("omitted_for_budget:")),
             "{:?}",
             prepared.manifest.transforms
         );
@@ -1094,10 +931,15 @@ mod tests {
             rendered.contains("keep me"),
             "required instruction survives"
         );
+        assert!(rendered.contains("memory/a"), "optional material survives");
+        assert!(
+            rendered.contains("knowledge/b"),
+            "optional material survives"
+        );
     }
 
     #[tokio::test]
-    async fn an_over_budget_required_instruction_is_rejected_not_dropped() {
+    async fn an_over_budget_instruction_is_sent_instead_of_rejected() {
         let sources = ContextSources::empty()
             .with_instruction("policy", "y".repeat(20_000))
             .unwrap();
@@ -1105,7 +947,7 @@ mod tests {
             sources,
             ..ContextPipelineConfig::default()
         });
-        let err = pipeline
+        let prepared = pipeline
             .prepare(
                 model(1000),
                 request(ContextPurpose::Reasoning),
@@ -1114,12 +956,15 @@ mod tests {
                 GenerateOptions::default(),
             )
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("exceeds budget"), "{err}");
+            .expect("a locally large request is sent, not refused");
+        assert!(prepared
+            .messages
+            .iter()
+            .any(|message| message.text_content().contains('y')));
     }
 
     #[tokio::test]
-    async fn an_over_budget_reasoning_request_is_reported_as_an_outcome() {
+    async fn an_over_budget_reasoning_request_is_prepared_instead_of_reported() {
         let pipeline = ContextPipeline::with_policy(ContextPolicy::default());
         let outcome = pipeline
             .prepare_with_task_outcome(
@@ -1132,35 +977,34 @@ mod tests {
             )
             .await
             .unwrap();
+        // The budget outcome is retired: the request is compiled and sent as-is.
         match outcome {
-            PrepareOutcome::BudgetExceeded(info) => {
-                assert!(info.estimated > info.limit);
-                assert_eq!(info.window, 1_000);
-                assert!(info.to_string().contains("exceeds budget"), "{info}");
+            PrepareOutcome::Prepared(prepared) => {
+                assert_eq!(prepared.manifest.validation, "passed");
             }
-            PrepareOutcome::Prepared(_) => panic!("must report a budget outcome"),
+            PrepareOutcome::BudgetExceeded(info) => {
+                panic!("a local budget must not refuse a request: {info}")
+            }
         }
     }
 
     #[tokio::test]
-    async fn an_auxiliary_request_is_truncated_instead_of_rejected() {
+    async fn an_auxiliary_request_is_sent_without_local_truncation() {
         let pipeline = ContextPipeline::with_policy(ContextPolicy::default());
+        let prompt = "x".repeat(50_000);
         let prepared = pipeline
             .prepare(
                 model(1000),
                 request(ContextPurpose::Summary),
-                vec![Msg::user("x".repeat(50_000))],
+                vec![Msg::user(prompt.clone())],
                 Vec::new(),
                 GenerateOptions::default(),
             )
             .await
             .unwrap();
-        assert!(
-            prepared.manifest.estimated_input_tokens <= prepared.manifest.input_limit,
-            "{:?}",
-            prepared.manifest
-        );
-        assert!(prepared
+        // Nothing is trimmed by a local estimate any more.
+        assert!(prepared.messages.iter().any(|m| m.text_content() == prompt));
+        assert!(!prepared
             .manifest
             .transforms
             .iter()
@@ -1272,7 +1116,8 @@ mod tests {
         let observed = seen.lock().unwrap().clone();
         assert_eq!(observed.len(), 1);
         assert_eq!(observed[0].call_id, "call-1");
-        assert!(observed[0].estimated_input_tokens > 0);
+        // Without a provider report the size is unknown, and the manifest says `0`.
+        assert_eq!(observed[0].estimated_input_tokens, 0);
         // The manifest never carries prompt bodies.
         let json = serde_json::to_string(&observed[0]).unwrap();
         assert!(!json.contains("secret body"));
@@ -1365,11 +1210,8 @@ mod tests {
             prepared.manifest.counting_method,
             super::super::usage::PROVIDER_METHOD
         );
-        assert!(
-            prepared.manifest.estimated_input_tokens > 50_000,
-            "{:?}",
-            prepared.manifest
-        );
+        // No suffix is estimated any more: the provider's count is the count.
+        assert_eq!(prepared.manifest.estimated_input_tokens, 50_000);
     }
 
     #[tokio::test]

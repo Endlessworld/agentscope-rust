@@ -8,6 +8,7 @@ pub mod agent_generate;
 pub mod agent_spawn;
 pub mod artifact_delivery;
 pub mod compact_context;
+pub mod compact_conversation;
 pub mod filesystem_tools;
 pub mod fuzzy_text_matcher;
 pub mod grep_options;
@@ -30,6 +31,10 @@ pub use agent_spawn::{
 };
 pub use artifact_delivery::ArtifactDeliveryTool;
 pub use compact_context::{CompactContextTool, COMPACT_CONTEXT_TOOL_NAME};
+pub use compact_conversation::{
+    parse_compact_request, CompactConversationTool, CompactRequest, COMPACT_CONVERSATION_TOOL_NAME,
+    DEFAULT_KEEP_LAST, MAX_KEEP_LAST,
+};
 pub use filesystem_tools::FilesystemTool;
 pub use fuzzy_text_matcher::{search, Level, MatchRange, SearchResult};
 pub use memory_get::MemoryGetTool;

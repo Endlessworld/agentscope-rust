@@ -40,5 +40,6 @@ pub use source::{
     ContextSources, SourceFailurePolicy,
 };
 pub use usage::{
-    context_usage, strip_provider_usage, ContextUsage, UsageSource, LOCAL_METHOD, PROVIDER_METHOD,
+    context_usage, strip_provider_usage, ContextUsage, UsageSource, PROVIDER_METHOD,
+    UNAVAILABLE_METHOD,
 };

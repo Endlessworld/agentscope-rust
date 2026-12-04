@@ -1,9 +1,9 @@
-//! `/compact` is a host-level prompt shortcut: the session compacts the live conversation
-//! itself instead of starting a model turn for it.
+//! `/compact` is a host-level prompt shortcut: the session queues the in-dialogue compaction
+//! reminder instead of starting a model turn for it, so the model can write its own hand-over
+//! record on its next turn (the same path the budget threshold takes).
 //!
-//! The tests assert the two properties that make the shortcut worth having: it compacts
-//! immediately (no turn admission, no client-visible turn), and the only model call it pays
-//! is the summarization itself.
+//! The tests assert the two properties that make the shortcut worth having: it never rewrites
+//! the history itself, and it never calls the model on its own.
 mod common;
 
 use common::prompt;
@@ -117,7 +117,7 @@ fn update_kind(notification: &SessionNotification) -> (&'static str, Option<Stri
 }
 
 #[tokio::test]
-async fn the_compact_shortcut_compacts_without_a_turn() {
+async fn the_compact_shortcut_queues_the_in_dialogue_reminder() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut session = build_session(
         "runs",
@@ -142,23 +142,14 @@ async fn the_compact_shortcut_compacts_without_a_turn() {
     let kinds: Vec<&str> = seen.iter().map(|(kind, _)| *kind).collect();
     assert_eq!(
         kinds,
-        vec![
-            "compaction:in_progress",
-            "compaction:summary",
-            "compaction:completed",
-            "message",
-        ],
-        "the client sees the capability-gated compaction updates, then the report"
+        vec!["message"],
+        "nothing was rewritten yet, so no compaction card is emitted"
     );
-    let text: String = seen
-        .iter()
-        .filter_map(|(_, text)| text.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(text.contains("Context compacted"), "{text}");
-    assert!(text.contains("6 → 3"), "summary plus the kept tail: {text}");
-    // Only the summarizer ran: a real turn would have asked the model for an answer too.
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "{text}");
+    let text = seen[0].1.clone().unwrap_or_default();
+    assert!(text.contains("Compaction requested"), "{text}");
+    // The shortcut only queues the reminder: the model writes the hand-over record on its own
+    // next turn, so the host path and the budget path share one implementation.
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no model call at all");
 }
 
 #[tokio::test]

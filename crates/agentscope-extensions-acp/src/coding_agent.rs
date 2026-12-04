@@ -95,13 +95,22 @@ fn compaction_trigger_for_window(model_window: usize, explicit: Option<usize>) -
     trigger_for_window(resolve_compaction_window(model_window, explicit))
 }
 
-/// Picks the window the trigger is derived from (see [`compaction_trigger_for`]).
+/// Picks the window the trigger is derived from.
 fn resolve_compaction_window(model_window: usize, explicit: Option<usize>) -> usize {
     match explicit {
         Some(window) => window,
         None if model_window == 0 => ACP_CONTEXT_WINDOW_TOKENS,
         None => model_window,
     }
+}
+
+/// The window both the compaction trigger and the context compiler work from.
+///
+/// Public so a host that builds the trigger itself reads the same number: the
+/// `AGENTSCOPE_ACP_COMPACTION_WINDOW` override wins, then the model's window, then
+/// [`ACP_CONTEXT_WINDOW_TOKENS`].
+pub fn compaction_context_window(model_window: usize) -> usize {
+    resolve_compaction_window(model_window, compaction_window_override())
 }
 
 /// Parses the override value, keeping `None` for "no usable override".
@@ -161,8 +170,12 @@ pub fn with_tool_execution_policy(builder: HarnessAgentBuilder) -> HarnessAgentB
 /// compaction, plan mode). Mirrors the Java `HarnessCodingAgent`/`CodingAgentFactory`.
 fn default_model_factory(cwd: std::path::PathBuf, _session_id: &str) -> HarnessAgent {
     let model = build_env_model();
-    // The trigger follows the model's own window (see `compaction_trigger_for`).
-    let trigger = compaction_trigger_for(model.context_window_size());
+    // The trigger follows the window the context compiler uses (see
+    // `compaction_trigger_for`), so the two can never look at different windows.
+    let trigger = compaction_trigger_for(
+        agentscope_harness::agent::context::LearnedContextWindows::global()
+            .effective_window(model.as_ref()),
+    );
     let workspace = cwd.join(".agentscope").join("workspace");
     let builder = HarnessAgent::builder()
         .name("agentscope-coding-agent")
@@ -171,11 +184,13 @@ fn default_model_factory(cwd: std::path::PathBuf, _session_id: &str) -> HarnessA
         .workspace(workspace)
         .register_filesystem_tools(true)
         .register_shell_tool(true)
+        // 对话内压缩：阈值提示模型自己写交接记录并调用 `compact_conversation`，
+        // 中间件按「固定前缀 + 最近 keep_messages 条」重建历史，不再调用第二个模型。
         .conversation_compaction(
             CompactionConfig::builder()
                 .trigger_messages(0)
                 .trigger_tokens(trigger)
-                .keep_messages(25)
+                .keep_messages(6)
                 .build(),
         )
         .max_iters(50)

@@ -1,5 +1,12 @@
 //! Conversation-compaction middleware, mirroring the Java `ConversationCompactionMiddleware`.
 //!
+//! **Retired (kept for reference):** the harness no longer wires this middleware into an
+//! agent. Compaction now happens in-dialogue: the model writes its own hand-over record and
+//! calls `compact_conversation`, which
+//! [`ContextPressureMiddleware`](super::context_pressure::ContextPressureMiddleware) applies on
+//! `on_acting`. This summarize-and-replace pass pays a second model call per compaction and
+//! costs uncached input, so it is only constructed by hosts that ask for it explicitly.
+//!
 //! Runs at the start of each agent call (`on_agent`): reads the accumulated
 //! non-SYSTEM history from the shared agent state, asks the [`ConversationCompactor`]
 //! whether it has grown past the trigger, and if so rewrites the state with the

@@ -33,7 +33,7 @@ pub use active_points::ActivePointsResolver;
 pub use final_answer_filter::FinalAnswerFilterMiddleware;
 pub use input::{
     ActingInput, ActingResultsHandle, ActingResultsSnapshot, AgentInput, EventStream,
-    ModelCallInput, ReasoningInput,
+    HistoryCompaction, ModelCallInput, ReasoningInput,
 };
 pub use input_dedup::{dedup_input, InputDedupMiddleware, INPUT_DEDUP_ORDER};
 pub use middleware::{ExtensionPoint, Middleware, MiddlewareChain, Next, PointParticipants};

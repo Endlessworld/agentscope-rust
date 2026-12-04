@@ -24,7 +24,7 @@
 - **运行时切换**：`model` 与 `thought_level` 作为 ACP config option 暴露，客户端可随时切换
 - **会话持久化**：`session/new|load|resume|list|delete|close`，历史以 journal 为准，重启后恢复；默认走 durable 驱动（跨进程可续跑），也可切到轻量的原生驱动（见「运行模式」）
 - **执行中追加输入**：插话（`steer`，折进当前回合而不打断模型调用）、排队（`queue`，准入成 durable Turn，可单独撤回）、暂停 / 继续（`pause` / `resume`，原地保留位置与工具结果）。只有 durable 驱动提供（见「排队、插话与暂停」）
-- **上下文压缩**：超过阈值自动压缩，并在客户端支持时推送进度通知；也可主动触发——模型调用 `compact_context` 工具（由用户提示词驱动），或直接发送 `/compact`（宿主立即压缩，不占模型回合）
+- **上下文压缩**：只认 provider 上报的 `usage.input_tokens`；接近模型窗口时往对话尾部插一条提示，由同一个模型调用 `compact_conversation` 写交接记录（`summary`）+ 指定保留条数，中间件随即把历史重建为「固定前缀 + 最近消息」，不调用第二个模型、保住前缀缓存。`/compact` 只负责插入这条提示，压缩本身仍由模型完成。
 - **长任务不霸占回合**：`execute` 超过 240 秒自动转后台（执行上限 1800 秒），模型先拿到占位结果继续推理，真实输出在后续 wakeup 回合注入
 - **MCP**：支持客户端以 `stdio` / `http` / `sse` 声明的 MCP server，也支持 MCP over ACP（SDK 5.0 的 request-scoped 语义）
 - **Skills**：用户级与项目级 skill 目录，按需通过 `load_skill_through_path` 读取

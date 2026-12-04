@@ -1,98 +1,73 @@
-//! Provider-anchored context accounting.
+//! Provider-reported context accounting.
 //!
-//! The provider reports exact `usage.input_tokens` for the request it just ran. The next
-//! request always differs (the assistant reply, tool results, a new user turn), so this
-//! module uses the reported number as the authority for everything up to the message that
-//! carried it and only estimates the suffix added afterwards.
-//!
-//! This is the closest possible count before a request is sent: an exact count for the
-//! *next* request is only available from the provider after the call. The local estimator
-//! is used only when no provider usage exists yet (first call, or after a compaction
-//! invalidated the previous anchor).
+//! The only authority for "how big is the context" is the `usage.input_tokens` the provider
+//! reports for the request it just ran. Nothing here estimates text: a local estimate uses a
+//! different tokenizer and drifts (it runs high on code-heavy histories, which made sessions
+//! compact before the configured trigger). A request without a provider report is therefore
+//! *unknown*, not guessed: [`UsageSource::Unavailable`] carries `0` tokens and every caller
+//! that decides something from the number must treat `0` as "no data".
 
 use agentscope_core::message::{ChatUsage, Msg, MsgRole};
 use agentscope_core::model::ToolSchema;
 
-use super::policy::{ApproximateEstimator, EstimateInput, TokenEstimator};
-
-/// The manifest method string when the count is anchored on provider usage.
-pub const PROVIDER_METHOD: &str = "provider-usage-anchored-v1";
-/// The manifest method string when only the local estimator is available.
-pub const LOCAL_METHOD: &str = "mixed-text-weighted-media-sized-v3";
+/// The manifest method string when the count comes from real provider usage.
+pub const PROVIDER_METHOD: &str = "provider-usage-v2";
+/// The manifest method string when no provider usage is available.
+pub const UNAVAILABLE_METHOD: &str = "provider-usage-unavailable-v1";
 
 /// Which authority produced a [`ContextUsage`] count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageSource {
-    /// Real provider `input_tokens` plus a locally estimated suffix.
-    ProviderAnchored,
-    /// Local character-based estimate (no provider usage available).
-    LocalEstimate,
+    /// Real provider `input_tokens` from the latest assistant message.
+    Provider,
+    /// No provider usage is available yet (first call, a compaction, a model switch).
+    Unavailable,
 }
 
-/// The current context size, anchored on the latest provider-reported usage when possible.
+/// The current context size as reported by the provider.
 #[derive(Debug, Clone)]
 pub struct ContextUsage {
-    /// Estimated input tokens for the request that is about to be sent.
+    /// The provider's `input_tokens`; `0` when unknown.
     pub tokens: i64,
-    /// Whether `tokens` is anchored on real provider usage.
+    /// Whether `tokens` came from a provider report.
     pub source: UsageSource,
     /// The provider's exact `input_tokens` for the previous request, when available.
     pub provider_input_tokens: Option<u64>,
-    /// The local estimator's count for the whole current request.
-    pub local_tokens: i64,
-    /// Locally estimated tokens added after the message that carried the usage.
-    pub suffix_tokens: i64,
 }
 
 impl ContextUsage {
     /// The manifest `countingMethod` string.
     pub fn method(&self) -> &'static str {
         match self.source {
-            UsageSource::ProviderAnchored => PROVIDER_METHOD,
-            UsageSource::LocalEstimate => LOCAL_METHOD,
+            UsageSource::Provider => PROVIDER_METHOD,
+            UsageSource::Unavailable => UNAVAILABLE_METHOD,
         }
     }
 
     /// Whether real provider usage was available.
     pub fn is_provider_anchored(&self) -> bool {
-        self.source == UsageSource::ProviderAnchored
+        self.source == UsageSource::Provider
     }
 }
 
-/// Counts a request, using the latest provider-reported usage as the anchor.
+/// Counts a request from the latest provider-reported usage.
 ///
-/// `messages` must be the messages that will be sent (including the system message when
-/// the caller has one). `tools` are the tool schemas that will be sent. `model` is the
-/// live model name; a usage record produced by a different model is ignored because its
-/// tokenizer does not apply.
-pub fn context_usage(messages: &[Msg], tools: &[ToolSchema], model: Option<&str>) -> ContextUsage {
-    let estimator = ApproximateEstimator;
-    let local_tokens = estimator
-        .estimate(&EstimateInput::new(messages, tools))
-        .tokens;
-
-    let Some((index, usage)) = last_provider_usage(messages, model) else {
+/// `messages` must be the messages that will be sent. `tools` is accepted for call-site
+/// compatibility and ignored: a provider count already covers the whole request, and nothing
+/// here estimates the schemas. `model` is the live model name; a usage record produced by a
+/// different model is ignored because its tokenizer does not apply.
+pub fn context_usage(messages: &[Msg], _tools: &[ToolSchema], model: Option<&str>) -> ContextUsage {
+    let Some((_, usage)) = last_provider_usage(messages, model) else {
         return ContextUsage {
-            tokens: local_tokens,
-            source: UsageSource::LocalEstimate,
+            tokens: 0,
+            source: UsageSource::Unavailable,
             provider_input_tokens: None,
-            local_tokens,
-            suffix_tokens: 0,
         };
     };
-
-    // `input_tokens` covers every message *before* the assistant reply that carried it.
-    // The current request additionally contains that reply and everything appended after
-    // it; only that suffix needs the local estimator.
-    let suffix_tokens = estimator
-        .estimate(&EstimateInput::new(&messages[index..], &[]))
-        .tokens;
     ContextUsage {
-        tokens: usage.input_tokens as i64 + suffix_tokens,
-        source: UsageSource::ProviderAnchored,
+        tokens: usage.input_tokens as i64,
+        source: UsageSource::Provider,
         provider_input_tokens: Some(usage.input_tokens),
-        local_tokens,
-        suffix_tokens,
     }
 }
 
@@ -179,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_usage_anchors_the_previous_prefix() {
+    fn the_provider_count_is_the_count() {
         let messages = vec![
             Msg::system("sys"),
             Msg::user("hello"),
@@ -188,8 +163,8 @@ mod tests {
         let usage = context_usage(&messages, &[], Some("model-a"));
         assert!(usage.is_provider_anchored());
         assert_eq!(usage.provider_input_tokens, Some(1_000));
-        // The suffix contains the assistant reply, so the count is above the anchor.
-        assert!(usage.tokens > 1_000, "{usage:?}");
+        // Nothing is estimated for the newer request: the number is the provider's.
+        assert_eq!(usage.tokens, 1_000);
         assert_eq!(usage.method(), PROVIDER_METHOD);
     }
 
@@ -208,21 +183,20 @@ mod tests {
     }
 
     #[test]
-    fn a_usage_from_another_model_is_ignored() {
+    fn a_usage_from_another_model_is_unknown_not_estimated() {
         let messages = vec![Msg::user("hello"), assistant_with_usage("model-a")];
         let usage = context_usage(&messages, &[], Some("model-b"));
         assert!(!usage.is_provider_anchored());
         assert_eq!(usage.provider_input_tokens, None);
-        assert_eq!(usage.method(), LOCAL_METHOD);
-        assert_eq!(usage.tokens, usage.local_tokens);
+        assert_eq!(usage.method(), UNAVAILABLE_METHOD);
+        assert_eq!(usage.tokens, 0);
     }
 
     #[test]
-    fn no_provider_usage_falls_back_to_the_local_estimator() {
-        let messages = vec![Msg::user("hello")];
-        let usage = context_usage(&messages, &[], None);
+    fn no_provider_usage_is_unknown_not_estimated() {
+        let usage = context_usage(&[Msg::user("hello")], &[], None);
         assert!(!usage.is_provider_anchored());
-        assert_eq!(usage.tokens, usage.local_tokens);
+        assert_eq!(usage.tokens, 0);
     }
 
     #[test]

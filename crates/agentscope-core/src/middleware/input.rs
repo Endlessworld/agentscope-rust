@@ -153,6 +153,21 @@ struct ActingResults {
     return_direct_eligible: bool,
     finished: bool,
     error: Option<String>,
+    /// Structural compaction a middleware asked for (in-dialogue compaction).
+    compaction: Option<HistoryCompaction>,
+}
+
+/// A structural history compaction requested by a middleware.
+///
+/// It carries only the **shape** of the rewrite; the acting phase applies it to the
+/// conversation it owns. That split matters: `RuntimeContext::state` still holds the
+/// snapshot the call started from, so a middleware that rewrote that copy would both drop
+/// the messages produced by the current round and leave the synthetic `tool_result` without
+/// its `tool_use`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryCompaction {
+    /// How many of the newest messages stay verbatim.
+    pub keep_last: usize,
 }
 
 impl Default for ActingResults {
@@ -166,6 +181,7 @@ impl Default for ActingResults {
             return_direct_eligible: true,
             finished: false,
             error: None,
+            compaction: None,
         }
     }
 }
@@ -186,6 +202,8 @@ pub struct ActingResultsSnapshot {
     /// A run-level failure raised inside the core (a middleware never sees it as an
     /// event, so it is carried here instead of being dropped by the spawned task).
     pub error: Option<String>,
+    /// The structural compaction requested by a middleware, if any.
+    pub compaction: Option<HistoryCompaction>,
 }
 
 impl ActingResultsHandle {
@@ -221,6 +239,17 @@ impl ActingResultsHandle {
         inner.push_first(&block);
     }
 
+    /// Asks the acting phase to compact the conversation before it persists this phase.
+    ///
+    /// Only the shape travels: the phase applies [`crate::message::keep_recent_tail`] to the
+    /// state it owns, so the messages produced by the current round are part of the cut and the
+    /// result appended afterwards always has its `tool_use` in place. Writing
+    /// `RuntimeContext::state` instead would be overwritten when the call commits its own
+    /// accumulated state, and that snapshot predates the current round anyway.
+    pub fn compact_history(&self, keep_last: usize) {
+        self.0.lock().unwrap().compaction = Some(HistoryCompaction { keep_last });
+    }
+
     /// Marks the acting core as having run to completion.
     pub fn finish(&self) {
         self.0.lock().unwrap().finished = true;
@@ -244,6 +273,7 @@ impl ActingResultsHandle {
             return_direct_eligible: inner.return_direct_eligible,
             finished: inner.finished,
             error: inner.error.clone(),
+            compaction: inner.compaction,
         }
     }
 }
