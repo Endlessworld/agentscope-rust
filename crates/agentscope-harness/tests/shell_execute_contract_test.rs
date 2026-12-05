@@ -361,10 +361,20 @@ async fn large_output_is_drained_capped_and_marked() {
         result.truncated,
         "the output cap was not reported: {result:?}"
     );
+    // One marker for both cuts: the head is kept, the tail (where a failing build puts its
+    // errors) is kept too, and the middle is what the marker accounts for.
     assert!(
-        result.output.contains("... Output truncated at"),
+        result.output.contains("... [truncated "),
         "the truncation marker is missing: {}",
         result.output.len()
+    );
+    assert!(
+        result.output.starts_with("0123456789abcdefghij"),
+        "the head must survive"
+    );
+    assert!(
+        result.output.trim_end().ends_with("0123456789abcdefghij"),
+        "the tail must survive"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
