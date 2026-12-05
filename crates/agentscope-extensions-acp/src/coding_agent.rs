@@ -1713,6 +1713,10 @@ impl AcpCodingAgent {
                             let _ = cx.send_notification(notification);
                         })
                         .await;
+                    // A loaded session takes over the subagents the previous process left
+                    // behind: their cards were just replayed from the records, and a resumable
+                    // one is announced as running again instead of reading as interrupted.
+                    session.restore_subagents().await;
                     let response = LoadSessionResponse::new()
                         .modes(modes)
                         .config_options(config_options);
@@ -1777,6 +1781,12 @@ impl AcpCodingAgent {
                         Ok(opened) => opened,
                         Err(error) => return responder.respond_with_error(error),
                     };
+                    // A resume takes over the subagents the previous process left behind
+                    // (a client update force-kills the old process mid-turn).
+                    let resumed = a_resume.get_session(&sid);
+                    if let Some(session) = resumed {
+                        session.restore_subagents().await;
+                    }
                     let response = ResumeSessionResponse::new()
                         .modes(modes)
                         .config_options(config_options);

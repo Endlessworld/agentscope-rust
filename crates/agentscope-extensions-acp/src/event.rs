@@ -4,7 +4,7 @@
 //! `AgiHarnessAgent`: maps text/thinking deltas and tool-call progress into ACP
 //! session updates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -980,6 +980,11 @@ pub struct SubagentMeta {
     pub model: Option<String>,
     /// Role the parent assigned to the child (its registered agent id).
     pub role: Option<String>,
+    /// Whether the card reports a run that stopped without an outcome and can be resumed.
+    ///
+    /// ACP has no `interrupted` idle reason, so the frame answers `cancelled`; this flag is the
+    /// part that tells a resumable stop from a real cancellation.
+    pub interrupted: Option<bool>,
 }
 
 impl SubagentMeta {
@@ -989,6 +994,7 @@ impl SubagentMeta {
             && self.completed_at.is_none()
             && self.model.is_none()
             && self.role.is_none()
+            && self.interrupted.is_none()
         {
             return None;
         }
@@ -1004,6 +1010,9 @@ impl SubagentMeta {
         }
         if let Some(value) = &self.role {
             meta.insert("role".to_string(), serde_json::json!(value));
+        }
+        if let Some(value) = self.interrupted {
+            meta.insert("interrupted".to_string(), serde_json::json!(value));
         }
         Some(meta)
     }
@@ -1124,7 +1133,10 @@ pub fn subagent_requires_action(parent: &SessionId, child: &str) -> SessionNotif
 /// `error`, or `cancelled`.
 pub fn stop_reason_for(outcome: &str, error: Option<&str>) -> IdleStopReason {
     match outcome {
-        "cancelled" => IdleStopReason::Cancelled,
+        // ACP has no `interrupted` idle reason: the turn stopped without finishing, so it answers
+        // `cancelled`. `_meta.interrupted` distinguishes the resumable case for a client that
+        // renders it differently.
+        "cancelled" | "interrupted" => IdleStopReason::Cancelled,
         "error" => IdleStopReason::Error(ErrorStopReason::new().error(AcpError::new(
             i32::from(ErrorCode::InternalError),
             error.unwrap_or("subagent failed").to_string(),
@@ -1212,6 +1224,56 @@ pub fn subagent_state(ev: &AgentEvent) -> Option<SubagentState> {
     }
 }
 
+/// `OpenIDEA`'s own `session/update` kind: what the agent still runs after a turn ended.
+///
+/// Not part of ACP. OpenIDEA stops an agent process once its task has been idle for a few
+/// minutes (its `release_when_idle`), and the only thing that holds that back is a non-empty
+/// `background_tasks` set fed by this update. Subagents reach it as `subagent_update` cards,
+/// which its idle release does not look at: a subagent outliving the turn it was started in
+/// would therefore lose its process, and its work, a few minutes later.
+pub(crate) const OPENIDEA_BACKGROUND_TASKS: &str = "openidea_background_tasks";
+
+/// The subagents a turn left working, as [`OPENIDEA_BACKGROUND_TASKS`] reports them.
+///
+/// The client keeps the agent up while the reported set is non-empty and starts its idle
+/// delay over when the last one finishes, so the update goes out exactly when the set
+/// changes: never a repeat of an equal set, and never without the closing `[]`.
+#[derive(Default)]
+pub struct OpenIdeaTasks {
+    running: BTreeSet<String>,
+}
+
+impl OpenIdeaTasks {
+    /// Notes that `child` started working or stopped; returns the update to send when that
+    /// changed the set of working subagents.
+    pub fn note(&mut self, child: &str, state: SubagentState) -> Option<serde_json::Value> {
+        let changed = match state {
+            SubagentState::Running => self.running.insert(child.to_string()),
+            SubagentState::Finished => self.running.remove(child),
+        };
+        changed.then(|| self.update())
+    }
+
+    /// The update reporting every working subagent as a background task of the session.
+    fn update(&self) -> serde_json::Value {
+        let tasks: Vec<serde_json::Value> = self
+            .running
+            .iter()
+            .map(|child| {
+                serde_json::json!({
+                    "task_id": child,
+                    "task_type": "subagent",
+                    "description": format!("subagent {child}"),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "sessionUpdate": OPENIDEA_BACKGROUND_TASKS,
+            "tasks": tasks,
+        })
+    }
+}
+
 /// Translates one `(child, event)` frame from the harness into the `session/update`s a client
 /// renders for that subagent.
 ///
@@ -1257,6 +1319,7 @@ pub fn subagent_notifications(
                 .get("role")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            interrupted: None,
         };
         tracker.metas.insert(child.to_string(), meta.clone());
         tracker.announced.insert(child.to_string());
@@ -2270,5 +2333,44 @@ mod tests {
             &mut tracker,
         );
         assert!(frames.is_empty(), "the reply was already streamed");
+    }
+
+    #[test]
+    fn openidea_background_tasks_follow_the_working_subagents() {
+        let mut tasks = OpenIdeaTasks::default();
+        let update = tasks
+            .note("child-1", SubagentState::Running)
+            .expect("a started subagent is reported");
+        assert_eq!(update["sessionUpdate"], OPENIDEA_BACKGROUND_TASKS);
+        let reported = update["tasks"].as_array().expect("tasks is an array");
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0]["task_id"], "child-1");
+
+        // The client compares the whole array: repeating an equal set is pure noise.
+        assert!(
+            tasks.note("child-1", SubagentState::Running).is_none(),
+            "a subagent already reported working is not reported again"
+        );
+
+        // A nested subagent keeps the set non-empty after its parent's turn ended.
+        let update = tasks
+            .note("child-2", SubagentState::Running)
+            .expect("a second subagent is reported");
+        assert_eq!(update["tasks"].as_array().unwrap().len(), 2);
+
+        // The last one finishing must still be reported: without the empty array the client
+        // would never release the process.
+        let update = tasks
+            .note("child-1", SubagentState::Finished)
+            .expect("one of two finished");
+        assert_eq!(update["tasks"].as_array().unwrap().len(), 1);
+        let empty = tasks
+            .note("child-2", SubagentState::Finished)
+            .expect("the last one finished");
+        assert_eq!(empty["tasks"], serde_json::json!([]));
+        assert!(
+            tasks.note("child-2", SubagentState::Finished).is_none(),
+            "a finished subagent it never saw working changes nothing"
+        );
     }
 }

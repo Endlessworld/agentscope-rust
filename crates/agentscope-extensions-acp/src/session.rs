@@ -106,6 +106,43 @@ enum ClientConnection {
     V2(agent_client_protocol::v2::ConnectionTo<Client>),
 }
 
+/// Delivers one client-private `session/update` on whichever transport the session speaks.
+///
+/// A v1 session writes it to its own connection; a v2 session publishes it on the session bus,
+/// which is what keeps the update flowing to whichever connection attached after a reload.
+/// `params` is the notification's payload (`sessionId` and `update`).
+fn deliver_raw(
+    sink_slot: &Arc<
+        Mutex<
+            Option<
+                Arc<dyn Fn(agent_client_protocol::v1::schema::SessionNotification) + Send + Sync>,
+            >,
+        >,
+    >,
+    client: &Option<Arc<AcpClientHandle>>,
+    session: &SessionId,
+    update: serde_json::Value,
+) {
+    let params = serde_json::json!({ "sessionId": session.to_string(), "update": update });
+    let bus = sink_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some();
+    #[cfg(feature = "acp-v2")]
+    if bus {
+        crate::v2::publish_raw(&session.to_string(), params);
+        return;
+    }
+    let _ = bus;
+    let Some(client) = client.as_ref() else {
+        return;
+    };
+    if let Err(error) = client.notify_raw(params) {
+        // Whoever would read it is gone; the subagent frames have the same fate.
+        tracing::debug!(%error, "client-private session update could not be delivered");
+    }
+}
+
 /// How long an interactive request may stay unanswered.
 ///
 /// The user genuinely needs time to read a permission prompt or fill in an elicitation form,
@@ -156,6 +193,25 @@ impl AcpClientHandle {
             ClientConnection::V1(connection) => connection.send_notification(notification),
             #[cfg(feature = "acp-v2")]
             ClientConnection::V2(connection) => crate::v2::notify(connection, notification),
+        }
+    }
+
+    /// Pushes a raw `session/update` notification to a v1 client.
+    ///
+    /// `params` is the notification's whole payload (`sessionId` and `update`). It exists for a
+    /// client-private update kind the typed schema cannot express (OpenIDEA's
+    /// `openidea_background_tasks`). v2 sessions publish through the session bus instead (see
+    /// [`deliver_raw`]).
+    pub(crate) fn notify_raw(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let notification = agent_client_protocol::UntypedMessage::new("session/update", params)?;
+        match &self.connection {
+            ClientConnection::V1(connection) => connection.send_notification(notification),
+            // v2 handles are routed through `deliver_raw`, which publishes on the bus.
+            #[cfg(feature = "acp-v2")]
+            ClientConnection::V2(_) => Ok(()),
         }
     }
 
@@ -4011,9 +4067,14 @@ impl AcpAgentSession {
         let parent = self.session_id.clone();
         let children = Arc::clone(&self.subagent_children);
         let agents = Arc::clone(&self.subagent_agents);
+        // OpenIDEA stops an agent process that looks idle and only its own
+        // `openidea_background_tasks` report holds it back; ACP has no "still working" signal
+        // once a turn's response is out. Report the subagents that outlive the turn instead.
+        let openidea = support.is_openidea() && support.supports_subagents();
         tokio::spawn(async move {
             let mut tracker = event::SubagentTracker::new()
                 .with_plan_operations(support.supports_plan_operations());
+            let mut openidea_tasks = event::OpenIdeaTasks::default();
             while let Some(frame) = events.recv().await {
                 let child = frame.child_session.clone();
                 // A card belongs to the transcript of whoever spawned the child: for a nested
@@ -4048,12 +4109,13 @@ impl AcpAgentSession {
                 }
                 // Keep the routing table in step with what the client was told: a child is
                 // cancellable only while it runs, whichever session spawned it.
-                match event::subagent_state(&frame.event) {
+                let state = event::subagent_state(&frame.event);
+                match state {
                     Some(event::SubagentState::Running) if support.supports_subagents() => {
                         children
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(child, parent.to_string());
+                            .insert(child.clone(), parent.to_string());
                     }
                     Some(event::SubagentState::Finished) => {
                         children
@@ -4069,6 +4131,15 @@ impl AcpAgentSession {
                             .remove(&child);
                     }
                     _ => {}
+                }
+                // The report belongs to the session the client opened, not to the subagent
+                // that spawned a nested child: that is the only one its idle release reads.
+                let update = openidea
+                    .then_some(state)
+                    .flatten()
+                    .and_then(|state| openidea_tasks.note(&child, state));
+                if let Some(update) = update {
+                    deliver_raw(&sink_slot, &client, &parent, update);
                 }
             }
         });
@@ -4131,6 +4202,37 @@ impl AcpAgentSession {
         for child in children {
             self.cancel_subagent(&SessionId::new(child));
         }
+    }
+
+    /// Re-activates subagents whose run was stopped by a crash, a product hand-off, or a stopped
+    /// conversation, and announces each one as running again.
+    ///
+    /// The announcement matters as much as the runs: a client that reconnects only gets the
+    /// terminal cards replayed, so a child that is being resumed would otherwise stay frozen on
+    /// the card it cached (or read "interrupted") while it is in fact working again.
+    ///
+    /// Returns how many children this process took over.
+    pub async fn restore_subagents(&self) -> usize {
+        let restored = self.agent.restore_subagents(&self.session_context()).await;
+        if restored.is_empty() {
+            return 0;
+        }
+        // The exposure frame the restore sends (see `AgentSpawnTool::announce_child`) is what
+        // flips the client's card, registers the child with the forwarder and feeds OpenIDEA's
+        // `openidea_background_tasks` set. Register it here as well so `session/status(child)`
+        // answers `open` before the forwarder drains that frame.
+        for child in &restored {
+            self.subagent_children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(child.child_session.clone(), self.session_id.to_string());
+        }
+        tracing::info!(
+            session = %self.session_id,
+            restored = restored.len(),
+            "restored interrupted subagents"
+        );
+        restored.len()
     }
 
     /// The slot the `ask_user` tool reads the live connection from. Shared with
@@ -4596,10 +4698,13 @@ impl AcpAgentSession {
         // `cancel` only moves the generation (it is synchronous), so the child traversal has to
         // happen here, where the caller already awaits: a cancelled parent must not leave the
         // subagent tasks it spawned running with nobody to receive their results.
+        //
+        // The children stay *resumable*: a stop is not a discard, and the next process (or the
+        // next prompt of this one) continues them instead of starting the work over.
         let session_id = self.session_id.to_string();
         self.agent
             .task_repository()
-            .cancel_session_tasks(&self.session_context(), &session_id)
+            .interrupt_session_tasks(&self.session_context(), &session_id)
             .await;
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -4930,6 +5035,7 @@ impl AcpAgentSession {
                         // record.
                         model: None,
                         role: Some(card.title.clone()),
+                        interrupted: (card.status == TaskStatus::Interrupted).then_some(true),
                     };
                     notifications.push(event::subagent_started(
                         &SessionId::new(owner.clone()),
@@ -4941,6 +5047,9 @@ impl AcpAgentSession {
                     let (outcome, error) = match card.status {
                         TaskStatus::Completed => ("success", None),
                         TaskStatus::Cancelled => ("cancelled", None),
+                        // No idle reason means "interrupted", which is what the restore right
+                        // after this replay mostly replaces with a `running` update.
+                        TaskStatus::Interrupted => ("interrupted", None),
                         _ => ("error", card.error),
                     };
                     notifications.push(event::subagent_idle(
@@ -5453,14 +5562,16 @@ struct ReplayCard {
 ///
 /// A child that ran several `agent_send` turns leaves one task per turn. The live client reused
 /// the card it was announced with, so the replay must do the same: one card spanning the whole
-/// life, reporting the state of the most recent turn. Non-terminal tasks are dropped — the
-/// previous process left them without a runner or a result, so any state would be invented.
+/// life, reporting the state of the most recent turn. A merely `Running`/`Pending` task is
+/// dropped — the previous process left it without a runner or a result, so any state would be
+/// invented — but `Interrupted` is replayed: it is the honest "stopped, can be resumed" state
+/// and the restore that follows flips it to running.
 fn fold_replay_cards(tasks: Vec<Arc<BackgroundTask>>) -> Vec<ReplayCard> {
     let mut cards: std::collections::BTreeMap<String, ReplayCard> =
         std::collections::BTreeMap::new();
     for task in tasks {
         let status = task.get_task_status();
-        if !status.is_terminal() {
+        if !status.is_terminal() && status != TaskStatus::Interrupted {
             continue;
         }
         let child = task
@@ -5590,9 +5701,28 @@ mod tests {
     #[test]
     fn a_running_task_is_not_replayed() {
         // No runner and no result survive a restart: reporting it as working or failed would
-        // both be invented.
+        // both be invented. (`Interrupted` is the exception, covered below.)
         let task = terminal_task("spawn-9", Some("sub-x"), 10, 20, TaskStatus::Running, None);
         assert!(super::fold_replay_cards(vec![task]).is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_task_is_replayed_as_interrupted() {
+        // The previous process left it without a runner or a result, but its work is kept: the
+        // card reports the honest "stopped, can be resumed" state, and the restore that follows
+        // turns it back to running.
+        let task = terminal_task(
+            "spawn-10",
+            Some("sub-y"),
+            10,
+            20,
+            TaskStatus::Interrupted,
+            Some("executor lost"),
+        );
+        let cards = super::fold_replay_cards(vec![task]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].child, "sub-y");
+        assert_eq!(cards[0].status, TaskStatus::Interrupted);
     }
 
     #[test]
