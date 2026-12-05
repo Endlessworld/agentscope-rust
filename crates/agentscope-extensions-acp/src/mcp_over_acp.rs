@@ -288,8 +288,7 @@ impl McpAcpConnection {
                 if let Some(session) = self.session_id.as_deref() {
                     request = request.session_id(v2_schema::SessionId::new(session));
                     if let Some(tool_call_id) = tool_call_id {
-                        request =
-                            request.tool_call_id(v2_schema::ToolCallId::new(tool_call_id));
+                        request = request.tool_call_id(v2_schema::ToolCallId::new(tool_call_id));
                     }
                 }
                 let response = connection.send_request(request).block_task().await?;
