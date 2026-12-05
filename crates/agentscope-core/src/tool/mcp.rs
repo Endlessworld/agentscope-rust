@@ -22,6 +22,11 @@ use super::tool::Tool;
 /// `McpTool.buildMetaMap(...)`: it carries `io.agentscope/toolCallId` and is
 /// `None` — not an empty map — when propagation is off, so the transport omits the
 /// `_meta` field entirely.
+/// 请求元数据里携带工具调用 id 的键（对齐 Java `McpTool.buildMetaMap`）。
+///
+/// `mcp/message` 用它把一次 MCP 请求归属到具体 ACP 工具调用（`toolCallId`）。
+pub const TOOL_CALL_ID_META_KEY: &str = "io.agentscope/toolCallId";
+
 pub type McpAsyncHandler = Box<
     dyn Fn(
             &McpTool,
@@ -187,7 +192,7 @@ impl McpTool {
         let mut meta = JsonMap::new();
         if let Some(call) = &ctx.tool_call {
             meta.insert(
-                "io.agentscope/toolCallId".to_string(),
+                TOOL_CALL_ID_META_KEY.to_string(),
                 serde_json::Value::String(call.id.clone()),
             );
         }

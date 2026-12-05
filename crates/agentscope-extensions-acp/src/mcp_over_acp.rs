@@ -17,12 +17,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use agent_client_protocol::v1::schema::{McpServerAcpId, MessageMcpRequest, MessageMcpResponse};
+use agent_client_protocol::v1::schema::{
+    McpServerAcpId, MessageMcpRequest, MessageMcpResponse, SessionId, ToolCallId,
+};
 #[cfg(feature = "acp-v2")]
 use agent_client_protocol::v2::{schema as v2_schema, ConnectionTo as V2ConnectionTo};
 use agent_client_protocol::{v1::ConnectionTo, Client};
 use agentscope_core::message::{ContentBlock, TextBlock, ToolResultBlock};
-use agentscope_core::tool::{McpTool, Toolkit};
+use agentscope_core::tool::{McpTool, Toolkit, TOOL_CALL_ID_META_KEY};
 
 /// A tool advertised by an ACP-transport MCP server (`tools/list`).
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +168,11 @@ pub struct McpAcpConnection {
     server_id: McpServerAcpId,
     /// Human-readable server name (used when bridging tools into a toolkit).
     name: String,
+    /// 归属信息：这条连接服务于哪个 ACP session（`mcp/message` 的 `sessionId`）。
+    ///
+    /// 它不参与路由（SDK 5.6.1 起 MCP 请求一律按 `serverId` 路由），只用于让客户端
+    /// 把 `tools/call` 对应到发起它的会话与工具调用。
+    session_id: Option<String>,
 }
 
 /// The ACP connection a bridged server answers over.
@@ -194,6 +201,7 @@ impl McpAcpConnection {
             connection: Some(AcpTransport::V1(connection)),
             server_id: server_id.into(),
             name: name.into(),
+            session_id: None,
         }
     }
 
@@ -208,12 +216,23 @@ impl McpAcpConnection {
             connection: Some(AcpTransport::V2(connection)),
             server_id: server_id.into(),
             name: name.into(),
+            session_id: None,
         }
     }
 
     /// The server name this connection was opened for.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// 记录这条连接所属的 ACP session。
+    ///
+    /// 带上之后，每次 `mcp/message` 都会声明它服务哪个会话，以及（`tools/call` 时）
+    /// 属于哪个工具调用；客户端据此把执行过程挂到对应的工具卡上。
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
     }
 
     /// Sends one wrapped MCP request (`mcp/message`) and returns the inner MCP
@@ -226,26 +245,53 @@ impl McpAcpConnection {
         method: &str,
         params: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<serde_json::Value, agent_client_protocol::Error> {
+        self.request_for(method, params, None).await
+    }
+
+    /// 与 [`Self::request`] 相同，但声明这次请求属于哪个工具调用。
+    ///
+    /// `tool_call_id` 会作为 `mcp/message` 的 `toolCallId` 发出去，客户端据此把执行
+    /// 过程挂到对应的工具卡上。协议要求 `toolCallId` 与 `sessionId` 成对出现，所以没有
+    /// session 时它会被忽略。
+    pub async fn request_for(
+        &self,
+        method: &str,
+        params: Option<serde_json::Map<String, serde_json::Value>>,
+        tool_call_id: Option<&str>,
+    ) -> Result<serde_json::Value, agent_client_protocol::Error> {
         let Some(connection) = &self.connection else {
             return Err(agent_client_protocol::Error::invalid_request()
                 .data("MCP-over-ACP is not available: the session has no client connection"));
         };
         match connection {
             AcpTransport::V1(connection) => {
-                let request =
+                let mut request =
                     MessageMcpRequest::new(self.server_id.clone(), next_request_id(), method)
                         .params(params);
+                if let Some(session) = self.session_id.as_deref() {
+                    request = request.session_id(SessionId::new(session));
+                    if let Some(tool_call_id) = tool_call_id {
+                        request = request.tool_call_id(ToolCallId::new(tool_call_id));
+                    }
+                }
                 let response = connection.send_request(request).block_task().await?;
                 response_payload(&self.name, response)
             }
             #[cfg(feature = "acp-v2")]
             AcpTransport::V2(connection) => {
-                let request = v2_schema::MessageMcpRequest::new(
+                let mut request = v2_schema::MessageMcpRequest::new(
                     v2_schema::McpServerAcpId::new(self.server_id.0.clone()),
                     next_request_id(),
                     method,
                 )
                 .params(params);
+                if let Some(session) = self.session_id.as_deref() {
+                    request = request.session_id(v2_schema::SessionId::new(session));
+                    if let Some(tool_call_id) = tool_call_id {
+                        request =
+                            request.tool_call_id(v2_schema::ToolCallId::new(tool_call_id));
+                    }
+                }
                 let response = connection.send_request(request).block_task().await?;
                 response_payload_v2(&self.name, response)
             }
@@ -264,13 +310,25 @@ impl McpAcpConnection {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<String, agent_client_protocol::Error> {
+        self.call_tool_for(name, arguments, None).await
+    }
+
+    /// 与 [`Self::call_tool`] 相同，但声明这次调用属于哪个 ACP 工具调用。
+    pub async fn call_tool_for(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        tool_call_id: Option<&str>,
+    ) -> Result<String, agent_client_protocol::Error> {
         let mut params = serde_json::Map::new();
         params.insert(
             "name".to_string(),
             serde_json::Value::String(name.to_string()),
         );
         params.insert("arguments".to_string(), arguments);
-        let result = self.request("tools/call", Some(params)).await?;
+        let result = self
+            .request_for("tools/call", Some(params), tool_call_id)
+            .await?;
         Ok(render_tool_result(&result))
     }
 
@@ -300,15 +358,23 @@ impl McpAcpConnection {
                         >,
                     > + Send
                     + Sync,
-            > = Box::new(move |_tool, args, _meta| {
-                // MCP-over-ACP has no `_meta` channel on the ACP request, so the
-                // propagated metadata is deliberately dropped here rather than being
-                // smuggled into the tool arguments.
+            > = Box::new(move |_tool, args, meta| {
+                // 工具调用的归属走 `mcp/message` 的 `toolCallId`（schema 1.22 起有该字段），
+                // 不再塞进工具参数；客户端据此把执行过程挂到对应的工具卡上。
                 let connection = connection.clone();
                 let tool_name = tool_name.clone();
+                let tool_call_id = meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(TOOL_CALL_ID_META_KEY))
+                    .and_then(|value| value.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 Box::pin(async move {
                     let arguments = serde_json::Value::Object(args);
-                    match connection.call_tool(&tool_name, arguments).await {
+                    match connection
+                        .call_tool_for(&tool_name, arguments, tool_call_id.as_deref())
+                        .await
+                    {
                         Ok(text) => Ok(ToolResultBlock::new(
                             "",
                             &tool_name,

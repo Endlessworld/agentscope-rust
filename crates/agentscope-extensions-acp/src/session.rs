@@ -4366,7 +4366,9 @@ impl AcpAgentSession {
             );
             return;
         };
-        let connection = client.connect_mcp_acp(&name, acp.server_id.clone());
+        let connection = client
+            .connect_mcp_acp(&name, acp.server_id.clone())
+            .with_session_id(self.session_id.to_string());
         // The stateless protocol has no handshake, so the first round-trip is tool
         // discovery; keep the same budget around it.
         match tokio::time::timeout(
