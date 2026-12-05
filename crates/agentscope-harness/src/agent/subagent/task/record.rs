@@ -48,6 +48,27 @@ pub struct TaskRecord {
     /// behaviour; the flag travels with the record so a completion detected after a restart
     /// still honours it.
     pub wake_on_completion: Option<bool>,
+    /// The prompt this record's latest run was given.
+    ///
+    /// Kept so a host that takes the record over can re-run the turn after the owning process
+    /// died. `None` on records written before the field existed (and on remote runs, whose input
+    /// lives on the remote side): such a record is not resumable.
+    pub prompt: Option<String>,
+    /// The user-facing label the spawn declared, so a resumed card keeps its name.
+    pub label: Option<String>,
+    /// Whether the run was spawned under plan mode; a replayed prompt must keep it.
+    pub plan_mode: bool,
+    /// The model the run used, when its declaration pinned one.
+    pub model: Option<String>,
+    /// Monotonic counter of the turns this child has been given (one per spawn / send / resume).
+    pub turn_seq: u64,
+    /// Whether a stopped run in this record may be resumed by a host.
+    ///
+    /// Written by the spawn/send path (a subagent turn is always worth continuing) and cleared
+    /// by an explicit per-task cancel, which is the user saying "do not continue this".
+    pub resumable: bool,
+    /// How many times a host has taken this record over to resume it.
+    pub resume_attempts: u32,
     /// Identity of the host process expected to run this task.
     ///
     /// A workspace may be shared by several processes, so "this process holds no handle for it"
@@ -83,6 +104,13 @@ impl Default for TaskRecord {
             remote_headers: None,
             version: 0,
             wake_on_completion: None,
+            prompt: None,
+            label: None,
+            plan_mode: false,
+            model: None,
+            turn_seq: 0,
+            resumable: false,
+            resume_attempts: 0,
             owner_instance_id: None,
         }
     }

@@ -27,11 +27,40 @@ use crate::agent::subagent::task::background::BackgroundTask;
 use crate::agent::subagent::task::repository::TaskRepository;
 use crate::agent::subagent::task::spec::TaskRunSpec;
 use crate::agent::subagent::task::{
-    task_session_key_from_runtime, RemoteSubmitContext, TaskLiveness,
+    task_session_key_from_runtime, RemoteSubmitContext, TaskLiveness, TaskResumeSpec, TaskStatus,
 };
 use crate::agent::subagent::{
     SharedModelSlot, SubagentDeclaration, SubagentSessionRepair, ToolkitProviderSlot,
+    SUBAGENT_INSTANCE_KEY,
 };
+
+/// How many times a record may be taken over before its resume budget is spent.
+///
+/// A child that keeps dying for the same reason must not be restarted forever: after the budget
+/// the record keeps reporting `Interrupted` for a human to inspect.
+const MAX_RESUME_ATTEMPTS: u32 = 3;
+
+/// The prompt a resumed turn is given when the original one already reached the child.
+///
+/// Replaying the original prompt would duplicate work the child already finished. The child's
+/// own journal holds the conversation, so the honest instruction is "continue"; the unknown
+/// tool outcomes the interruption left behind were already settled as interrupted by the
+/// repair hook and must not be replayed blindly.
+const RESUME_PROMPT: &str = "The previous run of this task was interrupted (the process running \
+     it restarted, or the conversation was stopped). Continue from where you stopped. Do not \
+     repeat work that is already finished in this session. Any tool call whose outcome the \
+     interruption left unknown was recorded as interrupted: verify its external effect before \
+     running it again.";
+
+/// A child this process re-activated from a record whose run stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredSubagent {
+    pub agent_id: String,
+    pub child_session: String,
+    pub task_id: String,
+    /// Whether the original prompt was replayed (the run had never reached the child).
+    pub replayed_prompt: bool,
+}
 
 /// A subagent instance spawned by [`AgentSpawnTool`], addressable via its
 /// `agent_key` (and optionally its `label`) for follow-up `agent_send` turns.
@@ -502,6 +531,10 @@ impl AgentSpawnTool {
 
     /// Registers a freshly created subagent under a new `agent_key` (and label),
     /// returning `(agent_key, child_session_id)`.
+    ///
+    /// Test-only: production callers mint the instance id before the agent is built (so the
+    /// child's journal is keyed by it) and register through [`Self::register_live_at`].
+    #[cfg(test)]
     fn register_live(
         &self,
         agent_id: &str,
@@ -656,6 +689,30 @@ impl AgentSpawnTool {
         ),
         String,
     > {
+        self.revive_inner(key, ctx, false).await
+    }
+
+    /// [`Self::revive`] with the ownership check relaxed for a caller that has already claimed
+    /// the record through [`TaskRepository::claim_task`](crate::agent::subagent::task::TaskRepository::claim_task).
+    ///
+    /// `claimed` skips the liveness refusal: after a claim the record names this process as the
+    /// owner, so the lease-based check would call it "still running" and reject the very resume
+    /// that claim authorised.
+    async fn revive_inner(
+        &self,
+        key: &str,
+        ctx: &ToolExecutionContext,
+        claimed: bool,
+    ) -> std::result::Result<
+        (
+            String,
+            String,
+            Arc<dyn CallableAgent>,
+            Option<Arc<dyn SubagentSessionRepair>>,
+            bool,
+        ),
+        String,
+    > {
         let unknown = || {
             format!(
                 "Error: Unknown or expired agent_key: {key}. Use agent_list to see active \
@@ -669,7 +726,7 @@ impl AgentSpawnTool {
             return Err(unknown());
         };
         let session = task_session_key_from_runtime(&ctx.runtime);
-        let lookup = RuntimeContext::default().with_session_id(&session);
+        let lookup = task_lookup(ctx, &session);
         let Some(record) = repo
             .list_tasks(&lookup, &session, None)
             .await
@@ -689,7 +746,7 @@ impl AgentSpawnTool {
         // Never drive a child session another live process is already running: two processes
         // writing one transcript would interleave their turns. A record left behind by a process
         // that died is fair game, which is what makes resuming after a crash work.
-        if !record.get_task_status().is_terminal() {
+        if !record.get_task_status().is_terminal() && !claimed {
             let liveness = repo
                 .non_terminal_liveness(&lookup, &session, record.task_id())
                 .await;
@@ -711,10 +768,10 @@ impl AgentSpawnTool {
                     .is_none()
             })
             .unwrap_or(true);
-        let Some((agent, repair)) = self
-            .manager
-            .create_agent_with_repair_if_present(&agent_id, &ctx_runtime(ctx))
-        else {
+        let Some((agent, repair)) = self.manager.create_agent_with_repair_if_present(
+            &agent_id,
+            &child_runtime(ctx, record.is_described().then_some(child_session.as_str())),
+        ) else {
             return Err(format!(
                 "Error: subagent '{agent_id}' (agent_key {key}) has a recorded task but is not \
                  registered in this process, so it cannot be revived."
@@ -736,6 +793,176 @@ impl AgentSpawnTool {
             hook.on_child_ready(parent.as_deref(), &child_session, &agent);
         }
         Ok((agent_id, child_session, agent, repair, pins_parent_model))
+    }
+
+    /// Announces a spawned-or-restored child in-band (Java
+    /// `AgentSpawnTool#withSubagentExposedEvent`).
+    ///
+    /// A restore re-announces the child on purpose: the forwarder's routing table, the client's
+    /// card state and OpenIDEA's `openidea_background_tasks` live set all died with the previous
+    /// process, and all three are derived from this `Running` frame. Without it a resumed child
+    /// would render nowhere and would not hold the process open.
+    fn announce_child(
+        &self,
+        key: &str,
+        agent_id: &str,
+        child_session: &str,
+        label: Option<&str>,
+        model: Option<String>,
+        parent: Option<&str>,
+    ) {
+        let exposure = SubagentExposure {
+            subagent_id: key.to_string(),
+            agent_id: agent_id.to_string(),
+            session_id: child_session.to_string(),
+            label: label.map(str::to_string),
+            model,
+            role: Some(agent_id.to_string()),
+            parent_session: parent.map(str::to_string),
+        };
+        if let Some(sink) = &self.exposure_sink {
+            sink.record(exposure.clone());
+        }
+        // A host rendering subagents reads the out-of-band channel, which has no middleware
+        // step to carry the exposure: send it here, before the child's first event.
+        if let Some(events) = &self.event_sink {
+            let _ = events.send(SubagentFrame {
+                parent_session: parent.map(str::to_string),
+                child_session: child_session.to_string(),
+                event: exposure.into_event(),
+            });
+        }
+    }
+
+    /// Re-activates the subagents whose run stopped without an outcome.
+    ///
+    /// A background run does not survive its process: a crash, a product hand-off or a stopped
+    /// conversation leaves the record (and the child's own journal) behind but nobody driving
+    /// it. Every resumable record is claimed, rebuilt and given its next turn — with the same
+    /// task id, so a client that reconnects sees the same card continue instead of a new one.
+    ///
+    /// The prompts differ on purpose: a run that never reached the child (`Pending`) is given
+    /// its original prompt, while one that was already working is told to continue. Replaying
+    /// the original prompt there would duplicate finished work.
+    pub async fn restore_stalled(&self, ctx: &ToolExecutionContext) -> Vec<RestoredSubagent> {
+        let Some(repo) = self.tasks.clone() else {
+            return Vec::new();
+        };
+        let session_id = task_session_key_from_runtime(&ctx.runtime);
+        let lookup = task_lookup(ctx, &session_id);
+        let mut restored = Vec::new();
+        for resume in repo.list_resumable(&lookup, &session_id).await {
+            if resume.resume_attempts >= MAX_RESUME_ATTEMPTS {
+                tracing::warn!(
+                    task = %resume.task_id,
+                    attempts = resume.resume_attempts,
+                    "subagent record exceeded its resume budget; leaving it interrupted"
+                );
+                continue;
+            }
+            let Some(child_session) = resume.child_session.clone() else {
+                continue;
+            };
+            // The child session is `sub-<uuid>`; the task key is the same uuid.
+            let Some(uuid) = child_session.strip_prefix("sub-") else {
+                continue;
+            };
+            if !repo.claim_task(&lookup, &session_id, &resume.task_id).await {
+                // Another live process owns it, or it settled between the read and the claim.
+                continue;
+            }
+            let key = format!("agent:{}:{uuid}", resume.agent_id);
+            let Ok((agent_id, child_session, agent, repair, pins_parent_model)) =
+                self.revive_inner(&key, ctx, true).await
+            else {
+                tracing::warn!(
+                    task = %resume.task_id,
+                    "subagent could not be rebuilt for a resume"
+                );
+                continue;
+            };
+            // Re-announce the child before its first event: the previous process' routing
+            // table, the client's card and (for OpenIDEA) the `openidea_background_tasks` live
+            // set all died with it, and all three are rebuilt from this `Running` frame.
+            let parent = self.host_session();
+            self.announce_child(
+                &key,
+                &agent_id,
+                &child_session,
+                resume.spec.label.as_deref(),
+                agent.model_name(),
+                parent.as_deref(),
+            );
+            let replayed_prompt = matches!(resume.status, TaskStatus::Pending);
+            let prompt = if replayed_prompt {
+                resume.spec.prompt.clone()
+            } else {
+                RESUME_PROMPT.to_string()
+            };
+            let effective_prompt = self.build_prompt(&prompt, resume.spec.plan_mode);
+            let pinned_model = if pins_parent_model {
+                self.model_slot.as_ref().and_then(|slot| slot.get())
+            } else {
+                None
+            };
+            let child_budget = self.child_budget(&JsonMap::new());
+            let events = self.event_sink.clone();
+            let live = Arc::clone(&self.live);
+            let finished_key = key.clone();
+            let turn_lock = self.turn_lock(&key);
+            let task_child_session = child_session.clone();
+            let host_session = parent.clone();
+            let spec = TaskRunSpec::Adopted {
+                future: tokio::spawn(async move {
+                    let _release = FinishedOnDrop {
+                        live,
+                        key: finished_key,
+                    };
+                    // The child journal has one writer: a resume of a run that is still
+                    // unwinding waits instead of failing to open the session.
+                    let _serial = match turn_lock {
+                        Some(lock) => Some(lock.lock_owned().await),
+                        None => None,
+                    };
+                    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                        run_child_turn(
+                            agent,
+                            repair,
+                            effective_prompt,
+                            JsonMap::new(),
+                            task_child_session,
+                            host_session,
+                            events,
+                            pinned_model,
+                            child_budget,
+                        ),
+                    ))
+                    .await;
+                    match outcome {
+                        Ok(result) => result,
+                        Err(panic) => panicked_turn(&panic),
+                    }
+                }),
+                child_session: Some(child_session.clone()),
+                wake_on_completion: None,
+            }
+            // Keep the wake policy the original submission carried: a resume must not turn a
+            // "do not wake me" child into one that starts a turn for the parent.
+            .with_wake_on_completion(resume.wake_on_completion);
+            repo.put_task(&lookup, &resume.task_id, &agent_id, &session_id, spec)
+                .await;
+            // The description must survive the rewrite: `put_task` starts a fresh record, and
+            // without it the next process could not resume this run again.
+            repo.describe_task(&lookup, &session_id, &resume.task_id, resume.spec.clone())
+                .await;
+            restored.push(RestoredSubagent {
+                agent_id,
+                child_session,
+                task_id: resume.task_id,
+                replayed_prompt,
+            });
+        }
+        restored
     }
 
     /// Marks a child's last run finished, releasing it from the registry's eviction budget.
@@ -960,13 +1187,19 @@ impl Tool for AgentSpawnTool {
         // same one), so the run lands in the session that queries and delivers it.
         let session_id = task_session_key_from_runtime(&ctx.runtime);
 
+        // A child's journal is per *instance*: mint the id before the agent is built so the
+        // factory derives the child session from it. A declaration-derived id would make two
+        // children of one declaration share a transcript (one could read and write the other's
+        // history), and would make a resume collide with a sibling's writer lease.
+        let instance_uuid = uuid::Uuid::new_v4();
+        let instance = format!("sub-{instance_uuid}");
         // Local targets are instantiated eagerly so the spawned instance stays
         // addressable via `agent_key`/`label` for later `agent_send` turns.
         let local_agent = if remote.is_none() {
-            match self
-                .manager
-                .create_agent_with_repair_if_present(&agent_id, &ctx_runtime(&ctx))
-            {
+            match self.manager.create_agent_with_repair_if_present(
+                &agent_id,
+                &child_runtime(&ctx, Some(&instance)),
+            ) {
                 Some(pair) => Some(pair),
                 None => {
                     return Ok(ToolResultBlock::error(format!(
@@ -1012,7 +1245,11 @@ impl Tool for AgentSpawnTool {
             remote_spec(decl, &agent_id, &effective_prompt)
         } else {
             let (exec_agent, repair) = local_agent.expect("local agent");
-            let (key, child_session) = self.register_live(
+            let key = format!("agent:{agent_id}:{instance_uuid}");
+            let child_session = instance.clone();
+            self.register_live_at(
+                key.clone(),
+                child_session.clone(),
                 &agent_id,
                 label.as_deref(),
                 Arc::clone(&exec_agent),
@@ -1026,29 +1263,16 @@ impl Tool for AgentSpawnTool {
                 hook.on_child_ready(parent.as_deref(), &child_session, &exec_agent);
             }
             // The subagent is now user-addressable, so announce it in-band (Java
-            // `AgentSpawnTool#withSubagentExposedEvent`).
-            let exposure = SubagentExposure {
-                subagent_id: key.clone(),
-                agent_id: agent_id.clone(),
-                session_id: child_session.clone(),
-                label: label.clone(),
-                model: exec_agent.model_name(),
-                role: Some(agent_id.clone()),
-                parent_session: parent.clone(),
-            };
-            if let Some(sink) = &self.exposure_sink {
-                sink.record(exposure.clone());
-            }
-            // A host rendering subagents reads the out-of-band channel, which has no middleware
-            // step to carry the exposure: send it here, before the child task is spawned below,
+            // `AgentSpawnTool#withSubagentExposedEvent`), before the child task is spawned below,
             // so the announcement always precedes the child's first event.
-            if let Some(events) = &self.event_sink {
-                let _ = events.send(SubagentFrame {
-                    parent_session: parent.clone(),
-                    child_session: child_session.clone(),
-                    event: exposure.into_event(),
-                });
-            }
+            self.announce_child(
+                &key,
+                &agent_id,
+                &child_session,
+                label.as_deref(),
+                exec_agent.model_name(),
+                parent.as_deref(),
+            );
             header = format!("{}\n", spawn_header(&key, &agent_id, &child_session));
             let turn_lock = self.turn_lock(&key);
             let live = Arc::clone(&self.live);
@@ -1107,6 +1331,26 @@ impl Tool for AgentSpawnTool {
                  registered by the task repository."
             )));
         }
+
+        // Persist what the run was asked to do. The record used to keep only the outcome, so a
+        // crash left nothing to rebuild the turn from; this description is what makes a resume
+        // possible (and what keeps the resumed card's label).
+        repo.describe_task(
+            &rt,
+            &session_id,
+            &task_id,
+            TaskResumeSpec {
+                prompt,
+                label: label.clone(),
+                plan_mode: plan_active,
+                model: declaration
+                    .as_ref()
+                    .and_then(|decl| decl.model.clone())
+                    .filter(|id| !id.trim().is_empty()),
+                resumable: true,
+            },
+        )
+        .await;
 
         {
             // Drop the handles of tasks that already settled: the map used to keep every
@@ -1510,6 +1754,41 @@ fn ctx_runtime(ctx: &ToolExecutionContext) -> agentscope_core::agent::RuntimeCon
     rt
 }
 
+/// Rebuilds the [`RuntimeContext`] a child is materialised under, naming its instance.
+///
+/// The instance id is what makes the child's journal per instance (`sub-<uuid>`). Pass `None`
+/// only for records written before the description existed: those children journal under the
+/// declaration-derived id and must keep doing so, or a rebuilt child would open a fresh
+/// journal and lose the conversation it already had.
+fn child_runtime(
+    ctx: &ToolExecutionContext,
+    instance: Option<&str>,
+) -> agentscope_core::agent::RuntimeContext {
+    let mut rt = ctx_runtime(ctx);
+    if let Some(instance) = instance {
+        rt.metadata.insert(
+            SUBAGENT_INSTANCE_KEY.to_string(),
+            serde_json::json!(instance),
+        );
+    } else {
+        // A legacy child (a record without a description) must never inherit an instance id
+        // from its parent's runtime map: it would journal under the parent's instance session.
+        rt.metadata.remove(SUBAGENT_INSTANCE_KEY);
+    }
+    rt
+}
+
+/// The context the task repository must be queried under.
+///
+/// The record was written from this call's runtime (user + session), and a store-backed
+/// filesystem namespaces by both: a lookup built from the session id alone would answer from
+/// the default domain, find no record, and write a second one in the wrong namespace.
+fn task_lookup(ctx: &ToolExecutionContext, session: &str) -> RuntimeContext {
+    let mut rt = ctx_runtime(ctx);
+    rt.session_id = Some(session.to_string());
+    rt
+}
+
 /// A non-blank string entry of the tool runtime map.
 fn runtime_str<'a>(runtime: &'a JsonMap, key: &str) -> Option<&'a str> {
     runtime
@@ -1606,6 +1885,7 @@ impl Tool for AgentSendTool {
         };
         let host_session = self.spawn.host_session();
         let events = self.spawn.event_sink.clone();
+        let spec_prompt = message.clone();
         let live = Arc::clone(&self.spawn.live);
         let finished_key = key.clone();
         let turn_lock = self.spawn.turn_lock(&key);
@@ -1660,6 +1940,21 @@ impl Tool for AgentSendTool {
                  registered by the task repository."
             )));
         }
+
+        // A follow-up turn is resumable too: the process can die mid-turn as well.
+        repo.describe_task(
+            &rt,
+            &session_id,
+            &task_id,
+            TaskResumeSpec {
+                prompt: spec_prompt,
+                label: None,
+                plan_mode: false,
+                model: None,
+                resumable: true,
+            },
+        )
+        .await;
 
         Ok(ToolResultBlock::text(format!(
             "agent_key: {key}\nagent_id: {agent_id}\nstatus: delivered\ntask_id: {task_id}\n\
@@ -3289,6 +3584,96 @@ mod tests {
             .expect("agent_send")
             .text_content();
         assert!(text.contains("still running"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_child_session_is_derived_from_the_instance_id() {
+        use crate::agent::subagent::{derive_child_session_id, SubagentDeclaration};
+        let mut ctx = ToolExecutionContext::default();
+        ctx.runtime
+            .insert("sessionId".to_string(), serde_json::json!("sess-1"));
+        let decl = SubagentDeclaration::new("researcher", "sub", "");
+        // Legacy form: the declaration and its parent name the journal. Two children of one
+        // declaration would share it, which is why the spawn path mints an instance id.
+        assert_eq!(
+            derive_child_session_id(&decl, &ctx_runtime(&ctx)),
+            "researcher@sess-1"
+        );
+        let first = child_runtime(&ctx, Some("sub-1111"));
+        let second = child_runtime(&ctx, Some("sub-2222"));
+        assert_eq!(derive_child_session_id(&decl, &first), "sub-1111");
+        assert_eq!(derive_child_session_id(&decl, &second), "sub-2222");
+    }
+
+    #[tokio::test]
+    async fn a_crashed_subagent_turn_is_restored_after_a_restart() {
+        // Scenario: the client is force-killed mid-turn (a product update) and restarts. The
+        // task record and the child's own journal survive; nothing is driving the run any more.
+        // A restore must pick the record up, rebuild the child under the *same* instance id and
+        // continue it under the *same* task id, so the reconnected client sees one card
+        // continue instead of a new one starting over.
+        let dir = std::env::temp_dir().join(format!("asr_restore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs: Arc<dyn crate::filesystem::Filesystem> =
+            Arc::new(crate::filesystem::LocalFilesystem::sandboxed(&dir));
+        let repo = Arc::new(crate::agent::subagent::task::WorkspaceTaskRepository::new(
+            Arc::clone(&fs),
+            "parent",
+        ));
+        const UUID: &str = "8c153eaf-ed6c-4511-ba9e-bc2ede9624da";
+        const CHILD: &str = "sub-8c153eaf-ed6c-4511-ba9e-bc2ede9624da";
+        let mut record =
+            crate::agent::subagent::task::TaskRecord::new("task-1", "researcher", "parent", "sess");
+        record.status = crate::agent::subagent::task::TaskStatus::Running;
+        record.sub_session_id = Some(CHILD.to_string());
+        record.owner_instance_id = Some("crashed-instance".to_string());
+        record.resumable = true;
+        record.prompt = Some("inspect the parser".to_string());
+        let mut records = std::collections::BTreeMap::new();
+        records.insert("task-1".to_string(), record);
+        fs.write(
+            &RuntimeContext::default(),
+            "agents/parent/tasks/sess.json",
+            &serde_json::to_string(&records).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let tool = AgentSpawnTool::new(Arc::new(DefaultAgentManager::new(&[echo_entry()])))
+            .with_task_repository(Arc::clone(&repo) as Arc<dyn TaskRepository>);
+        let mut ctx = ToolExecutionContext::default();
+        ctx.runtime
+            .insert("sessionId".to_string(), serde_json::json!("sess"));
+
+        let restored = tool.restore_stalled(&ctx).await;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].task_id, "task-1");
+        assert_eq!(restored[0].child_session, CHILD);
+        // The turn had already reached the child, so it is told to continue instead of replaying
+        // a prompt that would duplicate finished work.
+        assert!(!restored[0].replayed_prompt);
+
+        // The run really started and settled under the same record.
+        let lookup = RuntimeContext::default().with_session_id("sess");
+        let mut status = None;
+        for _ in 0..100 {
+            status = repo
+                .get_task(&lookup, "sess", "task-1")
+                .await
+                .map(|task| task.get_task_status());
+            if status == Some(crate::agent::subagent::task::TaskStatus::Completed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            status,
+            Some(crate::agent::subagent::task::TaskStatus::Completed)
+        );
+        // A second restore finds nothing: the run this process owns must not start twice.
+        assert!(tool.restore_stalled(&ctx).await.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

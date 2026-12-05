@@ -112,10 +112,31 @@ impl ToolkitProviderSlot {
     }
 }
 
+/// Runtime metadata key naming the subagent instance whose session the child must journal under.
+///
+/// The spawn tool mints one instance id per spawned child (`sub-<uuid>`). It must reach
+/// [`derive_child_session_id`] through a stable key so the child's durable history is per
+/// instance instead of per declaration.
+pub const SUBAGENT_INSTANCE_KEY: &str = "agentscope.subagent.instance_id";
+
 /// `{name}[@{parentSessionId}][#{userId}]`, dropping blank segments; SHARED
 /// workspace subagents keep the legacy single-bucket form (mirrors Java
 /// `deriveChildSessionId`).
+///
+/// A runtime that names an instance id overrides the derivation: the spawn tool mints one
+/// `sub-<uuid>` per spawned child, and the child's journal must be per instance. Without it two
+/// children of the same declaration under one parent shared a single journal session, so a
+/// follow-up turn could read (and write) another child's transcript.
 pub fn derive_child_session_id(decl: &SubagentDeclaration, parent_rc: &RuntimeContext) -> String {
+    if let Some(instance) = parent_rc
+        .metadata
+        .get(SUBAGENT_INSTANCE_KEY)
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return instance.to_string();
+    }
     if decl.workspace_mode == SubagentWorkspaceMode::Shared {
         return decl.name.clone();
     }

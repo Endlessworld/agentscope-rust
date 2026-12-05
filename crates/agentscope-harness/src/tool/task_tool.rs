@@ -170,6 +170,7 @@ fn parse_status_filter(filter: Option<&str>) -> Option<TaskStatus> {
         "COMPLETED" => Some(TaskStatus::Completed),
         "FAILED" => Some(TaskStatus::Failed),
         "CANCELLED" => Some(TaskStatus::Cancelled),
+        "INTERRUPTED" => Some(TaskStatus::Interrupted),
         _ => None,
     }
 }

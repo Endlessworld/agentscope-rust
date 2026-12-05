@@ -12,6 +12,11 @@ pub enum TaskStatus {
     Completed,
     Failed,
     Cancelled,
+    /// A run that stopped without producing an outcome while its work was worth keeping: the
+    /// owner process died, or the owning session was stopped, and the record (plus the child's
+    /// own journal) is intact. Unlike [`TaskStatus::Cancelled`] this is **not** terminal: a host
+    /// that takes the record over resumes the turn instead of reporting a failure.
+    Interrupted,
 }
 
 impl TaskStatus {
@@ -23,7 +28,18 @@ impl TaskStatus {
         )
     }
 
-    /// Human-readable lowercase name (e.g. `"Running"`).
+    /// Whether a record in this state is a candidate for a host-driven resume.
+    ///
+    /// `Running` is included on purpose: after a crash the record still says `Running` until a
+    /// host settles it, and that is exactly when the resume has to be possible.
+    pub fn is_resumable(self) -> bool {
+        matches!(
+            self,
+            TaskStatus::Pending | TaskStatus::Running | TaskStatus::Interrupted
+        )
+    }
+
+    /// Human-readable name (e.g. `"Running"`).
     pub fn as_str(self) -> &'static str {
         match self {
             TaskStatus::Pending => "Pending",
@@ -31,6 +47,7 @@ impl TaskStatus {
             TaskStatus::Completed => "Completed",
             TaskStatus::Failed => "Failed",
             TaskStatus::Cancelled => "Cancelled",
+            TaskStatus::Interrupted => "Interrupted",
         }
     }
 }
