@@ -1,7 +1,7 @@
 {
   "id": "agentscope-rust",
   "name": "AgentScope Rust",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ACP-native coding agent with multi-provider models, tool permissions, session persistence and subagents.",
   "repository": "https://github.com/Endlessworld/agentscope-rust",
   "website": "https://github.com/Endlessworld/agentscope-rust/blob/main/crates/agentscope-extensions-acp/README.md",
@@ -13,34 +13,34 @@
   "distribution": {
     "binary": {
       "darwin-aarch64": {
-        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.2.0/agentscope-acp-darwin-aarch64.tar.gz",
+        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.3.0/agentscope-acp-darwin-aarch64.tar.gz",
         "cmd": "./acp_harness_agent",
-        "sha256": "8a411f87eaa7d3208cb40c2aea3c5c7ae9e3392259d94f81a857dc512a6abac7"
+        "sha256": "47605949f83237758bf697e6bce4c3b8f9b21f7f72be6879125e6d9ff616e9d3"
       },
       "darwin-x86_64": {
-        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.2.0/agentscope-acp-darwin-x86_64.tar.gz",
+        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.3.0/agentscope-acp-darwin-x86_64.tar.gz",
         "cmd": "./acp_harness_agent",
-        "sha256": "a530dc7edfe5233625ed359f5780b544d134a6d43270f36fbc61e10f1c4e740f"
+        "sha256": "bb2b71e2ba176f7f87fc490b92ef38b825f7948220d2b0461e90827e9a75bfce"
       },
       "linux-aarch64": {
-        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.2.0/agentscope-acp-linux-aarch64.tar.gz",
+        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.3.0/agentscope-acp-linux-aarch64.tar.gz",
         "cmd": "./acp_harness_agent",
-        "sha256": "ed2deeb4245eb0a400d9874e1d8501bd24ddc60f455c341ce579af5f0d54ab87"
+        "sha256": "ada6b1cd4fe2924da098eb965b208f2b4c23ef3b0bfd50b7500dfc36e0bb2230"
       },
       "linux-x86_64": {
-        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.2.0/agentscope-acp-linux-x86_64.tar.gz",
+        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.3.0/agentscope-acp-linux-x86_64.tar.gz",
         "cmd": "./acp_harness_agent",
-        "sha256": "38e9408787797b339749c2c38553d539204cc636c66d0028a3f68a63384a0e38"
+        "sha256": "412e2b3bde6a3e33748cf567de171066ab025dbca0c61e749bcad6ac948e61c3"
       },
       "windows-aarch64": {
-        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.2.0/agentscope-acp-windows-aarch64.zip",
+        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.3.0/agentscope-acp-windows-aarch64.zip",
         "cmd": "./acp_harness_agent.exe",
-        "sha256": "acc5a0657129482adebac931b8920952957c7842671cfbdca302b15630f51a5e"
+        "sha256": "8364e2bcbe0384eef226e0f572ce4c55991f5036c36fb8b03c7b668ac8ecb8e0"
       },
       "windows-x86_64": {
-        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.2.0/agentscope-acp-windows-x86_64.zip",
+        "archive": "https://github.com/Endlessworld/agentscope-rust/releases/download/v0.3.0/agentscope-acp-windows-x86_64.zip",
         "cmd": "./acp_harness_agent.exe",
-        "sha256": "aceeb6fa190170f09d2d4679a5207feba39de9212d9fde87d5b286e43cf41b50"
+        "sha256": "4cb900ff7c30a7d671a5cd0d425f06b3ff89b5b0d02827f5b506e4a69f3cf27a"
       }
     }
   }
