@@ -274,7 +274,7 @@ crate 已加入根 `Cargo.toml` 的 `members`，依赖 `rquickjs = "0.14"`（已
 `fs` / `http` 工具仍可用，不编 QuickJS：
 
 ```toml
-agentscope-extensions-script = { version = "0.2.0", default-features = false } # no QuickJS
+agentscope-extensions-script = { version = "0.3.0", default-features = false } # no QuickJS
 ```
 
 **facade（`agentscope-rs`）**：

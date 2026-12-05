@@ -12,7 +12,7 @@ AgentScope Rust 的装配层：`HarnessAgent` 把一个 `agentscope-core` 的 ag
 
 ```toml
 [dependencies]
-agentscope-harness = "0.2.0"
+agentscope-harness = "0.3.0"
 ```
 
 需要最小体积时关掉默认 feature：`default-features = false` 会去掉内置 SQLite 索引（`lite`），

@@ -43,7 +43,7 @@ agentscope-extensions-higress = { workspace = true, optional = true }
 agentscope-extensions-judge = { workspace = true, optional = true }
 # Explicit (not `workspace = true`) so `default-features = false` is honoured: the base
 # `script` feature ships the fs/http tools only; `script-js` opts into the QuickJS engine.
-agentscope-extensions-script = { version = "0.2.0", path = "../agentscope-extensions-script", optional = true, default-features = false }
+agentscope-extensions-script = { version = "0.3.0", path = "../agentscope-extensions-script", optional = true, default-features = false }
 agentscope-durable = { workspace = true, optional = true }
 agentscope-durable-sqlite = { workspace = true, optional = true }
 agentscope-durable-adapter-agentscope = { workspace = true, optional = true }

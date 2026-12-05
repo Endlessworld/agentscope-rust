@@ -134,15 +134,12 @@ jobs:
           echo "QEMU_AARCH64=$qemu" >> "$GITHUB_ENV"
           echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
 
-      - name: cargo build (embedded profile, lite features)
+      - name: cargo build (embedded profile, sqlite variant)
         shell: bash
         run: |
-          cargo +nightly build --locked \
-            --profile $PROFILE_DIR \
-            --config .cargo/config.embedded.toml \
-            --target ${{ matrix.target }} \
-            -p agentscope-extensions-acp \
-            --no-default-features --features lite --bins
+          # 发布产物统一走 xtask 的 `sqlite` 变体：durable + SQLite store + acp-v2 + script。
+          cargo run --quiet --package xtask -- acp build sqlite \
+            --profile embedded --target ${{ matrix.target }}
 
       - name: smoke test (ACP handshake + auth methods)
         if: matrix.smoke
@@ -150,7 +147,7 @@ jobs:
         run: |
           exe=acp_harness_agent
           case '${{ matrix.platform }}' in windows-*) exe=acp_harness_agent.exe ;; esac
-          bin="target/${{ matrix.target }}/$PROFILE_DIR/$exe"
+          bin="target/acp/$PROFILE_DIR/sqlite/$exe"
           req='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"terminal":true}}}'
           # 跨架构产物必须真的跑起来才算 smoke：
           #   linux-aarch64 → qemu-user + 交叉 sysroot（/usr/aarch64-linux-gnu）
@@ -180,8 +177,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/$env:PROFILE_DIR/acp_harness_agent.exe" dist/
-          Copy-Item "target/${{ matrix.target }}/$env:PROFILE_DIR/acp_agent_cli.exe" dist/
+          Copy-Item "target/acp/$env:PROFILE_DIR/sqlite/acp_harness_agent.exe" dist/
+          Copy-Item "target/acp/$env:PROFILE_DIR/sqlite/acp_agent_cli.exe" dist/
           Copy-Item crates/agentscope-extensions-acp/README.md dist/README.md
           Copy-Item LICENSE dist/LICENSE
           Get-ChildItem dist | Format-Table Name, Length
@@ -193,8 +190,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/$PROFILE_DIR/acp_harness_agent" dist/
-          cp "target/${{ matrix.target }}/$PROFILE_DIR/acp_agent_cli" dist/
+          cp "target/acp/$PROFILE_DIR/sqlite/acp_harness_agent" dist/
+          cp "target/acp/$PROFILE_DIR/sqlite/acp_agent_cli" dist/
           cp crates/agentscope-extensions-acp/README.md dist/README.md
           cp LICENSE dist/LICENSE
           chmod +x dist/acp_harness_agent dist/acp_agent_cli
@@ -229,20 +226,16 @@ jobs:
           key: embedded-arm64
           workspaces: '. -> target'
 
-      - name: cargo build (embedded profile, lite features)
+      - name: cargo build (embedded profile, sqlite variant)
         shell: bash
         run: |
-          cargo +nightly build --locked \
-            --profile $PROFILE_DIR \
-            --config .cargo/config.embedded.toml \
-            --target aarch64-pc-windows-msvc \
-            -p agentscope-extensions-acp \
-            --no-default-features --features lite --bins
+          cargo run --quiet --package xtask -- acp build sqlite \
+            --profile embedded --target aarch64-pc-windows-msvc
 
       - name: smoke test (ACP handshake + auth methods)
         shell: bash
         run: |
-          bin="target/aarch64-pc-windows-msvc/$PROFILE_DIR/acp_harness_agent.exe"
+          bin="target/acp/$PROFILE_DIR/sqlite/acp_harness_agent.exe"
           req='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"terminal":true}}}'
           first=$(printf '%s\n' "$req" | "$bin" 2>/dev/null | head -1)
           echo "$first"
@@ -255,8 +248,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/aarch64-pc-windows-msvc/$env:PROFILE_DIR/acp_harness_agent.exe" dist/
-          Copy-Item "target/aarch64-pc-windows-msvc/$env:PROFILE_DIR/acp_agent_cli.exe" dist/
+          Copy-Item "target/acp/$env:PROFILE_DIR/sqlite/acp_harness_agent.exe" dist/
+          Copy-Item "target/acp/$env:PROFILE_DIR/sqlite/acp_agent_cli.exe" dist/
           Copy-Item crates/agentscope-extensions-acp/README.md dist/README.md
           Copy-Item LICENSE dist/LICENSE
           Compress-Archive -Path dist/* -DestinationPath 'agentscope-acp-windows-aarch64.zip'
@@ -271,7 +264,8 @@ jobs:
   # Android：产物给 APK 塞进 jniLibs（targetSdk>=29 只允许 exec nativeLibraryDir 下的
   # lib*.so），所以落盘时重命名为 `libacp_harness_agent.so`。
   # 构建方式与 `acp-agent-ui/scripts/build-android.mjs` 一致：stable + embedded profile、
-  # 默认 features、NDK clang 当链接器（`-C link-arg=--target=<abi>24`）。
+  # NDK clang 当链接器（`-C link-arg=--target=<abi>24`）；features 与桌面发布包对齐，
+  # 同样编进 durable + SQLite。
   # 跑不了 smoke（要 bionic + 设备），改成静态检查 ELF 架构与 bionic 依赖。
   # 与 windows-aarch64 同理：失败不阻塞其它平台发版。
   build-android:
@@ -327,13 +321,16 @@ jobs:
             echo "AR_${key}=$llvm/llvm-ar"
           } >> "$GITHUB_ENV"
 
-      - name: cargo build (embedded profile, default features)
+      - name: cargo build (embedded profile, sqlite features)
         shell: bash
         run: |
+          # Android 不走 build-std（NDK 链接器 + stable），所以直接调 cargo；
+          # durable-sqlite 让产物与桌面发布包一样默认使用 SQLite 会话后端。
           cargo build --locked \
             --profile $PROFILE_DIR \
             --target ${{ matrix.target }} \
             -p agentscope-extensions-acp \
+            --features durable-sqlite \
             --bin acp_harness_agent
 
       - name: check artifact (ELF machine + bionic)
@@ -416,7 +413,73 @@ jobs:
           files: artifacts/*
           generate_release_notes: true
           body: |
-            ACP binaries built with the `embedded` profile + `lite` features.
+            ACP 可执行产物使用 `embedded` profile + `sqlite` 变体构建
+            （durable 运行时 + SQLite 会话后端 + ACP v2 + 内嵌脚本引擎）。
+
+            ## 新增功能特性
+
+            **ACP / IDE 接入**
+
+            - ACP v2 协议实现（会话 / 终端 / 子代理 / 队列），v1/v2 同进程按 `protocolVersion` 路由；
+              新增 `session/fork`（含系统提示与 MCP 继承）与 `session/load` 的 thinking 块回放。
+            - `initialize` 广告私有扩展特性清单；`providers/set` 透传 `_meta`，模型表与启停状态正常落盘；
+              子代理流式内容保留子会话 `sessionId`。
+            - `execute` 工具：命令进程注册表、客户端取消、按 32KB/50ms 合批的流式输出，支持模型生成的短标题。
+            - 双工作区 roots 声明与扩展 `fs/list`；stdio 传输改用 256KB 管道。
+
+            **durable 运行时**
+
+            - 三段式账本、无 broker Hands、job 面四个动作、delegation 目标带 `detached` / `wakeOnCompletion`。
+            - 队列输入控制：`steer` / 排队输入编辑 / 排队转插话 / 取消活动 turn（#4522）；工具输出分页（#4443）。
+            - checkpoint 前缀帧（P-frame）：累计分配 -82%、磁盘 -37%；提交缓存跳过重复 journal 读。
+            - 子代理作业控制面与会话事件推送（#4572 / #4573）；session 级 fork、轮询容忍与可选异步等待。
+            - journal 按宿主/版本隔离，`durable.v1` 契约校验。
+
+            **core / harness**
+
+            - 对话内自压缩，压缩判断只认 provider 计数；迭代上限请求一次总结；预算超限压缩后最佳努力发送。
+            - 流式结构化输出；工具声明式元数据与结构化返回；工具错误分类、重复失败守卫、journal 重放索引。
+            - 目录索引 `catalog.v1.idx`；system prompt 两段化保住 prompt cache 前缀。
+            - 学习式上下文窗口（未知窗口 64k 回退）、子代理回合预算按进展续期、未确认完成队列成为唤醒真源。
+            - 团队协调补齐看板/邮箱/计划能力；Windows 预热 pwsh 进程池；工具结果驱逐/剪枝按声明元数据。
+            - transcript 输入去重中间件（#4535）。
+
+            **模型 provider**
+
+            - Gemini thinking 分代际、DashScope 音频块与 qwen4 多模态路由；OpenAI `finish_reason` 容错与带内错误。
+            - 流式工具调用分片按调用合并、缺失 id 时合成稳定备用 id；截断流恢复时补齐中断调用元数据。
+
+            **扩展**
+
+            - 新增 `agentscope-extensions-script`（rquickjs）并接入 ACP。
+            - sandbox k8s claim TTL 暴露到 spec；judge 支持自定义 endpoint path；agui 消息 name 映射与出站媒体三源；
+              postgresql 前缀 LIKE 转义。
+
+            ## 主要 Bug 修复
+
+            - 子代理崩溃可诊断（panic hook、Windows 未处理异常过滤器、16MB 栈）并按 turn 串行化，
+              避免进程静默消失与 journal 写者冲突。
+            - 修复 ACP v2 帧总线重复 attach 导致旧转发任务泄漏、前端正文成倍重复。
+            - `turn/output` 纳入 projection 折叠，修复 checkpoint `state digest` 误报。
+            - journal 工具 offload 的延后事实不再冒充会话消息；checkpoint digest 按帧内对话校验。
+            - 工具结果不再因 U+0000 断送会话；`web_fetch` 容忍裸百分号。
+            - 子代理完成提示不再永久写入上下文；子代理/团队/计划状态提醒改为尾部追加，守住 prompt cache 前缀。
+            - 文件枚举按归一化键合并并拒绝穿透 root（#4071）；journal 发现跳过外来 head、投影保留权限。
+            - 模型请求 499 纳入可重试状态；子代理预算与模型声明不再被子代理/父级互相覆盖。
+            - 调度器未注册任务触发失败、await 截止时间不随轮询续期（#4532 #4508）。
+            - 媒体门禁按模型 id 判定，未知模型不再被当成纯文本。
+
+            ## 升级须知
+
+            - crates.io 上全部 crate 同步到 `0.3.0`（含 `agentscope-core` / `agentscope-harness` / durable 与
+              extension 系列）；升级依赖时请整组同步，内部 path 依赖的版本要求已一并更新。
+            - 预编译 ACP 包从旧的 `lite`（仅原生驱动）改为 `sqlite` 构建：默认带 durable 运行时与 SQLite 会话后端，
+              同时包含 ACP v2 与内嵌脚本引擎；不再提供「无 durable」预编译包，需要时用
+              `cargo xtask acp build native|durable --profile release` 自建。
+            - `execute` 工具的 `title` 参数改为必填（仅 UI 元数据，不影响执行）。
+            - 会话格式仍为 v2（与 0.2.0 相同），0.2.0 写入的会话可直接读取。
+
+            完整体检对比见下方 **Full Changelog**（`v0.2.0...v0.3.0`）。
 
             下载后解压，包含：
 

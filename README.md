@@ -173,16 +173,17 @@ agentscope-rust/
 
 ### 从 crates.io 引入
 
-workspace 已具备发布元数据，当前版本为 `0.2.0`：
+workspace 已具备发布元数据，当前版本为 `0.3.0`：
 
 ```toml
 [dependencies]
-agentscope-core = "0.2.0"
-agentscope-harness = "0.2.0"
+agentscope-core = "0.3.0"
+agentscope-harness = "0.3.0"
 ```
 
 > `0.2.0` 是**硬切换**版本：会话格式升到 v2、`session` → `journal` / `thread` 全量重命名、
 > 删除 `AgentSession` / `SessionAnswer` / `controlplane`。升级前先读 [`docs/rust/release-0.2.0/MIGRATION_0.2.0.md`](docs/rust/release-0.2.0/MIGRATION_0.2.0.md)。
+> `0.3.0` 保持会话格式 v2，升级须知见 [`docs/rust/release-0.3.0/MIGRATION_0.3.0.md`](docs/rust/release-0.3.0/MIGRATION_0.3.0.md)。
 
 ### 从源码构建
 
@@ -251,10 +252,10 @@ cargo run -p agentscope-extensions-acp --bin acp_agent_cli
 ```
 
 不想自己编译的话，[Releases](https://github.com/Endlessworld/agentscope-rust/releases) 提供
-多平台预编译包（`embedded` profile + `lite` features，单个压缩包约 4～6 MB、解压后约 12 MB）。
-`lite` 会同时关掉 `durable`，因此**预编译包只带原生驱动**：会话历史落在
-`<cwd>/.agentscope/acp-sessions/`，没有跨进程续跑与崩溃原子性；需要这些保证请用
-`cargo xtask acp build durable|sqlite` 自建：
+多平台预编译包（`embedded` profile + `sqlite` 变体）。预编译包带 durable 运行时与 SQLite
+会话后端：会话历史落在 `<workspace>/.agentscope/durable/durable.db`，支持跨进程续跑、
+崩溃原子结算，以及插话 / 排队 / 暂停；需要更轻的「无 durable」二进制时用
+`cargo xtask acp build native --profile embedded` 自建：
 
 | 平台 | 压缩包 | 二进制 |
 | --- | --- | --- |
@@ -320,6 +321,7 @@ cargo xtask acp upx sqlite --profile embedded    # UPX 打包 + 完整性校验�
 | `docs/migrations/MIGRATION_PLAN.md` | 迁移方案：可行性、依赖映射、技术难点、测试策略 |
 | `docs/migrations/MIGRATION_GAP_TRACKER.md` | core / harness 迁移进度与缺口清单 |
 | `docs/rust/release-0.2.0/MIGRATION_0.2.0.md` | 0.2.0 迁移须知：会话格式 v2 硬切、重命名/删除的 API、升级与回退 |
+| `docs/rust/release-0.3.0/MIGRATION_0.3.0.md` | 0.3.0 升级须知：新能力清单、行为变更、ACP 预编译包切到 sqlite |
 | `docs/migrations/extensions/EXTENSIONS_MIGRATION_PLAN.md` | 26 个扩展 crate 的迁移编排与回执约定 |
 | `docs/migrations/extensions/*__GAP_TRACKER.md` | 各扩展模块的进度 tracker（单一事实来源） |
 | `docs/migrations/DURABLE_MIGRATION_PLAN.md` · `docs/migrations/extensions/DURABLE_API_DESIGN.md` | durable 运行时的 D1–D7 决策、里程碑与 API |

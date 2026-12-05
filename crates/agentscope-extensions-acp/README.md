@@ -4,7 +4,7 @@
 任何实现了 ACP 的编辑器 / 客户端都能把它当作编码助手用——读改文件、执行 shell、加载 skills、
 派发子智能体、自动压缩上下文。附带的 REPL 客户端可以在没有 IDE 的情况下直接验证。
 
-> 状态：`0.2.0`。协议实现基于 [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol) 5.0.0（schema 1.15.1，v1 协议线）。
+> 状态：`0.3.0`。协议实现基于 [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol) 5.0.0（schema 1.15.1，v1 协议线）。
 
 ## 两个可执行文件
 
@@ -42,12 +42,12 @@
 - **运行时切换**：`AGENTSCOPE_TURN_DRIVER=native` 选原生驱动；未设置、拼错或空值一律保持 durable——两种历史存放位置不可互换，不能靠“猜”切过去。构建里没有 `durable` feature 时只有一个驱动，该变量被忽略。
 - **SQLite 后端**：编译 `durable-sqlite` 后默认用 `<workspace>/.agentscope/durable/durable.db`；`AGENTSCOPE_DURABLE_STORE=file` 保留 FileStore，无需重新构建。
 - **掉电语义**：FileStore 是“进程崩溃安全、掉电不安全”（不 `fsync`）；重要部署请在文件系统层做快照。
-- **插话 / 排队 / 暂停只在 durable 驱动下可用**：它们依赖 durable 的 Turn 准入与控制通道；`native` 构建（含 `lite` 预编译包）遇到这些扩展会回错误，`queue/list` 永远是空。
+- **插话 / 排队 / 暂停只在 durable 驱动下可用**：它们依赖 durable 的 Turn 准入与控制通道；`native` 构建（`lite` / 无 durable）遇到这些扩展会回错误，`queue/list` 永远是空。
 
 ## 安装
 
 ```bash
-cargo install agentscope-extensions-acp --version 0.2.0
+cargo install agentscope-extensions-acp --version 0.3.0
 
 # 或从源码（仓库根目录）
 cargo install --path crates/agentscope-extensions-acp
@@ -56,7 +56,7 @@ cargo install --path crates/agentscope-extensions-acp
 要求 Rust 1.89+。默认 feature 是 `rusqlite` + `durable`：前者是 bundled SQLite（工作区索引），
 后者是默认的 durable turn 驱动。按需裁剪：
 
-- `--no-default-features --features lite`：不编 C 引擎，索引降级为目录扫描；同时**不编译 durable**，只剩原生驱动（发布包即此组合）。
+- `--no-default-features --features lite`：不编 C 引擎，索引降级为目录扫描；同时**不编译 durable**，只剩原生驱动。
 - `--features durable-sqlite`：在 durable 之上启用 SQLite 会话后端（默认即 `durable.db`）。
 - `--features alloc-stats`：诊断构建，`[mem]` 行报告真实堆占用。
 

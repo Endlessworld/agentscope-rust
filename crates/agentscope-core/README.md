@@ -11,7 +11,7 @@ memory、状态（`AgentState` + 版本 CAS）、journal 与 tracing。
 
 ```toml
 [dependencies]
-agentscope-core = "0.2.0"
+agentscope-core = "0.3.0"
 ```
 
 要求 Rust 1.89+（见 `rust-version`）。

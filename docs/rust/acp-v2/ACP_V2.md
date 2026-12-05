@@ -49,7 +49,7 @@ cargo xtask acp build sqlite                      # xtask 各变体自动带 acp
 POST initialize {protocolVersion:1, clientInfo, clientCapabilities, ...}
   → protocolVersion=1, agentCapabilities, agentInfo
 POST initialize {protocolVersion:2, info, capabilities}
-  → protocolVersion=2, capabilities, info=agentscope-coding-agent/0.2.0
+  → protocolVersion=2, capabilities, info=agentscope-coding-agent/0.3.0
   → capabilities._meta = {"io.animus/caps":["providers","authStatus"]}
   → session._meta = {"io.animus/sessionCaps":["delete",...,"options"]}
 POST initialize {protocolVersion:1, ...}  （第三条连接）

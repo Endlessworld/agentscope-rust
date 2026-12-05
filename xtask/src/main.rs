@@ -1,7 +1,8 @@
 //! Workspace task runner.
 //!
 //! ```text
-//! cargo xtask acp build <variant> [--profile release|embedded] [--features <list>] [--no-script]
+//! cargo xtask acp build <variant> [--profile release|embedded] [--target <triple>]
+//!                                [--features <list>] [--no-script]
 //! cargo xtask acp upx   <variant> [--profile release|embedded]
 //! cargo xtask acp registry <artifacts-dir> [--out <file>]
 //! cargo xtask publish   [--dry-run] [--sleep <secs>]
@@ -20,7 +21,9 @@
 //! time. `all` builds every variant.
 //!
 //! The *base* feature is `rusqlite` for the release profile and `lite` for the
-//! embedded one, mirroring the hand-written scripts this replaces. Both
+//! embedded one, mirroring the hand-written scripts this replaces. `--target`
+//! forwards a cross-compilation triple to cargo and copies the binaries out of
+//! `target/<triple>/<profile>/` instead of `target/<profile>/`. Both
 //! binaries of a variant land in `target/acp/<profile>/<variant>/`; they must
 //! keep their names side by side because `acp_agent_cli` spawns
 //! `acp_harness_agent` from its own directory.
@@ -33,7 +36,8 @@ const USAGE: &str = "\
 xtask -- workspace task runner
 
 usage:
-  cargo xtask acp build <variant> [--profile release|embedded] [--features <list>] [--no-script]
+  cargo xtask acp build <variant> [--profile release|embedded] [--target <triple>]
+                                 [--features <list>] [--no-script]
   cargo xtask acp upx   <variant> [--profile release|embedded]
   cargo xtask acp registry <artifacts-dir> [--out <file>]
   cargo xtask publish   [--dry-run] [--sleep <secs>]
@@ -55,6 +59,9 @@ profiles:
   acp       same flags as release, but panic = unwind: an ACP server build, so a panic in a
             task is reported instead of silently killing the process
   embedded  size-optimised profile, requires nightly + rust-src (build-std)
+
+target:
+  --target <triple>   cross-compile; artifact source is target/<triple>/<profile>/
 
 features:
   Every build adds `script` (the embedded JS/QuickJS engine) by default.
@@ -97,6 +104,7 @@ fn run() -> Result<(), String> {
     let mut words: Vec<String> = Vec::new();
     let mut extra_features: Vec<String> = Vec::new();
     let mut no_script = false;
+    let mut target: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -127,6 +135,10 @@ fn run() -> Result<(), String> {
                 }
             }
             "--no-script" => no_script = true,
+            "--target" => {
+                let value = args.next().ok_or("--target needs a triple")?;
+                target = Some(value);
+            }
             "--help" | "-h" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -144,9 +156,15 @@ fn run() -> Result<(), String> {
             print!("{USAGE}");
             Ok(())
         }
-        ["acp", "build", variant] => variants(variant)?
-            .into_iter()
-            .try_for_each(|variant| build(profile, variant, &extra_features, no_script)),
+        ["acp", "build", variant] => variants(variant)?.into_iter().try_for_each(|variant| {
+            build(
+                profile,
+                variant,
+                target.as_deref(),
+                &extra_features,
+                no_script,
+            )
+        }),
         ["acp", "upx", variant] => variants(variant)?
             .into_iter()
             .try_for_each(|variant| upx(profile, variant)),
@@ -250,6 +268,7 @@ fn variants(name: &str) -> Result<Vec<Variant>, String> {
 fn build(
     profile: Profile,
     variant: Variant,
+    target: Option<&str>,
     extra_features: &[String],
     no_script: bool,
 ) -> Result<(), String> {
@@ -283,11 +302,17 @@ fn build(
         &features,
         "--bins",
     ]);
+    if let Some(triple) = target {
+        command.args(["--target", triple]);
+    }
 
     eprintln!(
-        "[xtask] acp build {}/{} (features: {features})",
+        "[xtask] acp build {}/{}{} (features: {features})",
         profile.name(),
-        variant.name()
+        variant.name(),
+        target
+            .map(|triple| format!(" target {triple}"))
+            .unwrap_or_default()
     );
     let status = command
         .status()
@@ -304,7 +329,11 @@ fn build(
         .map_err(|error| format!("cannot create {}: {error}", out_dir.display()))?;
     for bin in BINS {
         let file = exe_name(bin);
-        let source = root.join("target").join(profile.name()).join(&file);
+        let mut profile_dir = root.join("target");
+        if let Some(triple) = target {
+            profile_dir = profile_dir.join(triple);
+        }
+        let source = profile_dir.join(profile.name()).join(&file);
         let target = out_dir.join(&file);
         std::fs::copy(&source, &target)
             .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
