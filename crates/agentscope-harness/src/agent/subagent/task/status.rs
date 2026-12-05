@@ -11,6 +11,8 @@ pub enum TaskStatus {
     Running,
     Completed,
     Failed,
+    /// Cancellation was requested. The underlying execution may still be unwinding, so this is
+    /// terminal for observation but not a promise that resources were released.
     Cancelled,
     /// A run that stopped without producing an outcome while its work was worth keeping: the
     /// owner process died, or the owning session was stopped, and the record (plus the child's

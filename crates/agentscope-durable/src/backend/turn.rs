@@ -354,6 +354,10 @@ pub(super) fn control(
                 expect_revision(&turn, command.expected_revision)?;
                 if turn.status.terminal() || turn.status == TurnStatus::Paused {
                     status = "settled";
+                } else if turn.cancel {
+                    // Cancellation outranks a pause. Letting a pause overwrite `Cancelling`
+                    // made a cancelled turn report `Running` after a resume.
+                    return Err(DurableError::conflict("Turn is stopping"));
                 } else {
                     turn.pause_requested = true;
                     turn.status = if turn.owner.is_some() {
@@ -382,7 +386,19 @@ pub(super) fn control(
                 }
                 turn.pause_requested = false;
                 turn.revision += 1;
-                turn.status = if turn.waiting.is_some() || turn.any_unsettled_tool() {
+                turn.status = if turn.cancel {
+                    // Never resurrect a cancelled turn as running. A paused turn has no
+                    // writer, so a `Cancelling` status lets the tick settle its effects and
+                    // end it as `Cancelled`.
+                    if turn.epoch == 0 {
+                        settles = true;
+                        TurnStatus::Cancelled
+                    } else {
+                        TurnStatus::Cancelling
+                    }
+                } else if turn.has_wake_witness() {
+                    // Same witness as `derive_status`: a pending tool alone is not a wake
+                    // condition, so it must fall through to Running and be advanced.
                     TurnStatus::Waiting
                 } else if turn.epoch == 0 {
                     TurnStatus::Queued

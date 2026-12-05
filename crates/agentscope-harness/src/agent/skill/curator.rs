@@ -3,8 +3,10 @@
 //! `SkillUsageStore`, `SkillCandidate`).
 //!
 //! Pure-function transitions walk every agent-tracked skill and move
-//! `ACTIVE -> STALE -> ARCHIVED` based on the latest activity timestamp. Pinned
-//! and draft skills are skipped. The LLM umbrella pass is a dry-run report only.
+//! `ACTIVE -> STALE -> ARCHIVED` based on the latest activity timestamp. A skill that already
+//! crossed both cutoffs goes directly `ACTIVE -> ARCHIVED` (the archive check runs first), which
+//! is intentional: there is no useful Stale window left for it. Pinned and draft skills are
+//! skipped. The LLM umbrella pass is a dry-run report only.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -229,6 +231,24 @@ impl SkillCuratorConfig {
             backup_retention: 5,
         }
     }
+
+    /// Rejects a configuration whose cutoffs cannot form a `Stale` window.
+    ///
+    /// The transitions check the archive cutoff before the stale one, so
+    /// `archive_after_days <= stale_after_days` would make `Stale` either unreachable or
+    /// immediately overwritten.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.stale_after_days <= 0 {
+            return Err("stale_after_days must be > 0".to_string());
+        }
+        if self.archive_after_days <= self.stale_after_days {
+            return Err(format!(
+                "archive_after_days ({}) must be > stale_after_days ({})",
+                self.archive_after_days, self.stale_after_days
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Persistent state for [`SkillCurator`], kept in `skills/.curator_state.json`.
@@ -315,6 +335,15 @@ impl SkillCurator {
         config: SkillCuratorConfig,
         archive: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
+        // An inverted window silently disables the Stale stage; fall back to the conservative
+        // defaults instead of failing the whole curator (or panicking at startup).
+        let config = match config.validate() {
+            Ok(()) => config,
+            Err(error) => {
+                tracing::error!(%error, "invalid skill curator config; using defaults");
+                SkillCuratorConfig::defaults()
+            }
+        };
         Self {
             filesystem,
             usage_store,
@@ -583,6 +612,19 @@ mod tests {
         let json = s.to_json().unwrap();
         let back = SkillCuratorState::from_json_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn an_inverted_age_window_is_rejected() {
+        let mut config = SkillCuratorConfig::defaults();
+        assert!(config.validate().is_ok());
+
+        config.archive_after_days = config.stale_after_days;
+        assert!(config.validate().is_err());
+
+        config.stale_after_days = 0;
+        config.archive_after_days = 90;
+        assert!(config.validate().is_err());
     }
 
     #[test]

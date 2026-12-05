@@ -305,6 +305,25 @@ async fn shutdown_monitor_force_terminates_after_the_timeout() {
         "the monitor must terminate the shutdown"
     );
     assert_eq!(mgr.get_state(), ShutdownState::Terminated);
+    assert!(
+        mgr.active_request_ids().is_empty(),
+        "a forced termination must abandon the active request map"
+    );
+}
+
+#[tokio::test]
+async fn registering_after_termination_is_ignored() {
+    let mgr = GracefulShutdownManager::new();
+    assert!(mgr.perform_graceful_shutdown().await);
+    assert!(mgr.await_termination(Some(Duration::from_secs(1))).await);
+
+    mgr.register_request_with_id("late");
+    assert!(
+        mgr.active_request_ids().is_empty(),
+        "a terminated manager must not accept new work"
+    );
+    assert!(mgr.try_register_request_with_id("late-2").is_err());
+    assert!(mgr.try_register_request().is_err());
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@
 | `docs/migrations/extensions/` | 迁移**模块级**文档：各模块 `*__GAP_TRACKER.md`（单一事实来源）、`EXTENSIONS_*` 汇总、`_TEMPLATE*` |
 | `docs/migrations/extensions/history/` | 迁移执行历史归档（`*__MIGRATION_HISTORY.md`，只读，tracker 只留链接） |
 | `docs/rust/<功能或模块>/` | **Rust 侧专有**需求 / 设计 / 跟踪文档，按功能或模块分目录（如 `docs/rust/durable/`、`docs/rust/acp-v2/`） |
+| `docs/rust/formal-verification/` | **Rust 侧专有**：隐式状态机清单与 TLA+ 形式化模型（TLC 穷举配置、反例结论） |
 | `docs/schema/` | durable 记录格式的 JSON Schema 与样例（含 `verify.ps1`） |
 | `docs/ENVIRONMENT.md` | 全部环境变量参考 |
 

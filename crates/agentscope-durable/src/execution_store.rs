@@ -240,10 +240,27 @@ pub trait ExecutionStore: Send + Sync {
     // --- segment 3: confirm ----------------------------------------------
 
     /// Records the terminal result and drops the record from the due index.
+    ///
+    /// A `Pending` record was never sent, so settling it would confirm an effect that never
+    /// happened. `Unknown` is accepted: a late result is the explicit reconciliation of an
+    /// effect that may have happened. A repeat on `Settled` is idempotent when the result is
+    /// unchanged, and a conflict otherwise.
     fn finish(&self, execution_id: &str, result: &ExecutionResult) -> Result<()> {
         let mut record = self.get(execution_id)?.ok_or_else(|| {
             DurableError::not_found(format!("execution `{execution_id}` is not recorded"))
         })?;
+        match record.state {
+            DispatchState::Dispatched | DispatchState::Unknown => {}
+            DispatchState::Settled => {
+                if record.result.as_ref() == Some(result) {
+                    return Ok(());
+                }
+                return Err(DurableError::conflict("Execution is already settled"));
+            }
+            DispatchState::Pending => {
+                return Err(DurableError::conflict("Execution was never dispatched"));
+            }
+        }
         record.state = DispatchState::Settled;
         record.lease_until = None;
         record.result = Some(result.clone());
@@ -692,6 +709,55 @@ mod tests {
     }
 
     #[test]
+    fn finishing_a_never_dispatched_record_is_a_conflict() {
+        for store in stores() {
+            store.put(&record(DispatchState::Pending)).expect("put");
+            let error = store
+                .finish("exec-1", &ExecutionResult::succeeded(json!(null)))
+                .expect_err("a pending effect cannot be settled");
+            assert_eq!(error.code(), crate::ErrorCode::Conflict);
+            assert_eq!(
+                store.get("exec-1").expect("get").expect("record").state,
+                DispatchState::Pending
+            );
+        }
+    }
+
+    #[test]
+    fn finishing_a_settled_record_is_idempotent_for_the_same_result() {
+        for store in stores() {
+            store.put(&record(DispatchState::Dispatched)).expect("put");
+            let result = ExecutionResult::succeeded(json!({ "ok": true }));
+            store.finish("exec-1", &result).expect("first finish");
+            store
+                .finish("exec-1", &result)
+                .expect("the same ending replays");
+            let changed = ExecutionResult::succeeded(json!({ "ok": false }));
+            let error = store
+                .finish("exec-1", &changed)
+                .expect_err("a different ending conflicts");
+            assert_eq!(error.code(), crate::ErrorCode::Conflict);
+        }
+    }
+
+    #[test]
+    fn finishing_an_unknown_record_reconciles_it() {
+        for store in stores() {
+            store.put(&record(DispatchState::Unknown)).expect("put");
+            store
+                .finish(
+                    "exec-1",
+                    &ExecutionResult::succeeded(json!({ "late": true })),
+                )
+                .expect("a late result reconciles Unknown");
+            assert_eq!(
+                store.get("exec-1").expect("get").expect("record").state,
+                DispatchState::Settled
+            );
+        }
+    }
+
+    #[test]
     fn a_dispatch_record_survives_a_new_store_handle() {
         let dir = std::env::temp_dir().join(format!(
             "durable-execution-store-{}-{}",
@@ -727,6 +793,7 @@ mod tests {
             Arc::new(crate::store::file::FileStore::open(&dir).expect("store"));
         let ledger = RecordStoreExecutionStore::new(Arc::clone(&store));
         ledger.admit(&[request("exec-1")]).expect("admit");
+        ledger.begin("exec-1", 5_000).expect("begin");
         ledger
             .finish("exec-1", &ExecutionResult::succeeded(json!(null)))
             .expect("finish");
@@ -752,6 +819,7 @@ mod tests {
     fn a_settle_is_a_finish() {
         let store = MemoryExecutionStore::new();
         store.admit(&[request("exec-1")]).expect("admit");
+        store.begin("exec-1", 5_000).expect("begin");
         store
             .settle("exec-1", &ExecutionResult::succeeded(json!(null)))
             .expect("settle");

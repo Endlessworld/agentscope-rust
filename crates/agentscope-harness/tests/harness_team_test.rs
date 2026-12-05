@@ -24,6 +24,22 @@ fn team() -> (LocalTeamClient, &'static str) {
     (client, "t1")
 }
 
+fn gated_team() -> (LocalTeamClient, &'static str) {
+    let client = LocalTeamClient::new().with_plan_approval_gate(true);
+    client
+        .create_team(TeamCreateSpec {
+            id: "t1".into(),
+            name: "alpha".into(),
+            members: vec![
+                TeamMemberSpec::new("lead", TeamRole::Lead),
+                TeamMemberSpec::new("dev", TeamRole::Member),
+                TeamMemberSpec::new("qa", TeamRole::Member),
+            ],
+        })
+        .expect("team created");
+    (client, "t1")
+}
+
 #[test]
 fn create_task_and_claim_flow() {
     let (c, t) = team();
@@ -281,6 +297,47 @@ fn plan_review_flow() {
         c.reject_plan(t, &task.id, "lead", "nope").unwrap_err(),
         TeamError::InvalidArgument(_)
     ));
+}
+
+#[test]
+fn only_a_lead_can_decide_a_plan() {
+    let (c, t) = team();
+    let task = c
+        .create_task(t, "migrate", "", vec![], Some("dev"))
+        .unwrap();
+    c.submit_plan(t, &task.id, "dev", "plan").unwrap();
+
+    let err = c.approve_plan(t, &task.id, "dev").unwrap_err();
+    assert!(matches!(err, TeamError::Forbidden { .. }), "{err:?}");
+
+    let approved = c.approve_plan(t, &task.id, "lead").unwrap();
+    assert_eq!(approved.plan.unwrap().state, PlanState::Approved);
+}
+
+#[test]
+fn plan_approval_gate_is_opt_in() {
+    // Default: no plan is required (Java-compatible advisory workflow).
+    let (c, t) = team();
+    let task = c.create_task(t, "x", "", vec![], Some("dev")).unwrap();
+    c.claim_task(t, &task.id, "dev").unwrap();
+    assert_eq!(
+        c.complete_task(t, &task.id, "dev", "done").unwrap().status,
+        TeamTaskStatus::Done
+    );
+
+    // Opt-in: completion requires an Approved plan.
+    let (g, gt) = gated_team();
+    let task = g.create_task(gt, "y", "", vec![], Some("dev")).unwrap();
+    g.claim_task(gt, &task.id, "dev").unwrap();
+    let err = g.complete_task(gt, &task.id, "dev", "done").unwrap_err();
+    assert!(matches!(err, TeamError::PlanNotApproved(_)), "{err:?}");
+
+    g.submit_plan(gt, &task.id, "dev", "plan").unwrap();
+    g.approve_plan(gt, &task.id, "lead").unwrap();
+    assert_eq!(
+        g.complete_task(gt, &task.id, "dev", "done").unwrap().status,
+        TeamTaskStatus::Done
+    );
 }
 
 #[test]

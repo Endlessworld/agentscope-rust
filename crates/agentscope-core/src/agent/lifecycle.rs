@@ -81,7 +81,7 @@ impl ExecutionGuard {
     pub fn acquire() -> Result<ExecutionGuard> {
         let mgr = GracefulShutdownManager::instance();
         mgr.ensure_accepting_requests()?;
-        mgr.register_request();
+        mgr.try_register_request()?;
         Ok(ExecutionGuard)
     }
 }

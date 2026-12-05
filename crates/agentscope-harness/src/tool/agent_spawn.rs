@@ -2036,9 +2036,15 @@ impl Tool for AgentListTool {
             for task in recovered {
                 let child = task.sub_session_id().unwrap_or_default();
                 let uuid = child.strip_prefix("sub-").unwrap_or(child.as_str());
+                let execution = match task.get_task_status() {
+                    TaskStatus::Interrupted => "interrupted (resumable)",
+                    TaskStatus::Cancelled => "cancelled (execution may still be unwinding)",
+                    TaskStatus::Completed | TaskStatus::Failed => "finished",
+                    TaskStatus::Pending | TaskStatus::Running => "still running",
+                };
                 sb.push_str(&format!(
                     "- agent_key: agent:{}:{uuid}  agent_id: {}  session_id: {child}  \
-                     task_id: {}  status: {}\n",
+                     task_id: {}  status: {} (execution: {execution})\n",
                     task.agent_id(),
                     task.agent_id(),
                     task.task_id(),

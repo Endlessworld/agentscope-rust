@@ -82,7 +82,10 @@ impl Middleware for GracefulShutdownMiddleware {
 
         // 登记这一次请求（per-request 粒度）。
         let request_id = format!("req-{}", uuid::Uuid::new_v4());
-        manager.register_request_with_id(request_id.clone());
+        let request_id = match manager.try_register_request_with_id(request_id) {
+            Ok(request_id) => request_id,
+            Err(err) => return Box::pin(futures::stream::once(async move { Err(err) })),
+        };
 
         let inner = next(input);
         Box::pin(TrackedStream {

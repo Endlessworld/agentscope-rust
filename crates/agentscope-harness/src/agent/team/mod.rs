@@ -61,6 +61,9 @@ pub enum TeamError {
     TaskTerminal(String),
     #[error("task `{0}` has no submitted plan")]
     PlanNotSubmitted(String),
+    /// An opt-in completion gate requires the plan to be approved first.
+    #[error("task `{0}` has no approved plan")]
+    PlanNotApproved(String),
     /// The caller's role may not perform this operation.
     #[error("role {role} may not perform `{operation}`")]
     Forbidden { role: String, operation: String },
@@ -88,6 +91,7 @@ impl TeamError {
             | TeamError::TaskNotInProgress(_)
             | TeamError::TaskTerminal(_)
             | TeamError::PlanNotSubmitted(_)
+            | TeamError::PlanNotApproved(_)
             | TeamError::InvalidArgument(_) => ToolErrorKind::InvalidArgument,
             TeamError::Other(_) => ToolErrorKind::InternalError,
         }
@@ -643,7 +647,9 @@ pub trait TeamClient: Send + Sync {
         reason: &str,
     ) -> TeamResult<TeamTask>;
 
-    /// Marks the team completed (lead-only in role clipping).
+    /// Marks the team completed (lead-only in role clipping). This is a close marker, not a
+    /// guarantee that every task is terminal: callers should inspect `list_tasks` (the team
+    /// tool reports outstanding ids).
     fn complete_team(&self, team_id: &str) -> TeamResult<TeamInfo>;
 
     /// Whether any task on the board is still non-terminal. Used by blocking waits
@@ -728,13 +734,24 @@ impl TeamBoard {
 /// Single-node [`TeamClient`] with per-task versioned CAS updates.
 pub struct LocalTeamClient {
     boards: Mutex<HashMap<String, Arc<Mutex<TeamBoard>>>>,
+    /// Opt-in: when true, `complete_task` requires an `Approved` plan. The default is false,
+    /// which keeps the Java-compatible advisory plan workflow.
+    require_plan_approval: bool,
 }
 
 impl LocalTeamClient {
     pub fn new() -> Self {
         Self {
             boards: Mutex::new(HashMap::new()),
+            require_plan_approval: false,
         }
+    }
+
+    /// Requires `complete_task` to see an approved plan. Opt-in; the default keeps the
+    /// Java-compatible advisory plan workflow.
+    pub fn with_plan_approval_gate(mut self, required: bool) -> Self {
+        self.require_plan_approval = required;
+        self
     }
 
     /// Runs `f` with exclusive access to the team board, mapping a missing
@@ -1000,12 +1017,16 @@ impl TeamClient for LocalTeamClient {
         by: &str,
         result: &str,
     ) -> TeamResult<TeamTask> {
+        let require_plan = self.require_plan_approval;
         let task = self.cas_update(team_id, task_id, None, |t| {
             if t.is_terminal() {
                 return Err(TeamError::TaskTerminal(t.id.clone()));
             }
             if t.status != TeamTaskStatus::InProgress {
                 return Err(TeamError::TaskNotInProgress(t.id.clone()));
+            }
+            if require_plan && t.plan.as_ref().map(|plan| plan.state) != Some(PlanState::Approved) {
+                return Err(TeamError::PlanNotApproved(t.id.clone()));
             }
             t.status = TeamTaskStatus::Done;
             t.result = Some(result.to_string());
@@ -1316,6 +1337,26 @@ impl LocalTeamClient {
         state: PlanState,
         reason: Option<&str>,
     ) -> TeamResult<TeamTask> {
+        // Defense in depth: the tool layer already clips lead-only operations, but a host that
+        // calls `TeamClient` directly must not be able to self-approve a plan.
+        let role = self.with_board(team_id, |board| {
+            board
+                .members
+                .get(by)
+                .map(|member| member.role)
+                .ok_or_else(|| TeamError::MemberNotFound(by.to_string()))
+        })?;
+        if role != TeamRole::Lead {
+            return Err(TeamError::Forbidden {
+                role: format!("{role:?}"),
+                operation: match state {
+                    PlanState::Approved => "approve_plan",
+                    PlanState::Rejected => "reject_plan",
+                    PlanState::Submitted => "decide_plan",
+                }
+                .to_string(),
+            });
+        }
         let task = self.cas_update(team_id, task_id, None, |t| {
             let plan = t
                 .plan

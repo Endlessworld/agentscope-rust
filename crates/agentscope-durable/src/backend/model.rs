@@ -467,6 +467,20 @@ impl TurnData {
             .any(|tool| tool.result_state() == ExecutionState::Succeeded && !tool.applied)
     }
 
+    /// Facts that keep a turn legitimately `Waiting` without a fresh wait condition.
+    ///
+    /// A recovery budget or an applied-result marker already gives the next tick a reason to
+    /// wake the turn. A merely dispatched tool does *not*: the adapter has to carry a `waiting`
+    /// condition for that case.
+    pub fn has_persistent_witness(&self) -> bool {
+        self.recovery.is_some() || self.unapplied_tool()
+    }
+
+    /// Whether the current turn already has a reason to stay `Waiting`.
+    pub fn has_wake_witness(&self) -> bool {
+        self.waiting.is_some() || self.has_persistent_witness()
+    }
+
     pub fn current_run(&self) -> Option<&RunView> {
         self.last_run_id.as_ref().and_then(|id| self.runs.get(id))
     }

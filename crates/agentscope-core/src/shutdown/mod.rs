@@ -231,11 +231,30 @@ impl GracefulShutdownManager {
     /// 匿名登记一次请求。
     ///
     /// 登记会生成一个内部 id（`anon-<n>`），注销时按 FIFO 配对移除，因此活跃
-    /// 计数与 id 集合始终保持一致。
-    pub fn register_request(&self) {
+    /// 计数与 id 集合始终保持一致。关闭流程已开始时返回 `ShuttingDown`。
+    pub fn try_register_request(&self) -> Result<()> {
+        if self.get_state() != ShutdownState::Running {
+            return Err(crate::Error::ShuttingDown("agent is shutting down".into()));
+        }
         let id = format!("anon-{}", self.anonymous_seq.fetch_add(1, Ordering::SeqCst));
         self.anonymous.lock().unwrap().push_back(id.clone());
-        self.register_request_with_id(id);
+        match self.try_register_request_with_id(id.clone()) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.anonymous
+                    .lock()
+                    .unwrap()
+                    .retain(|queued| queued != &id);
+                Err(error)
+            }
+        }
+    }
+
+    /// 兼容包装：关闭流程开始时不再登记，只记录一条告警。
+    pub fn register_request(&self) {
+        if let Err(error) = self.try_register_request() {
+            tracing::warn!(%error, "graceful shutdown: anonymous request not registered");
+        }
     }
 
     /// 注销一次匿名登记的请求。
@@ -246,18 +265,43 @@ impl GracefulShutdownManager {
         }
     }
 
-    /// 按 id 登记一次请求（per-request 粒度）。
+    /// 按 id 登记一次请求；关闭流程已开始时返回 `ShuttingDown`。
     ///
-    /// 同一个 id 重复登记是幂等的（不会重复计数）。
+    /// 同一个 id 重复登记是幂等的（不会重复计数）。插入后会复查一次状态并把
+    /// 失败登记回滚，避免与 `perform_graceful_shutdown` 的竞态把请求带进
+    /// `Terminated`。
+    pub fn try_register_request_with_id(&self, request_id: impl Into<String>) -> Result<String> {
+        let request_id = request_id.into();
+        if self.get_state() != ShutdownState::Running {
+            return Err(crate::Error::ShuttingDown("agent is shutting down".into()));
+        }
+        {
+            let mut active = self.active.lock().unwrap();
+            active
+                .entry(request_id.clone())
+                .or_insert_with(|| ActiveRequestInfo {
+                    request_id: request_id.clone(),
+                    started_at: std::time::Instant::now(),
+                });
+            if self.get_state() != ShutdownState::Running {
+                active.remove(&request_id);
+                return Err(crate::Error::ShuttingDown("agent is shutting down".into()));
+            }
+        }
+        Ok(request_id)
+    }
+
+    /// 兼容包装：关闭流程已开始时不再登记，但调用方拿不到错误。
+    /// 需要拒绝语义的调用方应使用 [`Self::try_register_request_with_id`]。
     pub fn register_request_with_id(&self, request_id: impl Into<String>) -> String {
         let request_id = request_id.into();
-        let mut active = self.active.lock().unwrap();
-        active
-            .entry(request_id.clone())
-            .or_insert_with(|| ActiveRequestInfo {
-                request_id: request_id.clone(),
-                started_at: std::time::Instant::now(),
-            });
+        if let Err(error) = self.try_register_request_with_id(request_id.clone()) {
+            tracing::warn!(
+                %error,
+                request_id = %request_id,
+                "graceful shutdown: request not registered"
+            );
+        }
         request_id
     }
 
@@ -444,6 +488,7 @@ impl GracefulShutdownManager {
         let state = Arc::clone(&self.state);
         let config = Arc::clone(&self.config);
         let active = Arc::clone(&self.active);
+        let anonymous = Arc::clone(&self.anonymous);
         let terminated = Arc::clone(&self.terminated);
         let saver = Arc::clone(&self.state_saver);
         let started = Arc::clone(&self.shutdown_started);
@@ -494,6 +539,19 @@ impl GracefulShutdownManager {
                     }
                 }
                 state.store(STATE_TERMINATED, Ordering::SeqCst);
+                // A forced termination means no normal finalizer will drain the map. Take
+                // the abandoned requests out (and log them) so `Terminated` really means
+                // "nothing is active any more".
+                let abandoned = { std::mem::take(&mut *active.lock().unwrap()) };
+                if !abandoned.is_empty() {
+                    let ids: Vec<&str> = abandoned.keys().map(String::as_str).collect();
+                    tracing::warn!(
+                        count = abandoned.len(),
+                        request_ids = ?ids,
+                        "shutdown timeout: active requests abandoned"
+                    );
+                }
+                anonymous.lock().unwrap().clear();
                 terminated.notify_waiters();
                 break;
             }

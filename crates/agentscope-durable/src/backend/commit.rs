@@ -569,11 +569,7 @@ fn derive_status(turn: &TurnData, command: &Commit) -> Result<TurnStatus> {
     if next == TurnStatus::Succeeded && turn.unapplied_tool() {
         return Err(DurableError::invalid("Results have not been applied"));
     }
-    if next == TurnStatus::Waiting
-        && command.waiting.is_none()
-        && turn.recovery.is_none()
-        && !turn.unapplied_tool()
-    {
+    if next == TurnStatus::Waiting && command.waiting.is_none() && !turn.has_persistent_witness() {
         return Err(DurableError::invalid(
             "A waiting turn needs a wake condition",
         ));

@@ -352,6 +352,8 @@ impl TeamTool {
                 Ok(format!("Plan for `{}` rejected: {reason}", t.id))
             }
             "complete_team" => {
+                // Parity with Java: the board is marked completed even when tasks are still
+                // unsettled; the outstanding ids are reported so the lead can correct it.
                 let info = self.client.complete_team(&team)?;
                 let outstanding: Vec<String> = self
                     .client
