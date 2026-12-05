@@ -455,6 +455,7 @@ const PUBLISH_ORDER: &[&str] = &[
     "agentscope-extensions-skills",
     "agentscope-extensions-studio",
     "agentscope-extensions-training",
+    "agentscope-extensions-script",
     "agentscope-extensions-protocol",
     "agentscope-extensions-jdbc",
     "agentscope-extensions-mysql",
