@@ -38,7 +38,7 @@ pub use executor::ToolExecutor;
 pub use file::FilesystemTool;
 pub use group::{ToolGroup, ToolGroupBuilder, ToolGroupManager, ToolGroupScope};
 pub use interceptor::{InterceptorFuture, InterceptorNext, ToolCallInterceptor, ToolInvocation};
-pub use mcp::{McpAsyncHandler, McpTool};
+pub use mcp::{McpAsyncHandler, McpTool, TOOL_CALL_ID_META_KEY};
 pub use meta::ToolCallParamBuilder;
 pub use meta::{ExtendedModel, MetaToolFactory, SimpleExtendedModel, ToolCallParam};
 pub use process_registry::{

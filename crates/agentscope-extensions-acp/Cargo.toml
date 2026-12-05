@@ -27,7 +27,7 @@ agentscope-extensions-model = { workspace = true }
 # Optional embedded JS script engine over the ACP tool surface (behind the `script` feature).
 agentscope-extensions-script = { workspace = true, optional = true }
 agentscope-harness = { version = "0.3.0", path = "../agentscope-harness", default-features = false }
-agent-client-protocol = { version = "5.6.0", features = [
+agent-client-protocol = { version = "5.6.1", features = [
     # 5.0.0 起原生传输改为 opt-in（2.2.0 时在非 wasm 平台无条件可用）：
     #   - stdio     `Stdio` transport
     #   - process   `AcpAgent` / `AcpAgentConfig`（acp_agent_cli / 集成测试用）
@@ -76,7 +76,7 @@ tokio = { workspace = true, features = ["signal", "net"] }
 # `--ws` 模式：ACP 架在 SDK 自带的 HTTP + WebSocket 传输上（`AcpHttpServer` 的 WS upgrade），
 # 一条 WS 文本帧 = 一条 JSON-RPC 消息。`server` 特性会带入 axum 0.8（工作区其它 crate 仍是
 # 0.7，两者大版本不同、类型不互通，各自编译各自的）。
-agent-client-protocol-http = { version = "5.6.0", features = ["server"] }
+agent-client-protocol-http = { version = "5.6.1", features = ["server"] }
 # 只用于 `axum::serve`：把 SDK 组好的 Router 挂到 TCP 监听上。
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tracing = { workspace = true }
