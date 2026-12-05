@@ -1126,6 +1126,9 @@ pub struct HarnessAgentBuilder {
     processes: Option<Arc<agentscope_core::tool::ProcessRegistry>>,
     /// Windows-only size of the pre-warmed one-shot `pwsh` pool. Zero keeps the cold path.
     pwsh_pool_size: usize,
+    /// Optional argv prefix placed before `/bin/sh -c <command>` in shell tool calls
+    /// (empty by default: today's command line, byte for byte).
+    shell_prefix: Vec<String>,
     /// Extra path-prefix routes layered over the resolved filesystem (Java `filesystemRoute`).
     filesystem_routes: Vec<(String, Arc<dyn Filesystem>)>,
     /// Absolute roots the default local filesystems accept beyond `cwd` and the workspace
@@ -1305,6 +1308,7 @@ impl Default for HarnessAgentBuilder {
             sandbox_filesystem_spec: None,
             processes: None,
             pwsh_pool_size: 0,
+            shell_prefix: Vec::new(),
             filesystem_routes: Vec::new(),
             additional_project_roots: Vec::new(),
             cwd: None,
@@ -1424,6 +1428,16 @@ impl HarnessAgentBuilder {
     /// (the default) keeps the historical spawn-per-call path.
     pub fn pwsh_pool_size(mut self, size: usize) -> Self {
         self.pwsh_pool_size = size;
+        self
+    }
+
+    /// Wraps every `execute` shell call as `<prefix...> /bin/sh -c <command>` on Unix.
+    ///
+    /// Empty (the default) keeps the historical `/bin/sh -c <command>` command line unchanged.
+    /// A host uses this to run tool calls through its own launcher (e.g. bionilux: a glibc
+    /// loader that preloads the guard and ptrace-supervises the program it execs).
+    pub fn shell_prefix(mut self, prefix: Vec<String>) -> Self {
+        self.shell_prefix = prefix;
         self
     }
 
@@ -3102,6 +3116,7 @@ impl HarnessAgentBuilder {
                 &cwd,
                 self.processes.clone(),
                 self.pwsh_pool_size,
+                self.shell_prefix.clone(),
             ) {
                 toolkit.register_tool(Arc::new(ShellExecuteTool::with_output_compaction(
                     sandbox,
@@ -3733,11 +3748,15 @@ fn sandbox_filesystem(
     cwd: &PathBuf,
     processes: Option<Arc<agentscope_core::tool::ProcessRegistry>>,
     pwsh_pool_size: usize,
+    shell_prefix: Vec<String>,
 ) -> Option<Arc<dyn crate::filesystem::SandboxFilesystem>> {
     use crate::filesystem::{SandboxBackedFilesystem, SandboxFilesystem};
     let mut sandbox = SandboxBackedFilesystem::new(Arc::clone(filesystem), cwd.clone());
     if let Some(processes) = processes {
         sandbox = sandbox.with_processes(processes);
+    }
+    if !shell_prefix.is_empty() {
+        sandbox = sandbox.with_shell_prefix(shell_prefix);
     }
     #[cfg(windows)]
     if pwsh_pool_size > 0 {

@@ -37,6 +37,10 @@ rust-mcp-sdk = { workspace = true, features = ["client", "stdio", "macros"] }
 # server-side `mcp_http` module in rust-mcp-sdk 1.0.1.
 rust-mcp-transport = { version = "1.0.0", default-features = false, features = ["sse", "streamable-http"] }
 
+[target.'cfg(unix)'.dependencies]
+# `killpg` so a timeout / cancel reaches the whole process group, not just the shell.
+libc = "0.2"
+
 [features]
 # 默认启用 SQLite 索引（原行为）；`lite` 为嵌入式最小集，
 # 通过 `--no-default-features --features lite` 构建，去掉 rusqlite bundled

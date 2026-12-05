@@ -59,6 +59,13 @@ pub struct SandboxBackedFilesystem {
     /// Session process registry (ACP v2): lets a client cancel kill the running command and
     /// lets its output stream while it runs. `None` keeps the historical fire-and-wait.
     processes: Option<Arc<ProcessRegistry>>,
+    /// Optional argv prefix placed before `/bin/sh -c <command>` (Unix, empty by default).
+    ///
+    /// Lets an embedding host wrap the shell without this crate knowing what the wrapper is:
+    /// `["linker64", "<launcher>"]` runs every `execute` as
+    /// `linker64 <launcher> /bin/sh -c '<command>'`, so host-side preload / ptrace guards apply.
+    /// Empty keeps the historical `/bin/sh -c <command>` line, byte for byte.
+    shell_prefix: Vec<String>,
     /// Windows-only pool of pre-warmed one-shot PowerShell processes.
     #[cfg(windows)]
     pwsh_pool: Option<Arc<super::PwshProcessPool>>,
@@ -71,6 +78,7 @@ impl SandboxBackedFilesystem {
             cwd: cwd.into(),
             isolation_scope: None,
             processes: None,
+            shell_prefix: Vec::new(),
             #[cfg(windows)]
             pwsh_pool: None,
         }
@@ -80,6 +88,15 @@ impl SandboxBackedFilesystem {
     #[cfg(windows)]
     pub fn with_pwsh_pool(mut self, pool: Arc<super::PwshProcessPool>) -> Self {
         self.pwsh_pool = Some(pool);
+        self
+    }
+
+    /// Wraps every shell invocation as `<prefix...> /bin/sh -c <command>` on Unix.
+    ///
+    /// Empty (the default) keeps the historical `/bin/sh -c <command>` command line unchanged.
+    /// Windows ignores the prefix: that path builds its own `pwsh` argv.
+    pub fn with_shell_prefix(mut self, prefix: Vec<String>) -> Self {
+        self.shell_prefix = prefix;
         self
     }
 
@@ -185,6 +202,19 @@ impl Filesystem for SandboxBackedFilesystem {
 ///  1. Base64 为纯 ASCII，彻底规避 ProcessBuilder/Command 在 Windows 下以 ANSI 编码传参导致的中文乱码；
 ///  2. pwsh 没有 cmd 的 %VAR% 展开机制（% 原样保留，如 git log --format=%s 无需转义）；
 ///  3. 不落盘，无临时文件残留，降低安全软件告警频率。
+/// Unix argv for one tool call: `<prefix...> /bin/sh -c <command>`.
+///
+/// An empty prefix yields exactly the historical `["/bin/sh", "-c", command]`.
+#[cfg_attr(windows, allow(dead_code))]
+fn unix_argv(shell_prefix: &[String], command: &str) -> Vec<String> {
+    let mut argv = Vec::with_capacity(shell_prefix.len() + 3);
+    argv.extend(shell_prefix.iter().cloned());
+    argv.push("/bin/sh".to_string());
+    argv.push("-c".to_string());
+    argv.push(command.to_string());
+    argv
+}
+
 #[cfg(windows)]
 fn build_windows_command(command: &str) -> Vec<String> {
     // pwsh 写管道时默认沿用控制台输出编码（中文系统为 GBK），客户端按 UTF-8 解码会得到成片
@@ -225,14 +255,17 @@ pub(crate) fn kill_process_tree(pid: u32) {
 
 #[cfg(not(windows))]
 pub(crate) fn kill_process_tree(pid: u32) {
-    use std::process::Command as StdCommand;
-    // On Unix, send SIGTERM to the process group.
-    let _ = StdCommand::new("kill")
-        .args(["-TERM", "--", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
+    // The shell is spawned as its own process-group leader (`.process_group(0)`), so the group id
+    // equals the pid and one `killpg` reaches everything it forked. `kill -TERM -- <pid>` only
+    // ever hit the shell itself: a launcher's grandchildren (bionilux: the preload shim plus the
+    // program it execs) survived the timeout and kept the pipes open.
+    //
+    // `pid == 0` means `child.id()` was already `None`; `killpg(0, ..)` would signal *our* group.
+    if pid != 0 {
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
 }
 
 #[async_trait]
@@ -276,10 +309,14 @@ impl SandboxFilesystem for SandboxBackedFilesystem {
             c.args(&args[1..]);
             c
         };
+        // `<prefix...> /bin/sh -c <command>`: an empty prefix is the historical `sh -c` line,
+        // byte for byte. A host that wraps the shell (bionilux: `linker64 <launcher>`) gets its
+        // preload / ptrace guard on every tool call without this layer knowing about it.
         #[cfg(not(windows))]
         let mut cmd = {
-            let mut c = tokio::process::Command::new("/bin/sh");
-            c.arg("-c").arg(command);
+            let argv = unix_argv(&self.shell_prefix, command);
+            let mut c = tokio::process::Command::new(&argv[0]);
+            c.args(&argv[1..]);
             c
         };
         cmd.current_dir(&scoped_cwd)
@@ -289,6 +326,12 @@ impl SandboxFilesystem for SandboxBackedFilesystem {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // Own process group (Unix): a timeout or a client cancel signals the *group*, so the
+        // grandchildren the shell forks (a launcher's preload shim and the program it execs) die
+        // with it instead of being orphaned mid-tool-call. Without this the group id was the
+        // host's and signaling it would have hit the host itself.
+        #[cfg(not(windows))]
+        cmd.process_group(0);
 
         // ── Key fix: spawn() + wait() instead of cmd.output() ──
         //
@@ -429,6 +472,18 @@ impl SandboxBackedFilesystem {
                 kill_process_tree(pid);
                 // Also kill the direct child as a fallback.
                 let _ = child.kill().await;
+                #[cfg(not(windows))]
+                {
+                    // SIGTERM is a request: a launcher parked in a syscall or a child ignoring
+                    // it would keep the pipe open past the tool call. Give the group 300ms to
+                    // leave on its own, then make it unconditional.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if pid != 0 {
+                        unsafe {
+                            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                }
                 // Wait for drain tasks to finish so we don't leak tasks.
                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
                     let _ = stdout_handle.await;
@@ -506,6 +561,10 @@ async fn send_warm_command(
 
 /// Reads a stream to EOF, keeping at most `cap` bytes but draining the rest so the child
 /// process never blocks on a full pipe.
+///
+/// The kept bytes are the first `cap / 8` and the last `cap - cap / 8` of the stream, joined by
+/// [`truncation_marker`]: capping head-only meant a runaway build lost exactly the error lines
+/// that made it worth reading. Streaming (`sink`) still forwards every byte as it arrives.
 async fn read_capped<R>(
     mut stream: R,
     cap: usize,
@@ -514,8 +573,17 @@ async fn read_capped<R>(
 where
     R: AsyncReadExt + Unpin,
 {
-    let mut collected = Vec::new();
-    let mut truncated = false;
+    let head_cap = cap / 8;
+    let tail_cap = cap - head_cap;
+    // Everything up to `cap`: an output that fits is returned as is. On the first overflow it is
+    // cut down to `head_cap`, and its last `tail_cap` bytes seed the rolling tail — otherwise the
+    // tail would only start at byte `cap` and a 150 KB result would lose the middle 50 KB of a
+    // 87.5 KB tail budget.
+    let mut collected: Vec<u8> = Vec::new();
+    // Rolling window of the last `tail_cap` bytes of the stream.
+    let mut tail: Vec<u8> = Vec::new();
+    let mut tail_seeded = false;
+    let mut total = 0usize;
     let mut buf = [0u8; 8192];
     // 待发送的推送缓冲：既用于合批，也用于扣住尾部不完整的多字节 UTF-8 序列
     // （否则客户端逐 chunk 解码会把一个汉字拆成两个 U+FFFD）。
@@ -550,17 +618,63 @@ where
                 flush_at = Some(tokio::time::Instant::now() + STREAM_BATCH_DELAY);
             }
         }
-        let room = cap.saturating_sub(collected.len());
-        if room == 0 {
-            // Anything read now is dropped: the output really is longer than the cap.
-            truncated = true;
+        total += read;
+        // Once the tail owns the stream, `collected` only holds the head: everything else goes
+        // through the rolling window, or the head would regrow and double the kept bytes.
+        let room = if tail_seeded {
+            0
         } else {
+            cap.saturating_sub(collected.len())
+        };
+        if room > 0 {
             collected.extend_from_slice(&buf[..read.min(room)]);
-            truncated |= read > room;
+        }
+        // Whatever no longer fits in `collected` is only kept as the running tail.
+        let overflow = &buf[read.min(room)..read];
+        if !overflow.is_empty() {
+            if !tail_seeded {
+                // `collected` is exactly `cap` bytes here, so its tail half is the stream's tail
+                // so far and the head half is what will be kept.
+                let split = collected.len() - tail_cap;
+                tail.extend_from_slice(&collected[split..]);
+                collected.truncate(split);
+                tail_seeded = true;
+            }
+            tail.extend_from_slice(overflow);
+            if tail.len() > tail_cap {
+                let excess = tail.len() - tail_cap;
+                tail.drain(..excess);
+            }
         }
     }
     flush_stream(sink.as_ref(), &mut pending, true);
-    (collected, truncated)
+    if total <= cap {
+        return (collected, false);
+    }
+    // The head cut may land mid-character; the tail may *start* mid-character. Line both up on
+    // UTF-8 boundaries and count the skipped continuation bytes as dropped.
+    let head_len = floor_utf8_boundary(&collected, head_cap);
+    let mut tail_start = 0;
+    while tail_start < tail.len().min(3) && (tail[tail_start] & 0b1100_0000) == 0b1000_0000 {
+        tail_start += 1;
+    }
+    let tail = &tail[tail_start..];
+    let kept_head = &collected[..head_len];
+    let omitted = total - head_len - tail.len();
+    let mut kept = Vec::with_capacity(head_len + 96 + tail.len());
+    kept.extend_from_slice(kept_head);
+    kept.extend_from_slice(truncation_marker(omitted, total).as_bytes());
+    kept.extend_from_slice(tail);
+    (kept, true)
+}
+
+/// Largest UTF-8 boundary `<= index` in `bytes` (continuation bytes are `10xxxxxx`).
+fn floor_utf8_boundary(bytes: &[u8], index: usize) -> usize {
+    let mut i = index.min(bytes.len());
+    while i > 0 && i < bytes.len() && (bytes[i] & 0b1100_0000) == 0b1000_0000 {
+        i -= 1;
+    }
+    i
 }
 
 /// 发掉缓冲里完整的 UTF-8 前缀。
@@ -598,25 +712,67 @@ fn utf8_prefix_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// Caps the combined output the way `LocalFilesystemWithShell` does: cut on a char boundary
-/// and append the same marker, so the model knows the result is incomplete.
+/// Head budget of an oversized result: enough to show what the command started doing.
+const OUTPUT_HEAD_BYTES: usize = MAX_OUTPUT_BYTES / 8;
+/// Tail budget: the last lines of a build log carry the error, so the tail gets the rest.
+const OUTPUT_TAIL_BYTES: usize = MAX_OUTPUT_BYTES - OUTPUT_HEAD_BYTES;
+/// Room for one marker per stream (`stdout` + `stderr`) on top of the budget.
+const TRUNCATION_MARKER_SLACK: usize = 2 * 160;
+
+/// The one marker used wherever an oversized result is cut, so the model never sees two
+/// different wordings for the same fact.
+fn truncation_marker(omitted: usize, total: usize) -> String {
+    format!("\n\n... [truncated {omitted} of {total} bytes] ...\n\n")
+}
+
+/// Largest char boundary `<= index`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut end = index.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Smallest char boundary `>= index`.
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut start = index.min(text.len());
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+/// Caps the combined output at `MAX_OUTPUT_BYTES`: keeps the first [`OUTPUT_HEAD_BYTES`] and the
+/// last [`OUTPUT_TAIL_BYTES`] bytes, joined by [`truncation_marker`].
 ///
-/// `already_truncated` marks a stream that was capped while draining; its cut may not be
-/// visible in the lossily decoded string, so the marker is still appended.
+/// Keeping only the head (Java `LocalFilesystemWithShell` parity) hid the interesting half: a
+/// failing `cargo build` ends with the errors, and they were always the bytes thrown away. Both
+/// cuts land on char boundaries and the kept bytes never exceed the budget (the marker is extra).
+///
+/// `already_truncated` says a stream was self-capped while draining; such a stream already
+/// carries its own marker (see [`read_capped`]), so a result that still fits is left untouched.
 fn cap_output(output: &mut String, already_truncated: bool) -> bool {
-    if output.len() <= MAX_OUTPUT_BYTES && !already_truncated {
-        return false;
+    // A stream that capped itself already carries its marker *on top of* the budget; that extra
+    // is the announcement, not more output, so it is not a reason to cut the result a second
+    // time (which would also split the marker it just wrote).
+    let budget = if already_truncated {
+        MAX_OUTPUT_BYTES + TRUNCATION_MARKER_SLACK
+    } else {
+        MAX_OUTPUT_BYTES
+    };
+    if output.len() <= budget {
+        return already_truncated;
     }
-    if output.len() > MAX_OUTPUT_BYTES {
-        let mut end = MAX_OUTPUT_BYTES;
-        while end > 0 && !output.is_char_boundary(end) {
-            end -= 1;
-        }
-        output.truncate(end);
-    }
-    output.push_str(&format!(
-        "\n\n... Output truncated at {MAX_OUTPUT_BYTES} bytes."
-    ));
+    let total = output.len();
+    let head = floor_char_boundary(output, OUTPUT_HEAD_BYTES);
+    let tail_start = ceil_char_boundary(output, total - OUTPUT_TAIL_BYTES).max(head);
+    let marker = truncation_marker(tail_start - head, total);
+    let mut capped = String::with_capacity(head + marker.len() + total - tail_start);
+    capped.push_str(&output[..head]);
+    capped.push_str(&marker);
+    capped.push_str(&output[tail_start..]);
+    *output = capped;
     true
 }
 
@@ -1033,8 +1189,9 @@ mod tests {
     async fn execute_caps_runaway_output_at_the_java_parity_limit() {
         // A single tool result this large used to exhaust the journal pending buffer and
         // wedge the rest of the turn (the required checkpoint could not be appended).
+        // No trailing newline: the byte counts below are exact only if the stream is all `x`.
         #[cfg(windows)]
-        let command = "'x' * 200000";
+        let command = "[Console]::Out.Write('x' * 200000)";
         #[cfg(not(windows))]
         let command = "head -c 200000 /dev/zero | tr '\\0' x";
 
@@ -1048,20 +1205,29 @@ mod tests {
         assert_eq!(response.exit_code, 0);
         assert!(response.truncated, "oversized output must be flagged");
         assert!(
-            response.output.starts_with(&"x".repeat(MAX_OUTPUT_BYTES)),
-            "the first {MAX_OUTPUT_BYTES} bytes are kept verbatim"
+            response.output.starts_with(&"x".repeat(OUTPUT_HEAD_BYTES)),
+            "the first {OUTPUT_HEAD_BYTES} bytes are kept verbatim"
         );
         assert!(
-            response.output.ends_with(&format!(
-                "\n\n... Output truncated at {MAX_OUTPUT_BYTES} bytes."
-            )),
-            "the model must be told the result is incomplete"
+            response.output.ends_with(&"x".repeat(OUTPUT_TAIL_BYTES)),
+            "the last {OUTPUT_TAIL_BYTES} bytes are kept verbatim"
         );
-        // Only the retained prefix plus the marker: the rest was drained, not accumulated.
-        assert_eq!(
-            response.output.len(),
-            MAX_OUTPUT_BYTES
-                + format!("\n\n... Output truncated at {MAX_OUTPUT_BYTES} bytes.").len()
+        let marker = &response.output[OUTPUT_HEAD_BYTES..];
+        assert!(
+            marker.starts_with("\n\n... [truncated "),
+            "the cut is announced right after the head: {:?}",
+            &marker[..40.min(marker.len())]
+        );
+        assert!(
+            marker.starts_with("\n\n... [truncated 100000 of 200000 bytes] ...\n\n"),
+            "the marker names how much was dropped: {:?}",
+            &marker[..marker.len().min(65)]
+        );
+        // Head + tail stay inside the budget; only the marker is extra. The rest was drained.
+        assert!(
+            response.output.len() <= MAX_OUTPUT_BYTES + 200,
+            "kept {} bytes",
+            response.output.len()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1089,28 +1255,99 @@ mod tests {
     }
 
     #[test]
-    fn cap_output_cuts_on_a_char_boundary() {
-        // 60_000 two-byte chars exceed the byte budget without ever landing on an ASCII
-        // boundary at the cut point.
+    fn cap_output_cuts_on_char_boundaries() {
+        // 60_000 two-byte chars exceed the byte budget; neither cut may land mid-character.
         let mut output = "é".repeat(60_000);
         assert!(cap_output(&mut output, false));
 
-        let marker = format!("\n\n... Output truncated at {MAX_OUTPUT_BYTES} bytes.");
-        let kept = &output[..output.len() - marker.len()];
-        assert!(kept.len() <= MAX_OUTPUT_BYTES);
-        assert!(kept.chars().all(|c| c == 'é'), "cut mid-char would panic");
-        assert!(output.ends_with(&marker));
+        assert!(output.starts_with(&"é".repeat(OUTPUT_HEAD_BYTES / 2)));
+        assert!(output.ends_with(&"é".repeat(OUTPUT_TAIL_BYTES / 2)));
+        assert!(output.contains("[truncated "), "the cut must be announced");
+        assert!(
+            output.chars().all(|c| c == 'é' || c.is_ascii()),
+            "cut mid-char would produce mojibake"
+        );
+        assert!(output.len() <= MAX_OUTPUT_BYTES + 200, "kept {}", output.len());
     }
 
     #[test]
-    fn cap_output_marks_a_silently_capped_stream() {
-        // The stream was capped while draining, so even a short lossily decoded string must
-        // carry the marker.
+    fn cap_output_keeps_the_head_and_the_tail_of_a_runaway_result() {
+        // > 100 KB whose last line is the only line worth reading.
+        let mut output = format!("{}ERROR: build failed\n", "h".repeat(150_000));
+        assert!(cap_output(&mut output, false));
+
+        assert!(output.starts_with("hhh"), "the head must survive");
+        assert!(
+            output.ends_with("ERROR: build failed\n"),
+            "the tail is the part the model needs: {:?}",
+            &output[output.len() - 40..]
+        );
+        assert!(output.contains("[truncated "), "the gap must be announced");
+        assert!(
+            output.len() <= MAX_OUTPUT_BYTES + 200,
+            "kept {} bytes",
+            output.len()
+        );
+    }
+
+    #[test]
+    fn cap_output_leaves_a_stream_that_already_marked_itself_alone() {
+        // `read_capped` inserts its own marker; a result that still fits must not get a second.
         let mut output = "short".to_string();
-        assert!(cap_output(&mut output, true));
-        assert!(output.ends_with(&format!(
-            "\n\n... Output truncated at {MAX_OUTPUT_BYTES} bytes."
-        )));
+        assert!(
+            cap_output(&mut output, true),
+            "the truncation is still reported"
+        );
+        assert_eq!(output, "short");
+    }
+
+    /// A stream longer than the cap keeps its last lines: a head-only buffer threw away the
+    /// error a failing build ends on.
+    #[tokio::test]
+    async fn read_capped_keeps_the_tail_of_a_runaway_stream() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut tx, rx) = tokio::io::duplex(1 << 20);
+        let writer = tokio::spawn(async move {
+            tx.write_all(&b"x".repeat(150_000)).await.unwrap();
+            tx.write_all(b"\nERROR: build failed\n").await.unwrap();
+        });
+        let (bytes, truncated) = read_capped(rx, MAX_OUTPUT_BYTES, None).await;
+        writer.await.unwrap();
+
+        assert!(truncated);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("xxx"));
+        assert!(
+            text.ends_with("\nERROR: build failed\n"),
+            "the tail must survive: {:?}",
+            &text[text.len() - 40..]
+        );
+        assert!(text.contains("[truncated "));
+        assert!(bytes.len() <= MAX_OUTPUT_BYTES + 200, "kept {}", bytes.len());
+    }
+
+    /// An empty prefix must leave the historical command line untouched; a prefix is only
+    /// prepended as leading argv elements.
+    #[test]
+    fn unix_argv_keeps_the_default_shell_line_and_prepends_a_prefix() {
+        assert_eq!(unix_argv(&[], "ls -la"), vec!["/bin/sh", "-c", "ls -la"]);
+        assert_eq!(
+            unix_argv(
+                &[
+                    "/system/bin/linker64".to_string(),
+                    "/data/local/tmp/launcher".to_string(),
+                ],
+                "ls -la",
+            ),
+            vec![
+                "/system/bin/linker64",
+                "/data/local/tmp/launcher",
+                "/bin/sh",
+                "-c",
+                "ls -la",
+            ]
+        );
     }
     /// 逐行输出必须合批：两百次小写入不能变成两百多帧（每帧都要客户端整串重渲染）。
     #[tokio::test]

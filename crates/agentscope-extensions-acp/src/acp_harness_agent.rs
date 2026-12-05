@@ -11,6 +11,8 @@
 //!   acp_harness_agent --ws            # WebSocket: ws://0.0.0.0:8888/acp
 //!   acp_harness_agent --http          # HTTP+SSE:  http://0.0.0.0:8888/acp
 //!   acp_harness_agent --ws --port 9000
+//! `--shell-prefix <PATH>` 可重复：Unix 下把每次 `execute` 改为
+//! `<PATH...> /bin/sh -c <command>`（宿主 launcher / preload 守护）。
 //! `--ws` 与 `--http` 是同一条监听（SDK 的 `AcpHttpServer` 在 `/acp` 上同时接 WS 升级与
 //! `POST`/`GET`）：一条 WS 文本帧 = 一条 JSON-RPC 消息，HTTP 侧 `POST` 发消息、
 //! `GET` + `Accept: text/event-stream` 收消息。服务绑定 `0.0.0.0`，局域网内任意设备都能连
@@ -415,6 +417,9 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
         // startup for short `execute` calls while every command still runs in a clean process.
         // Other platforms ignore the setting.
         .pwsh_pool_size(pwsh_pool_size)
+        // `--shell-prefix`：Unix 下把每次 execute 的 argv 前缀交给 harness。
+        // 空值时 harness 保持历史的 `/bin/sh -c <command>`，字节不变。
+        .shell_prefix(cli_shell_prefix())
         .workspace(workspace)
         // 会话历史以 **journal 为唯一权威**（对齐 Java native session）：`session_id` 既是
         // journal 的会话键，也是恢复键。进程重启后客户端用同一 sessionId 发
@@ -690,6 +695,10 @@ struct CliArgs {
     setup: bool,
     /// `Some(port)` 表示监听模式：同一个端点同时服务 WebSocket 与 HTTP+SSE。
     serve: Option<u16>,
+    /// 可重复的 `--shell-prefix`：Unix 下每次 `execute` 的 argv 前缀（空 = 历史的 `sh -c`）。
+    shell_prefix: Vec<String>,
+    /// `--help` / `-h`：打印用法后退出，不启动任何传输。
+    help: bool,
 }
 
 /// `--ws` / `--http` 不给 `--port` 时监听的端口。
@@ -701,11 +710,22 @@ impl CliArgs {
         let mut cli = Self {
             setup: false,
             serve: None,
+            shell_prefix: Vec::new(),
+            help: false,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--setup" => cli.setup = true,
+                "--help" | "-h" => cli.help = true,
+                // 可重复：多次给出时按出现顺序拼成前缀 argv（`[0]` 是可执行文件）。
+                "--shell-prefix" => {
+                    let value = args.next().ok_or("--shell-prefix 缺少可执行文件路径")?;
+                    if value.is_empty() {
+                        return Err("--shell-prefix 需要非空参数".into());
+                    }
+                    cli.shell_prefix.push(value);
+                }
                 // 两个名字同一条监听：SDK 的 `AcpHttpServer` 在 `/acp` 上既接 WS 升级，
                 // 也接 `POST` + `Accept: text/event-stream`。显式写出来只是为了让命令行可读。
                 "--ws" | "--http" => {
@@ -719,6 +739,11 @@ impl CliArgs {
                 _ => {
                     if let Some(value) = arg.strip_prefix("--port=") {
                         cli.serve = Some(parse_port(value)?);
+                    } else if let Some(value) = arg.strip_prefix("--shell-prefix=") {
+                        if value.is_empty() {
+                            return Err("--shell-prefix 需要非空参数".into());
+                        }
+                        cli.shell_prefix.push(value.to_string());
                     }
                 }
             }
@@ -734,6 +759,34 @@ fn parse_port(value: &str) -> Result<u16, String> {
     }
 }
 
+/// `--help` 的正文。`CliArgs::parse` 不认识的参数会被忽略，所以每个开关都必须在这里写一行。
+const USAGE: &str = "\
+acp_harness_agent —— ACP 编码智能体
+
+用法: acp_harness_agent [选项]
+
+选项:
+  --setup                 只跑配置向导（models.json 的 provider / key）后退出
+  --ws | --http           监听模式：同一端点同时服务 WebSocket 与 HTTP+SSE
+  --port <PORT>           监听端口，缺省 8888（也可写成 --port=9000）
+  --shell-prefix <PATH>   可重复。Unix 下每次 execute 工具调用改为
+                          `<PATH...> /bin/sh -c <command>`，让命令经由宿主 launcher
+                          执行（如 bionilux：linkerl64 + preload 守护）。
+                          不给时保持历史的 `/bin/sh -c <command>`，字节不变。
+                          Windows 忽略此项。
+  -h, --help              打印本帮助并退出
+";
+
+/// `--shell-prefix` 的进程级存放点：`session_factory` 的签名是
+/// `fn() -> HarnessAgent`，而该开关本来就只作用于本进程：`main` 存一次，
+/// 建 agent 时读一次，不必把参数穿到 ACP 服务器的每连接工厂。
+static SHELL_PREFIX: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// `--shell-prefix` 的值；未给出时为空（历史的 `/bin/sh -c`）。
+fn cli_shell_prefix() -> Vec<String> {
+    SHELL_PREFIX.get().cloned().unwrap_or_default()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // First thing: a crash (panic under `panic = "abort"`, or one inside the turn) must leave a
     // record in the log file, otherwise the client only sees the connection disappear.
@@ -745,6 +798,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    // `--help` 一样不能走传输：帮助文本混进 stdout 就是一帧非法 JSON-RPC。
+    if cli.help {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    // 在任何 agent 构建之前存好：每条连接的工厂都只能读到这份值。
+    let _ = SHELL_PREFIX.set(cli.shell_prefix);
     // `--setup` 是纯控制台向导：不能启动 ACP 传输，否则屏幕上会混进 stdout 协议帧。
     if cli.setup {
         return run_setup();
@@ -1061,6 +1121,32 @@ mod tests {
         assert!(parse(&["--port"]).is_err());
         assert!(parse(&["--port", "0"]).is_err());
         assert!(parse(&["--port", "abc"]).is_err());
+    }
+
+    /// `--shell-prefix` 可重复、保留顺序，空值报错；`--help` 只置位。
+    #[test]
+    fn shell_prefix_is_repeatable_and_rejects_an_empty_value() {
+        let parse = |args: &[&str]| CliArgs::parse(args.iter().map(|arg| (*arg).to_string()));
+        assert!(parse(&[]).unwrap().shell_prefix.is_empty());
+        assert_eq!(
+            parse(&[
+                "--shell-prefix",
+                "/system/bin/linker64",
+                "--shell-prefix",
+                "/data/local/tmp/launcher",
+            ])
+            .unwrap()
+            .shell_prefix,
+            vec!["/system/bin/linker64", "/data/local/tmp/launcher"]
+        );
+        assert_eq!(
+            parse(&["--shell-prefix=/bin/x"]).unwrap().shell_prefix,
+            vec!["/bin/x"]
+        );
+        assert!(parse(&["--shell-prefix"]).is_err());
+        assert!(parse(&["--shell-prefix", ""]).is_err());
+        assert!(parse(&["--help"]).unwrap().help);
+        assert!(parse(&["-h"]).unwrap().help);
     }
 
     /// ACP-38: the client prompt is appended, never substituted -- our coding rules and
