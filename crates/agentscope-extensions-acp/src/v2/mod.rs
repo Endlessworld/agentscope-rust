@@ -702,6 +702,9 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                             })
                             .await;
                     }
+                    // The client may have been restarted mid-turn (a product update): take the
+                    // subagent records that stopped over and announce them as running again.
+                    session.restore_subagents().await;
                     a_resume.register_session(session);
                     release_catalog_if_unused(&a_resume.sessions);
                     responder.respond(
@@ -1183,6 +1186,15 @@ pub(crate) fn notify(
         Some(notification) => connection.send_notification(notification),
         None => Ok(()),
     }
+}
+
+/// Publishes one raw `session/update` payload on a session's bus.
+///
+/// The typed v2 schema has no variant for a client-private update kind (OpenIDEA's
+/// `openidea_background_tasks`), so the payload is forwarded verbatim to whichever connection
+/// is attached to the session, exactly like a typed update.
+pub(crate) fn publish_raw(session_id: &str, params: serde_json::Value) {
+    bus::publish_raw(session_id, params);
 }
 
 /// Asks the client for permission over a v2 connection and maps the answer back to v1.

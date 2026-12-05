@@ -26,13 +26,22 @@ const CAPACITY: usize = 4096;
 /// One frame: the session it belongs to, its `_meta`, and the update itself.
 pub(crate) type Frame = (v2::SessionId, Option<v2::Meta>, v2::SessionUpdate);
 
-/// One session's fan-out state: the frame channel plus the token that retires the forwarder
-/// registered by an earlier attach.
+/// One session's fan-out state: the frame channel, the channel for client-private updates the
+/// typed schema cannot express, and the token that retires the forwarder registered by an
+/// earlier attach.
 struct Attachment {
     frames: broadcast::Sender<Frame>,
+    /// Whole `session/update` payloads written verbatim (see [`publish_raw`]).
+    raw: broadcast::Sender<serde_json::Value>,
     /// Bumped on every (re-)attach. The previous forwarder exits when it observes the change;
     /// without it a reload would leave one forwarder behind per reconnect (see `attach`).
     generation: watch::Sender<u64>,
+}
+
+/// What a forwarder received: one typed frame or one verbatim payload.
+enum Incoming {
+    Update(Result<Frame, broadcast::error::RecvError>),
+    Raw(Result<serde_json::Value, broadcast::error::RecvError>),
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Attachment>> {
@@ -71,16 +80,38 @@ pub(crate) fn publish_routed(key: &str, frame: Frame) {
     }
 }
 
+/// Publishes one raw `session/update` payload to every connection attached to the session.
+///
+/// `params` is the whole notification payload (`sessionId` and `update`). It exists for a
+/// client-private update kind the typed schema cannot express (OpenIDEA's
+/// `openidea_background_tasks`), and is written to the wire verbatim.
+pub(crate) fn publish_raw(key: &str, params: serde_json::Value) {
+    let sender = { lock().get(key).map(|entry| entry.raw.clone()) };
+    if let Some(sender) = sender {
+        if sender.send(params).is_err() {
+            tracing::trace!("raw session/update dropped: no connection is attached to the session");
+        }
+    }
+}
+
 /// Registers one attach and retires the forwarder registered before it.
 ///
 /// Returns this attach's frame receiver, the token that retires it, and how many forwarders were
 /// retired (one per earlier attach still running).
-fn subscribe(session_id: &str) -> (broadcast::Receiver<Frame>, watch::Receiver<u64>, usize) {
+fn subscribe(
+    session_id: &str,
+) -> (
+    broadcast::Receiver<Frame>,
+    broadcast::Receiver<serde_json::Value>,
+    watch::Receiver<u64>,
+    usize,
+) {
     let mut registry = lock();
     let entry = registry
         .entry(session_id.to_string())
         .or_insert_with(|| Attachment {
             frames: broadcast::channel(CAPACITY).0,
+            raw: broadcast::channel(CAPACITY).0,
             generation: watch::channel(0u64).0,
         });
     // Bump before subscribing: this receiver must only see frames published afterwards.
@@ -89,6 +120,7 @@ fn subscribe(session_id: &str) -> (broadcast::Receiver<Frame>, watch::Receiver<u
     let _ = entry.generation.send(next);
     (
         entry.frames.subscribe(),
+        entry.raw.subscribe(),
         entry.generation.subscribe(),
         retired,
     )
@@ -102,7 +134,7 @@ fn subscribe(session_id: &str) -> (broadcast::Receiver<Frame>, watch::Receiver<u
 /// otherwise keep writing every frame, and the client would receive each `session/update` once per
 /// reload (`agent_message_chunk` bodies then show up adjacent/doubled).
 pub(crate) fn attach(session_id: v2::SessionId, cx: ConnectionTo<Client>) {
-    let (mut rx, mut generation, retired) = subscribe(&session_id.0);
+    let (mut rx, mut raw, mut generation, retired) = subscribe(&session_id.0);
     if retired > 0 {
         tracing::debug!(
             session = %session_id.0,
@@ -115,14 +147,15 @@ pub(crate) fn attach(session_id: v2::SessionId, cx: ConnectionTo<Client>) {
     let _ = cx.spawn(async move {
         loop {
             // Biased so a retired forwarder leaves instead of draining more frames.
-            let frame = tokio::select! {
+            let next = tokio::select! {
                 biased;
                 _ = generation.changed() => break,
-                frame = rx.recv() => frame,
+                frame = rx.recv() => Incoming::Update(frame),
+                params = raw.recv() => Incoming::Raw(params),
                 _ = task_cx.terminated() => break,
             };
-            match frame {
-                Ok((sid, meta, update)) => {
+            match next {
+                Incoming::Update(Ok((sid, meta, update))) => {
                     let mut out = v2::UpdateSessionNotification::new(sid, update);
                     if let Some(meta) = meta {
                         out = out.meta(meta);
@@ -131,10 +164,25 @@ pub(crate) fn attach(session_id: v2::SessionId, cx: ConnectionTo<Client>) {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                Incoming::Raw(Ok(params)) => {
+                    // No typed variant exists for a client-private update kind: the payload is
+                    // exactly what the client parses.
+                    let Ok(out) =
+                        agent_client_protocol::UntypedMessage::new("session/update", params)
+                    else {
+                        tracing::warn!("raw session/update could not be encoded");
+                        continue;
+                    };
+                    if task_cx.send_notification(out).is_err() {
+                        break;
+                    }
+                }
+                Incoming::Update(Err(broadcast::error::RecvError::Lagged(dropped)))
+                | Incoming::Raw(Err(broadcast::error::RecvError::Lagged(dropped))) => {
                     tracing::warn!(dropped, "session/update frames outran the client; dropped");
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Incoming::Update(Err(broadcast::error::RecvError::Closed))
+                | Incoming::Raw(Err(broadcast::error::RecvError::Closed)) => break,
             }
         }
         Ok(())
@@ -154,12 +202,28 @@ mod tests {
     /// `terminated()`. Re-attaching must retire it, or every frame goes out once per reload.
     #[test]
     fn reattaching_retires_the_previous_forwarder() {
-        let (_first, mut first_generation, retired) = subscribe("bus-test-reattach");
+        let (_first, _first_raw, mut first_generation, retired) = subscribe("bus-test-reattach");
         assert_eq!(retired, 0);
-        let (_second, _second_generation, retired) = subscribe("bus-test-reattach");
+        let (_second, _second_raw, _second_generation, retired) = subscribe("bus-test-reattach");
         assert_eq!(retired, 1);
         assert!(matches!(first_generation.has_changed(), Ok(true)));
         forget("bus-test-reattach");
         assert!(first_generation.has_changed().is_err());
+    }
+
+    /// A client-private update has no typed variant: it travels the bus as raw JSON so a
+    /// connection attached after a reload still receives it.
+    #[test]
+    fn a_raw_update_reaches_the_attached_session() {
+        let (_frames, mut raw, _generation, _retired) = subscribe("bus-test-raw");
+        let params = serde_json::json!({
+            "sessionId": "bus-test-raw",
+            "update": { "sessionUpdate": "openidea_background_tasks", "tasks": [] },
+        });
+        publish_raw("bus-test-raw", params.clone());
+        assert_eq!(raw.try_recv().expect("the raw payload arrives"), params);
+        // A session with no attachment drops it instead of piling it up.
+        publish_raw("bus-test-unattached", params);
+        forget("bus-test-raw");
     }
 }

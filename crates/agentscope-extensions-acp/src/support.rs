@@ -54,6 +54,17 @@ impl ClientSupport {
         self.capabilities.read().unwrap().clone()
     }
 
+    /// Whether the connected client is OpenIDEA.
+    ///
+    /// Its ACP client stops an agent process once a task has been idle for a few minutes and
+    /// only understands its own `openidea_background_tasks` update as "still working": ACP
+    /// has no such signal once a turn's response has been sent. See
+    /// [`crate::event::OpenIdeaTasks`].
+    pub fn is_openidea(&self) -> bool {
+        self.client_info()
+            .is_some_and(|info| info.name.eq_ignore_ascii_case("OpenIDEA"))
+    }
+
     /// Whether the client advertised `session.notices`.
     pub fn supports_notices(&self) -> bool {
         self.capabilities
@@ -193,5 +204,25 @@ mod tests {
 
         support.set_client_info(Some(Implementation::new("IntelliJ IDEA", "2026.1")));
         assert!(support.is_intellij_2026());
+    }
+
+    #[test]
+    fn openidea_is_detected_from_client_info() {
+        use agent_client_protocol::v1::schema::Implementation;
+
+        let support = ClientSupport::new();
+        assert!(
+            !support.is_openidea(),
+            "no client identity, nothing to detect"
+        );
+
+        support.set_client_info(Some(Implementation::new("Zed", "1.0")));
+        assert!(!support.is_openidea());
+
+        support.set_client_info(Some(Implementation::new("OpenIDEA", "0.2.0")));
+        assert!(support.is_openidea());
+        // The name is the identity, not its casing.
+        support.set_client_info(Some(Implementation::new("openidea", "0.2.0")));
+        assert!(support.is_openidea());
     }
 }

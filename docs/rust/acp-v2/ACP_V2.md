@@ -96,6 +96,8 @@ into_service()
 
 客户端侧请求：`session/request_permission` 与 `elicitation/create` 通过 `AcpClientHandle` 的 v2 分支桥接回共享会话逻辑；`session/update` 由 v2 渲染路径发出。
 
+**客户端私有 `session/update`（OpenIDEA）**：`openidea_background_tasks` 不属于 ACP。OpenIDEA 会在任务空闲几分钟后停掉 agent 进程（`release_when_idle`），唯一能拦住它的是它自己的“后台任务”集合；子代理只以 `subagent_update` 卡片出现，不在该集合里，于是“主轮已结束、子代理还在跑”的进程会被整树杀掉。因此当 `clientInfo.name == "OpenIDEA"` 且客户端广告了 `subagents` 时，子代理转发器在存活集合**变化时**向**根会话**补发一条 `{"sessionUpdate":"openidea_background_tasks","tasks":[{task_id,task_type:"subagent",description}]}`，最后一个结束时发 `tasks: []`（客户端按数组整体比较，重复同集合无意义，漏发空数组会让进程永不释放）。类型化 schema 没有这个变体：v1 用 `UntypedMessage` 原样写出，v2 走总线新增的 raw 通道（`v2::publish_raw`）。这是**跨客户端兜底**，正解仍是客户端把 `Running/NeedsInput` 的子代理卡纳入自己的空闲判据。
+
 ## 5. 已知限制
 
 1. **`session/fork` 未实现**：`AcpAgentSession`/durable 存储没有 fork 原语，v2 侧不广告能力，调用回 `-32602`。
