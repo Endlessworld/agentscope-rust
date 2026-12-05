@@ -150,7 +150,6 @@ fn deliver_raw(
 /// that never answers (a disconnected IDE, a dropped response) used to block the tool, the
 /// run and the prompt forever, with `session/cancel` unable to reach it.
 const INTERACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-
 /// How long an MCP server may take to start and complete its handshake.
 ///
 /// A server that hangs during startup (a missing binary that waits on stdin, an unreachable
