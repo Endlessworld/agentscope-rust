@@ -16,6 +16,8 @@ struct TaskState {
 
 enum TaskInner {
     Running,
+    /// The run stopped without producing an outcome and may still be resumed.
+    Interrupted(Option<String>),
     Done(Result<String, String>),
 }
 
@@ -33,6 +35,18 @@ pub struct BackgroundTask {
     /// child the live client saw. `None` for tasks that are not subagent turns (and for records
     /// written before the field existed).
     sub_session_id: Mutex<Option<String>>,
+    /// Whether this run should settle as resumable when it is cancelled.
+    ///
+    /// A turn/session stop keeps the work (the child's journal and the record are intact),
+    /// while an explicit per-task cancel is the caller saying "discard it". The live handle is
+    /// what decides between `Interrupted` and `Cancelled` when the run unwinds.
+    resumable: AtomicBool,
+    /// Whether the durable record carries the description a resume needs.
+    ///
+    /// Records written before the description existed derive the child session from the
+    /// declaration + parent session; a rebuilt child must keep using that derivation or it
+    /// would open a fresh journal and lose the conversation it already had.
+    described: AtomicBool,
     state: Arc<TaskState>,
 }
 
@@ -60,6 +74,8 @@ impl BackgroundTask {
             cancelled: AtomicBool::new(false),
             handle: Mutex::new(handle),
             sub_session_id: Mutex::new(None),
+            resumable: AtomicBool::new(false),
+            described: AtomicBool::new(false),
             state: Arc::new(TaskState {
                 status: Mutex::new(TaskInner::Running),
                 condvar: Condvar::new(),
@@ -133,6 +149,11 @@ impl BackgroundTask {
             TaskStatus::Failed => {
                 bt.set_done(Err(error_message.unwrap_or_else(|| "Failed".to_string())))
             }
+            // The run stopped without an outcome but its work is kept: report exactly that
+            // instead of inventing a failure, so a host can decide to resume it.
+            TaskStatus::Interrupted => {
+                *bt.state.status.lock().unwrap() = TaskInner::Interrupted(error_message);
+            }
             // Nothing is executing any more, but the record is the only truth left: report the
             // task exactly as the record describes it instead of inventing a failure.
             TaskStatus::Pending | TaskStatus::Running => {}
@@ -176,6 +197,8 @@ impl BackgroundTask {
             cancelled: AtomicBool::new(false),
             handle: Mutex::new(Some(handle)),
             sub_session_id: Mutex::new(None),
+            resumable: AtomicBool::new(false),
+            described: AtomicBool::new(false),
             state,
         })
     }
@@ -211,6 +234,8 @@ impl BackgroundTask {
             cancelled: AtomicBool::new(false),
             handle: Mutex::new(Some(handle)),
             sub_session_id: Mutex::new(None),
+            resumable: AtomicBool::new(false),
+            described: AtomicBool::new(false),
             state,
         })
     }
@@ -262,8 +287,13 @@ impl BackgroundTask {
     pub fn is_completed(&self) -> bool {
         // A cancellation is terminal for observation: no result will ever be reported for the
         // task. The backing execution may still be unwinding (see `is_execution_finished`).
+        // An interrupted run has no result either, but unlike a cancellation it can be resumed
+        // by a later host, so it reports as finished *for this process*.
         self.cancelled.load(Ordering::Relaxed)
-            || matches!(*self.state.status.lock().unwrap(), TaskInner::Done(_))
+            || matches!(
+                *self.state.status.lock().unwrap(),
+                TaskInner::Interrupted(_) | TaskInner::Done(_)
+            )
     }
 
     /// Returns the structured `TaskStatus`, reflecting the underlying execution and any
@@ -274,6 +304,7 @@ impl BackgroundTask {
         }
         match &*self.state.status.lock().unwrap() {
             TaskInner::Running => TaskStatus::Running,
+            TaskInner::Interrupted(_) => TaskStatus::Interrupted,
             TaskInner::Done(Ok(_)) => TaskStatus::Completed,
             TaskInner::Done(Err(_)) => TaskStatus::Failed,
         }
@@ -310,6 +341,7 @@ impl BackgroundTask {
             return Some("task cancelled".to_string());
         }
         match &*self.state.status.lock().unwrap() {
+            TaskInner::Interrupted(reason) => reason.clone(),
             TaskInner::Done(Err(e)) => Some(e.clone()),
             _ => None,
         }
@@ -336,6 +368,31 @@ impl BackgroundTask {
     /// Whether cancellation was requested (and no result will be reported).
     pub fn is_cancellation_requested(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Marks this run as one a later host may resume when it stops.
+    pub fn mark_resumable(&self) {
+        self.resumable.store(true, Ordering::Relaxed);
+    }
+
+    /// Drops the resumable marker (an explicit discard).
+    pub fn mark_not_resumable(&self) {
+        self.resumable.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a stop of this run should settle as [`TaskStatus::Interrupted`].
+    pub fn is_resumable(&self) -> bool {
+        self.resumable.load(Ordering::Relaxed)
+    }
+
+    /// Marks the record as carrying the description a resume needs.
+    pub fn mark_described(&self) {
+        self.described.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the durable record carries the description a resume needs.
+    pub fn is_described(&self) -> bool {
+        self.described.load(Ordering::Relaxed)
     }
 
     /// Whether the backing execution actually reached a terminal state.

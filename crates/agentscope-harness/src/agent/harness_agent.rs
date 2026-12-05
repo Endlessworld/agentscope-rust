@@ -514,6 +514,36 @@ impl HarnessAgent {
         bus.inbox_has_messages(&session).await.unwrap_or(false)
     }
 
+    /// Re-activates subagents whose run stopped without an outcome.
+    ///
+    /// A host calls this when it takes a session over (a load/resume in a fresh process, or a
+    /// client reconnecting after a product update): the background task died with the previous
+    /// process, but the child's record and its own journal are intact. Each resumable record is
+    /// claimed, rebuilt and given its next turn; the child's events flow through the same sink
+    /// the live spawn used, so a reconnected client's card continues instead of freezing.
+    ///
+    /// Returns the children this process took over (empty when nothing was pending).
+    pub async fn restore_subagents(
+        &self,
+        ctx: &RuntimeContext,
+    ) -> Vec<crate::tool::RestoredSubagent> {
+        let Some(tool) = &self.spawn_tool else {
+            return Vec::new();
+        };
+        let mut runtime = agentscope_core::message::JsonMap::new();
+        if let Some(session) = ctx.session_id().filter(|id| !id.trim().is_empty()) {
+            runtime.insert("sessionId".to_string(), serde_json::json!(session));
+        }
+        if let Some(user) = ctx.user_id().filter(|id| !id.trim().is_empty()) {
+            runtime.insert("userId".to_string(), serde_json::json!(user));
+        }
+        let tool_ctx = agentscope_core::tool::ToolExecutionContext {
+            runtime,
+            ..Default::default()
+        };
+        tool.restore_stalled(&tool_ctx).await
+    }
+
     pub fn model(&self) -> Option<&Arc<dyn Model>> {
         self.model.as_ref()
     }

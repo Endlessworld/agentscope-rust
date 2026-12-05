@@ -26,8 +26,8 @@ pub mod web_tools;
 
 pub use agent_generate::AgentGenerateTool;
 pub use agent_spawn::{
-    AgentListTool, AgentSendTool, AgentSpawnTool, SubagentEventSink, SubagentExposure,
-    SubagentExposureSink, SubagentFrame, SubagentRuntimeHook,
+    AgentListTool, AgentSendTool, AgentSpawnTool, RestoredSubagent, SubagentEventSink,
+    SubagentExposure, SubagentExposureSink, SubagentFrame, SubagentRuntimeHook,
 };
 pub use artifact_delivery::ArtifactDeliveryTool;
 pub use compact_context::{CompactContextTool, COMPACT_CONTEXT_TOOL_NAME};

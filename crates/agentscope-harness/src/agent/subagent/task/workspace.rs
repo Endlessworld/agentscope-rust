@@ -39,7 +39,7 @@ use super::protocol_client::{
 use super::record::TaskRecord;
 use super::repository::{
     CancelOutcome, TaskCompletion, TaskCompletionCallback, TaskLiveness, TaskRepository,
-    CANCELLED_RESULT_PREFIX, SUPPRESS_COMPLETION_CALLBACK,
+    TaskResume, TaskResumeSpec, CANCELLED_RESULT_PREFIX, SUPPRESS_COMPLETION_CALLBACK,
 };
 use super::spec::TaskRunSpec;
 use super::status::TaskStatus;
@@ -71,6 +71,20 @@ const INSTANCE_LEASE_MILLIS: u64 = (2 * HEARTBEAT_INTERVAL_SECONDS + 30) * 1000;
 /// Why a record is settled when its owning process is gone.
 const STRANDED_TASK_MESSAGE: &str =
     "executor lost: the owning process stopped heartbeating (it exited while the task was running)";
+
+/// Result prefix a turn reports when it was interrupted (not cancelled) and can be resumed.
+const INTERRUPTED_RESULT_PREFIX: &str = "[interrupted] ";
+
+/// Why a record is marked [`TaskStatus::Interrupted`] when a stop or a dead owner ends it.
+const INTERRUPTED_TASK_MESSAGE: &str = "the turn was stopped and can be resumed";
+
+/// Whether a child-turn error text means the run was stopped instead of failing.
+///
+/// `agentscope_core::Error` renders a cancellation as `Cancelled: …` and an interrupt as
+/// `Interrupted: …`; those are the only outcomes that keep a record resumable.
+fn is_cancel_or_interrupt(error: &str) -> bool {
+    error.starts_with("Cancelled:") || error.starts_with("Interrupted:")
+}
 
 /// How many times one task-map write is retried after a filesystem sharing violation.
 const TASK_WRITE_ATTEMPTS: u32 = 6;
@@ -332,6 +346,12 @@ impl WorkspaceTaskRepository {
         // The live client knew this run as `sub-<uuid>`; a replay that renames it cannot be
         // matched to the card the user already saw (and would draw a second card).
         task.set_sub_session_id(rec.sub_session_id.clone());
+        if rec.resumable {
+            task.mark_resumable();
+        }
+        if rec.prompt.is_some() {
+            task.mark_described();
+        }
         task.set_last_checked_at(rec.last_updated_at);
         task
     }
@@ -519,10 +539,33 @@ impl TaskRepository for WorkspaceTaskRepository {
                 // A cancellation is terminal for the parent too: without a notification the
                 // parent agent keeps waiting for a result that will never arrive (and a
                 // cancelled child was only discoverable by polling `task_output`).
-                _ if bg2.is_cancellation_requested() => Some(Some(format!(
-                    "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
+                //
+                // A turn/session stop keeps the work resumable: the record settles as
+                // `Interrupted` and a later host may continue it, so the parent is told nothing
+                // yet (there is no result to deliver).
+                _ if bg2.is_cancellation_requested() => {
+                    if bg2.is_resumable() {
+                        update_record_status(
+                            state.fs.as_ref(),
+                            &task_ctx,
+                            &state.parent_agent_id,
+                            &session_id,
+                            &task_id,
+                            TaskStatus::Interrupted,
+                            None,
+                            Some(format!(
+                                "{INTERRUPTED_RESULT_PREFIX}{INTERRUPTED_TASK_MESSAGE}"
+                            )),
+                        )
+                        .await;
+                        Some(None)
+                    } else {
+                        Some(Some(format!(
+                            "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
                          produced a result"
-                ))),
+                        )))
+                    }
+                }
                 Ok(r) => {
                     update_record_status(
                         state.fs.as_ref(),
@@ -549,6 +592,22 @@ impl TaskRepository for WorkspaceTaskRepository {
                         "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
                          produced a result"
                     )))
+                }
+                // The turn was stopped (a session stop, a process hand-off interrupt) instead
+                // of failing: keep the work resumable rather than reporting a failure.
+                Err(e) if bg2.is_resumable() && is_cancel_or_interrupt(e) => {
+                    update_record_status(
+                        state.fs.as_ref(),
+                        &task_ctx,
+                        &state.parent_agent_id,
+                        &session_id,
+                        &task_id,
+                        TaskStatus::Interrupted,
+                        None,
+                        Some(e.clone()),
+                    )
+                    .await;
+                    Some(None)
                 }
                 Err(e) => {
                     update_record_status(
@@ -694,6 +753,7 @@ impl TaskRepository for WorkspaceTaskRepository {
                 if !rec.status.is_terminal() {
                     rec.status = TaskStatus::Cancelled;
                 }
+                rec.resumable = false;
                 rec.touch();
                 rec.version = base_version.wrapping_add(1);
                 snapshot = Some(rec.clone());
@@ -709,6 +769,9 @@ impl TaskRepository for WorkspaceTaskRepository {
         }
 
         if let Some(task) = &local {
+            // An explicit per-task cancel is the caller saying "discard this", unlike a
+            // turn/session stop, which keeps the record resumable.
+            task.mark_not_resumable();
             task.cancel();
         }
 
@@ -748,6 +811,47 @@ impl TaskRepository for WorkspaceTaskRepository {
             CancelOutcome::Requested
         } else {
             CancelOutcome::NotFound
+        }
+    }
+
+    async fn request_interrupt(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        task_id: &str,
+    ) -> CancelOutcome {
+        let key = local_key(&self.state, ctx, session_id, task_id);
+        let local = self.state.local_tasks.lock().unwrap().get(&key).cloned();
+        let Some(task) = local else {
+            // Nothing in this process drives it: the record belongs to another live process (or
+            // to a settlement on the next load). Writing `Interrupted` here would fight that
+            // owner's own heartbeat.
+            return CancelOutcome::NotFound;
+        };
+        let status = task.get_task_status();
+        if status.is_terminal() {
+            return CancelOutcome::AlreadyTerminal(status);
+        }
+        task.mark_resumable();
+        // Persist the stopped state *before* aborting the wrapper: `cancel()` drops the future
+        // whose bookkeeping would otherwise write it, which left the record stale `Running`
+        // (and made `agent_list`/`task_list` claim a stopped run was still working).
+        update_record_status(
+            self.state.fs.as_ref(),
+            ctx,
+            &self.state.parent_agent_id,
+            session_id,
+            task_id,
+            TaskStatus::Interrupted,
+            None,
+            Some(INTERRUPTED_TASK_MESSAGE.to_string()),
+        )
+        .await;
+        task.cancel();
+        if task.is_execution_finished() {
+            CancelOutcome::Terminated
+        } else {
+            CancelOutcome::Requested
         }
     }
 
@@ -806,7 +910,7 @@ impl TaskRepository for WorkspaceTaskRepository {
                 task = %task_id,
                 session = %session_id,
                 owner = %owner,
-                "task owner is gone, settling the record as FAILED"
+                "task owner is gone, settling the record as INTERRUPTED (resumable)"
             );
             update_record_status(
                 self.state.fs.as_ref(),
@@ -814,7 +918,7 @@ impl TaskRepository for WorkspaceTaskRepository {
                 &self.state.parent_agent_id,
                 session_id,
                 &task_id,
-                TaskStatus::Failed,
+                TaskStatus::Interrupted,
                 None,
                 Some(STRANDED_TASK_MESSAGE.to_string()),
             )
@@ -822,6 +926,150 @@ impl TaskRepository for WorkspaceTaskRepository {
             settled += 1;
         }
         settled
+    }
+
+    async fn describe_task(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        task_id: &str,
+        spec: TaskResumeSpec,
+    ) {
+        // The live handle settles a later stop as `Interrupted` only when it knows the work is
+        // worth keeping.
+        if spec.resumable {
+            let key = local_key(&self.state, ctx, session_id, task_id);
+            if let Some(task) = self.state.local_tasks.lock().unwrap().get(&key).cloned() {
+                task.mark_resumable();
+            }
+        }
+        let _guard = TASK_STORE_LOCK.lock().await;
+        let path = self.tasks_path(session_id);
+        let Some(mut map) = read_records_checked(self.state.fs.as_ref(), ctx, &path).await else {
+            tracing::warn!(path = %path, task = %task_id, "task map is unreadable; not describing it");
+            return;
+        };
+        let Some(record) = map.get_mut(task_id) else {
+            return;
+        };
+        if record.status.is_terminal() {
+            return;
+        }
+        record.prompt = Some(spec.prompt);
+        // A send/resume does not always know the label or the pinned model; keeping the
+        // recorded value is what lets a resumed card keep its name.
+        if spec.label.is_some() {
+            record.label = spec.label;
+        }
+        record.plan_mode = spec.plan_mode;
+        if spec.model.is_some() {
+            record.model = spec.model;
+        }
+        record.resumable = spec.resumable;
+        record.turn_seq = record.turn_seq.saturating_add(1);
+        record.touch();
+        write_records(self.state.fs.as_ref(), ctx, &path, &map).await;
+        // The live handle decides how a later stop settles; tell it the record now carries a
+        // resumable description.
+        let key = local_key(&self.state, ctx, session_id, task_id);
+        if let Some(task) = self.state.local_tasks.lock().unwrap().get(&key).cloned() {
+            task.mark_described();
+            if spec.resumable {
+                task.mark_resumable();
+            }
+        }
+    }
+
+    async fn list_resumable(&self, ctx: &RuntimeContext, session_id: &str) -> Vec<TaskResume> {
+        // Mirror `list_tasks`: a read also registers the caller's isolation domain.
+        register_task_scope(&self.state, ctx).await;
+        let path = self.tasks_path(session_id);
+        let map = read_records(self.state.fs.as_ref(), ctx, &path).await;
+        let mut out = Vec::new();
+        for (task_id, record) in map {
+            // A remote run is continued by its remote endpoint, not by re-running it here; a
+            // record without a prompt predates the description and cannot be rebuilt.
+            if !record.resumable
+                || !record.status.is_resumable()
+                || record.is_agent_protocol_transport()
+            {
+                continue;
+            }
+            let Some(prompt) = record.prompt.clone() else {
+                continue;
+            };
+            if local_task_is_running(&self.state, ctx, session_id, &task_id) {
+                continue;
+            }
+            out.push(TaskResume {
+                task_id,
+                agent_id: record.sub_agent_id,
+                child_session: record.sub_session_id,
+                status: record.status,
+                resume_attempts: record.resume_attempts,
+                wake_on_completion: record.wake_on_completion,
+                spec: TaskResumeSpec {
+                    prompt,
+                    label: record.label,
+                    plan_mode: record.plan_mode,
+                    model: record.model,
+                    resumable: true,
+                },
+            });
+        }
+        out.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        out
+    }
+
+    async fn claim_task(&self, ctx: &RuntimeContext, session_id: &str, task_id: &str) -> bool {
+        let key = local_key(&self.state, ctx, session_id, task_id);
+        if self
+            .state
+            .local_tasks
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|task| !task.is_completed())
+        {
+            // A run this process holds is already owned; taking it over would start a second
+            // writer on the same child journal.
+            return false;
+        }
+        let path = self.tasks_path(session_id);
+        // A record another live process owns is not ours to take over. A dead owner (a crashed
+        // process) is exactly what `claim` exists for, so the lease decides, not the presence of
+        // an owner field.
+        let snapshot = read_records(self.state.fs.as_ref(), ctx, &path).await;
+        let Some(record) = snapshot.get(task_id) else {
+            return false;
+        };
+        if !record.resumable || !record.status.is_resumable() {
+            return false;
+        }
+        if let Some(owner) = record.owner_instance_id.as_deref() {
+            if owner != self.state.instance_id
+                && instance_alive(&self.state, owner, now_millis()).await
+            {
+                return false;
+            }
+        }
+
+        touch_instance(&self.state, &self.state.instance_id.clone()).await;
+        let me = self.state.instance_id.clone();
+        let _guard = TASK_STORE_LOCK.lock().await;
+        let Some(mut map) = read_records_checked(self.state.fs.as_ref(), ctx, &path).await else {
+            return false;
+        };
+        let Some(record) = map.get_mut(task_id) else {
+            return false;
+        };
+        if !record.resumable || !record.status.is_resumable() {
+            return false;
+        }
+        record.owner_instance_id = Some(me);
+        record.resume_attempts = record.resume_attempts.saturating_add(1);
+        record.touch();
+        write_records(self.state.fs.as_ref(), ctx, &path, &map).await
     }
 
     async fn find_pending_deliveries(
@@ -1885,8 +2133,18 @@ async fn sweep_once(state: &RepoState, orphan_timeout: Duration, sweep_time_ms: 
             // in-memory capture is only a fast path, never a redirect into another namespace.
             let update_ctx = write_back_context(state, &domain, &key);
             let stale_secs = sweep_time_ms.saturating_sub(rec.last_updated_at) / 1000;
+            // A stale record whose work is worth keeping settles as `Interrupted`: marking it
+            // `FAILED` would make a crash reopened after the timeout unrecoverable, which is the
+            // exact case the resume path exists for.
+            let status = if rec.resumable {
+                TaskStatus::Interrupted
+            } else {
+                TaskStatus::Failed
+            };
             tracing::warn!(
-                "Orphaned task {task_id} (session {sid}) last updated {stale_secs}s ago, marking FAILED"
+                "Orphaned task {task_id} (session {sid}) last updated {stale_secs}s ago, \
+                 marking {}",
+                status.as_str()
             );
             update_record_status(
                 state.fs.as_ref(),
@@ -1894,7 +2152,7 @@ async fn sweep_once(state: &RepoState, orphan_timeout: Duration, sweep_time_ms: 
                 &state.parent_agent_id,
                 &sid,
                 &task_id,
-                TaskStatus::Failed,
+                status,
                 None,
                 Some(format!(
                     "executor lost: no heartbeat for {stale_secs} seconds (last updated: {})",
@@ -2011,7 +2269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_record_whose_owner_is_gone_is_settled_and_delivered() {
+    async fn a_record_whose_owner_is_gone_is_settled_as_interrupted() {
         let (dir, fs) = temp_fs("stranded_owner");
         let ctx = RuntimeContext::default();
         // Fresh record, well inside the old 10-minute heartbeat window, whose owner never wrote a
@@ -2023,17 +2281,92 @@ mod tests {
 
         let map = read_records(fs.as_ref(), &ctx, &tasks_path("parent", "sess")).await;
         let record = &map["t1"];
-        assert_eq!(record.status, TaskStatus::Failed);
+        // A dead owner is not a failure any more: the work is kept and a later host resumes it.
+        assert_eq!(record.status, TaskStatus::Interrupted);
         assert!(record
             .error_message
             .as_deref()
             .unwrap_or_default()
             .contains("executor lost"));
-        // Settling only matters if the parent is then told: the delivery feed must carry it.
-        let deliveries = repo.find_pending_deliveries(&ctx, "sess").await;
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].task_id, "t1");
-        assert_eq!(deliveries[0].status, TaskStatus::Failed);
+        // An interrupted run has nothing to deliver: it has no result, and the next host
+        // resumes it instead of reporting it.
+        assert!(repo.find_pending_deliveries(&ctx, "sess").await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_described_record_is_a_resume_candidate_until_it_is_claimed() {
+        let (dir, fs) = temp_fs("resume_candidate");
+        let ctx = RuntimeContext::default();
+        seed_owned(&fs, &ctx, Some("dead-process"), TaskStatus::Running).await;
+        // What the spawn path persists: the prompt is what makes the record rebuildable.
+        {
+            let path = tasks_path("parent", "sess");
+            let mut map = read_records(fs.as_ref(), &ctx, &path).await;
+            let rec = map.get_mut("t1").unwrap();
+            rec.resumable = true;
+            rec.prompt = Some("do the thing".to_string());
+            rec.sub_session_id = Some("sub-11111111-2222-3333-4444-555555555555".to_string());
+            write_records(fs.as_ref(), &ctx, &path, &map).await;
+        }
+        let repo = WorkspaceTaskRepository::new(Arc::clone(&fs), "parent");
+
+        let candidates = repo.list_resumable(&ctx, "sess").await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].spec.prompt, "do the thing");
+        assert_eq!(candidates[0].resume_attempts, 0);
+
+        assert!(repo.claim_task(&ctx, "sess", "t1").await);
+        // The claim is what makes the record this process's to resume, and it is counted so a
+        // child that keeps dying cannot be restarted forever.
+        assert_eq!(
+            repo.list_resumable(&ctx, "sess").await[0].resume_attempts,
+            1
+        );
+
+        // A record whose resumable flag was cleared (an explicit per-task cancel) is no longer
+        // a candidate.
+        {
+            let path = tasks_path("parent", "sess");
+            let mut map = read_records(fs.as_ref(), &ctx, &path).await;
+            map.get_mut("t1").unwrap().resumable = false;
+            write_records(fs.as_ref(), &ctx, &path, &map).await;
+        }
+        assert!(repo.list_resumable(&ctx, "sess").await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stale_resumable_record_is_interrupted_not_failed() {
+        // A crash reopened after the 10-minute orphan timeout used to be marked FAILED by the
+        // sweeper before any load could resume it; a resumable record must keep its work.
+        let (dir, fs) = temp_fs("sweep_resumable");
+        let ctx = RuntimeContext::default();
+        seed_owned(&fs, &ctx, Some("dead-process"), TaskStatus::Running).await;
+        let stale_at = now_millis().saturating_sub((ORPHAN_TIMEOUT_MINUTES + 5) * 60_000);
+        {
+            let path = tasks_path("parent", "sess");
+            let mut map = read_records(fs.as_ref(), &ctx, &path).await;
+            let rec = map.get_mut("t1").unwrap();
+            rec.resumable = true;
+            rec.prompt = Some("do the thing".to_string());
+            rec.last_updated_at = stale_at;
+            // A record written before the description existed keeps the old verdict.
+            let mut legacy = TaskRecord::new("t2", "sub2", "parent", "sess");
+            legacy.status = TaskStatus::Running;
+            legacy.last_updated_at = stale_at;
+            map.insert("t2".to_string(), legacy);
+            write_records(fs.as_ref(), &ctx, &path, &map).await;
+        }
+        let repo = WorkspaceTaskRepository::new(Arc::clone(&fs), "parent");
+        repo.sweep_orphaned_tasks_with(
+            Duration::from_secs(ORPHAN_TIMEOUT_MINUTES * 60),
+            now_millis(),
+        )
+        .await;
+        let map = read_records(fs.as_ref(), &ctx, &tasks_path("parent", "sess")).await;
+        assert_eq!(map["t1"].status, TaskStatus::Interrupted);
+        assert_eq!(map["t2"].status, TaskStatus::Failed);
         let _ = std::fs::remove_dir_all(dir);
     }
 

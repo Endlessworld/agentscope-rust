@@ -66,6 +66,40 @@ impl CancelOutcome {
     }
 }
 
+/// Everything a host needs to hand a stopped subagent turn back to the child.
+///
+/// Persisted with the task record: the record used to keep only the *result* of a run, which
+/// made a crash unrecoverable (there was no way to reconstruct what the run was asked to do).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskResumeSpec {
+    /// The prompt the turn was given (the raw text, before any plan-mode wrapper).
+    pub prompt: String,
+    /// The user-facing label the spawn declared, if any.
+    pub label: Option<String>,
+    /// Whether the run was spawned under plan mode.
+    pub plan_mode: bool,
+    /// The model the declaration pinned, if any.
+    pub model: Option<String>,
+    /// Whether a host may resume this record after it stops.
+    pub resumable: bool,
+}
+
+/// A task record whose run stopped and whose work can be continued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskResume {
+    pub task_id: String,
+    pub agent_id: String,
+    /// The child session the live client saw (`sub-<uuid>`), when the record has one.
+    pub child_session: Option<String>,
+    pub status: TaskStatus,
+    pub spec: TaskResumeSpec,
+    /// How many times a host already took this record over.
+    pub resume_attempts: u32,
+    /// The wake policy the original run was submitted with, so a resume does not change whether
+    /// its completion starts a turn for the parent.
+    pub wake_on_completion: Option<bool>,
+}
+
 /// [`RuntimeContext`](agentscope_core::agent::RuntimeContext) `metadata` key for callers that
 /// retain execution ownership and collect results themselves; when set to `true` no completion
 /// callback is fired for that call. Mirrors Java `TaskRepository#SUPPRESS_COMPLETION_CALLBACK`.
@@ -201,6 +235,92 @@ pub trait TaskRepository: Send + Sync {
     async fn settle_stranded(&self, ctx: &RuntimeContext, session_id: &str) -> usize {
         let _ = (ctx, session_id);
         0
+    }
+
+    // ---------------------------------------------------------------------
+    // Resume API. A subagent turn is worth continuing across a crash or a process hand-off;
+    // these let a host find the records that stopped, take one over, and re-run it.
+    // ---------------------------------------------------------------------
+
+    /// Persists what the record's latest run was asked to do.
+    ///
+    /// Called after [`Self::put_task`] on every spawn / send / resume, so a later process can
+    /// rebuild the turn instead of only seeing its (missing) result. Increments the record's
+    /// `turn_seq`.
+    async fn describe_task(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        task_id: &str,
+        spec: TaskResumeSpec,
+    ) {
+        let _ = (ctx, session_id, task_id, spec);
+    }
+
+    /// Lists the records a host may resume: non-terminal, marked resumable, and carrying a
+    /// prompt. Records another live process owns are excluded.
+    async fn list_resumable(&self, ctx: &RuntimeContext, session_id: &str) -> Vec<TaskResume> {
+        let _ = (ctx, session_id);
+        Vec::new()
+    }
+
+    /// Takes ownership of one record so this process is the one that resumes it.
+    ///
+    /// Returns `false` when the record is terminal, not resumable, already running here, or
+    /// owned by another process that is still alive. On success the owner is stamped and
+    /// `resume_attempts` is incremented.
+    async fn claim_task(&self, ctx: &RuntimeContext, session_id: &str, task_id: &str) -> bool {
+        let _ = (ctx, session_id, task_id);
+        false
+    }
+
+    /// Cancels a running task while keeping its work resumable.
+    ///
+    /// This is the turn/session-level stop (a process hand-off, a stopped conversation), not
+    /// the explicit discard of [`Self::request_cancel`]: the record settles as
+    /// [`TaskStatus::Interrupted`] instead of `Cancelled`, and a later host may resume it.
+    async fn request_interrupt(
+        &self,
+        ctx: &RuntimeContext,
+        session_id: &str,
+        task_id: &str,
+    ) -> CancelOutcome {
+        match self.get_task(ctx, session_id, task_id).await {
+            None => CancelOutcome::NotFound,
+            Some(task) if task.get_task_status().is_terminal() => {
+                CancelOutcome::AlreadyTerminal(task.get_task_status())
+            }
+            Some(task) => {
+                task.mark_resumable();
+                task.cancel();
+                if task.is_execution_finished() {
+                    CancelOutcome::Terminated
+                } else {
+                    CancelOutcome::Requested
+                }
+            }
+        }
+    }
+
+    /// Interrupts every live task of `session_id`, keeping each one resumable.
+    ///
+    /// A cancelled conversation used to take its children down with it irreversibly: the next
+    /// process found only `Cancelled` records and had to start the work over.
+    async fn interrupt_session_tasks(&self, ctx: &RuntimeContext, session_id: &str) -> usize {
+        let mut signalled = 0;
+        for task in self.list_tasks(ctx, session_id, None).await {
+            if task.get_task_status().is_terminal() {
+                continue;
+            }
+            if self
+                .request_interrupt(ctx, session_id, task.task_id())
+                .await
+                .accepted()
+            {
+                signalled += 1;
+            }
+        }
+        signalled
     }
 
     // ---------------------------------------------------------------------

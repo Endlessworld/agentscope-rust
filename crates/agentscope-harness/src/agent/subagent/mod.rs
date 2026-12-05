@@ -26,11 +26,12 @@ pub use materialize::{
     allowlisted_inherited_toolkit, build_subagent_sys_prompt, declared_generate_options,
     declared_skill_filter, derive_child_session_id, resolve_declared_model, SharedModelSlot,
     SubagentBlueprint, ToolkitProvider, ToolkitProviderSlot, SUBAGENT_CONTEXT_SECTION,
+    SUBAGENT_INSTANCE_KEY,
 };
 pub use spec_generator::{GeneratedSpec, SubagentSpecGenerator};
 pub use task::{
-    BackgroundTask, TaskCompletionCallback, TaskDelivery, TaskRecord, TaskRepository, TaskRunSpec,
-    TaskStatus, WorkspaceTaskRepository, SUPPRESS_COMPLETION_CALLBACK,
+    BackgroundTask, TaskCompletionCallback, TaskDelivery, TaskRecord, TaskRepository, TaskResume,
+    TaskResumeSpec, TaskRunSpec, TaskStatus, WorkspaceTaskRepository, SUPPRESS_COMPLETION_CALLBACK,
 };
 
 /// How a declared subagent may be used: as a top-level primary agent, only as a
