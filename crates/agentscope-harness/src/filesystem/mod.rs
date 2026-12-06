@@ -3,6 +3,7 @@
 //! `Filesystem` trait, with local, overlay, composite and (stubbed) remote/sandbox backends.
 
 pub mod baked;
+pub(crate) mod clixml;
 pub mod composite;
 pub mod local;
 pub mod overlay;

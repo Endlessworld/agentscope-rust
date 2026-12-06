@@ -275,14 +275,21 @@ async fn spawn_warm() -> Result<WarmPwsh, String> {
 ///
 /// The status assignment is appended to the *user command* (before `Invoke-Expression` runs
 /// it): `$?` read after `Invoke-Expression` itself would describe that call, not the failed
-/// native command inside it. The explicit `[Environment]::Exit(0/1)` reproduces the cold path's
+/// native command inside it. The explicit `exit 0/1` reproduces the cold path's
 /// exit code, including the `cmd /c exit 7` → 1 normalization; an explicit `exit N`/`throw`
-/// inside the user command exits before the wrapper's exit. Output is flushed first, then
-/// `Environment.Exit` skips PowerShell's comparatively slow shutdown. Completion is signalled
-/// by process exit/EOF.
+/// inside the user command exits before the wrapper's exit. Completion is signalled by process
+/// exit/EOF.
+///
+/// `exit` rather than `[Environment]::Exit` is deliberate: the PowerShell console host only
+/// flushes the CLIXML document it buffers for the non-success streams while shutting down.
+/// Terminating the process outright emitted the `#< CLIXML` marker and dropped the whole
+/// `<Objs>` document, so a failing cmdlet (`Write-Error`, a denied `Invoke-WebRequest`, …)
+/// lost its message entirely. Over five warm turns the two exits were indistinguishable
+/// (193–229 ms), so the flush is free.
 fn build_warm_bootstrap() -> Vec<String> {
     let script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
          $OutputEncoding = [System.Text.Encoding]::UTF8\n\
          # The first cmdlet and the first Invoke-Expression in a fresh pwsh each pay a one-time\n\
          # engine/JIT cost (~80ms + ~12ms measured on Windows). Left until the real command,\n\
@@ -304,7 +311,7 @@ fn build_warm_bootstrap() -> Vec<String> {
            Invoke-Expression $__as_wrapped\n\
            [Console]::Out.Flush()\n\
            [Console]::Error.Flush()\n\
-           if ($__as_ok) {{ [Environment]::Exit(0) }} else {{ [Environment]::Exit(1) }}\n\
+           if ($__as_ok) {{ exit 0 }} else {{ exit 1 }}\n\
          }}\n"
     );
     let utf16: Vec<u16> = script.encode_utf16().collect();

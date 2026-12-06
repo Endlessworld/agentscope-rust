@@ -14,6 +14,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin};
 
+use super::clixml::ClixmlFilter;
 use super::CompositeFilesystem;
 use super::{ExecuteResponse, FileData, FileInfo, Filesystem, FilesystemKind, GrepMatch};
 
@@ -219,8 +220,10 @@ fn unix_argv(shell_prefix: &[String], command: &str) -> Vec<String> {
 fn build_windows_command(command: &str) -> Vec<String> {
     // pwsh 写管道时默认沿用控制台输出编码（中文系统为 GBK），客户端按 UTF-8 解码会得到成片
     // U+FFFD——终端流式输出和工具结果都受影响。开跑前把 stdout/stderr 与管道编码切到 UTF-8。
+    // `$ProgressPreference` 关掉进度记录：重定向的 stderr 无法渲染进度条，pwsh 会把每次进度更新
+    // 序列化成 CLIXML（`#< CLIXML` + `<Objs>`）写进管道，客户端拿到的就是 XML 而不是命令输出。
     let script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {}",
+        "$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {}",
         command
     );
     // pwsh -EncodedCommand 要求 UTF-16LE 编码后再 Base64
@@ -445,14 +448,23 @@ impl SandboxBackedFilesystem {
         let stdout_sink = stream_target.clone();
         let stdout_fut = async move {
             match stdout {
-                Some(stream) => read_capped(stream, MAX_OUTPUT_BYTES, stdout_sink).await,
+                Some(stream) => read_capped(stream, MAX_OUTPUT_BYTES, stdout_sink, None).await,
                 None => (Vec::new(), false),
             }
         };
         let stderr_sink = stream_target;
         let stderr_fut = async move {
             match stderr {
-                Some(stream) => read_capped(stream, MAX_OUTPUT_BYTES, stderr_sink).await,
+                Some(stream) => {
+                    // Only stderr can carry the CLIXML envelope; stdout is rendered text.
+                    read_capped(
+                        stream,
+                        MAX_OUTPUT_BYTES,
+                        stderr_sink,
+                        Some(ClixmlFilter::new()),
+                    )
+                    .await
+                }
                 None => (Vec::new(), false),
             }
         };
@@ -569,6 +581,7 @@ async fn read_capped<R>(
     mut stream: R,
     cap: usize,
     sink: Option<(Arc<ProcessRegistry>, String)>,
+    mut filter: Option<ClixmlFilter>,
 ) -> (Vec<u8>, bool)
 where
     R: AsyncReadExt + Unpin,
@@ -607,10 +620,20 @@ where
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
+        // PowerShell serialises its non-success streams as CLIXML when stderr is a pipe; strip
+        // the envelope here so neither the streamed frames nor the result carry raw XML.
+        let filtered;
+        let bytes: &[u8] = match filter.as_mut() {
+            Some(filter) => {
+                filtered = filter.push(&buf[..read]);
+                &filtered
+            }
+            None => &buf[..read],
+        };
         // Forward the output before capping: a cancelled or truncated command still shows the
         // client everything it produced.
         if sink.is_some() {
-            pending.extend_from_slice(&buf[..read]);
+            pending.extend_from_slice(bytes);
             if pending.len() >= STREAM_BATCH_BYTES {
                 flush_stream(sink.as_ref(), &mut pending, false);
                 flush_at = None;
@@ -618,33 +641,31 @@ where
                 flush_at = Some(tokio::time::Instant::now() + STREAM_BATCH_DELAY);
             }
         }
-        total += read;
-        // Once the tail owns the stream, `collected` only holds the head: everything else goes
-        // through the rolling window, or the head would regrow and double the kept bytes.
-        let room = if tail_seeded {
-            0
-        } else {
-            cap.saturating_sub(collected.len())
-        };
-        if room > 0 {
-            collected.extend_from_slice(&buf[..read.min(room)]);
-        }
-        // Whatever no longer fits in `collected` is only kept as the running tail.
-        let overflow = &buf[read.min(room)..read];
-        if !overflow.is_empty() {
-            if !tail_seeded {
-                // `collected` is exactly `cap` bytes here, so its tail half is the stream's tail
-                // so far and the head half is what will be kept.
-                let split = collected.len() - tail_cap;
-                tail.extend_from_slice(&collected[split..]);
-                collected.truncate(split);
-                tail_seeded = true;
+        absorb(
+            bytes,
+            cap,
+            tail_cap,
+            &mut collected,
+            &mut tail,
+            &mut tail_seeded,
+            &mut total,
+        );
+    }
+    if let Some(mut filter) = filter {
+        let rest = filter.finish();
+        if !rest.is_empty() {
+            if sink.is_some() {
+                pending.extend_from_slice(&rest);
             }
-            tail.extend_from_slice(overflow);
-            if tail.len() > tail_cap {
-                let excess = tail.len() - tail_cap;
-                tail.drain(..excess);
-            }
+            absorb(
+                &rest,
+                cap,
+                tail_cap,
+                &mut collected,
+                &mut tail,
+                &mut tail_seeded,
+                &mut total,
+            );
         }
     }
     flush_stream(sink.as_ref(), &mut pending, true);
@@ -666,6 +687,46 @@ where
     kept.extend_from_slice(truncation_marker(omitted, total).as_bytes());
     kept.extend_from_slice(tail);
     (kept, true)
+}
+
+/// Folds one chunk into the kept output: the head up to `cap`, then a rolling tail.
+fn absorb(
+    bytes: &[u8],
+    cap: usize,
+    tail_cap: usize,
+    collected: &mut Vec<u8>,
+    tail: &mut Vec<u8>,
+    tail_seeded: &mut bool,
+    total: &mut usize,
+) {
+    *total += bytes.len();
+    // Once the tail owns the stream, `collected` only holds the head: everything else goes
+    // through the rolling window, or the head would regrow and double the kept bytes.
+    let room = if *tail_seeded {
+        0
+    } else {
+        cap.saturating_sub(collected.len())
+    };
+    if room > 0 {
+        collected.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+    // Whatever no longer fits in `collected` is only kept as the running tail.
+    let overflow = &bytes[bytes.len().min(room)..];
+    if !overflow.is_empty() {
+        if !*tail_seeded {
+            // `collected` is exactly `cap` bytes here, so its tail half is the stream's tail
+            // so far and the head half is what will be kept.
+            let split = collected.len() - tail_cap;
+            tail.extend_from_slice(&collected[split..]);
+            collected.truncate(split);
+            *tail_seeded = true;
+        }
+        tail.extend_from_slice(overflow);
+        if tail.len() > tail_cap {
+            let excess = tail.len() - tail_cap;
+            tail.drain(..excess);
+        }
+    }
 }
 
 /// Largest UTF-8 boundary `<= index` in `bytes` (continuation bytes are `10xxxxxx`).
@@ -1254,6 +1315,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `pwsh -EncodedCommand` serialises its non-success streams as CLIXML when stderr is a
+    /// pipe. The result must carry the readable records instead of the envelope: the XML used to
+    /// reach the client and the terminal rendered it as command output.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn clixml_from_stderr_is_rendered_as_text() {
+        let dir = temp_dir("clixml");
+        let fs = sandbox_fs(&dir);
+        let response = fs
+            .execute(
+                &RuntimeContext::default(),
+                // The progress preference is forced back on so the filter, not only the startup
+                // bootstrap, is exercised.
+                "$ProgressPreference = 'Continue'; \
+                 Write-Progress -Activity 'Web 请求状态' -PercentComplete 30; \
+                 Write-Error 'boom-e1'; Write-Host 'host-h'; Write-Output 'ok'",
+                120,
+            )
+            .await
+            .expect("execute");
+
+        assert!(
+            !response.output.contains("CLIXML") && !response.output.contains("<Objs"),
+            "the envelope must not reach the result: {}",
+            response.output
+        );
+        assert!(response.output.contains("boom-e1"), "{}", response.output);
+        // `Write-Host` writes to stdout and to the information stream; the serialised record
+        // must not duplicate the line.
+        assert_eq!(
+            response.output.matches("host-h").count(),
+            1,
+            "{}",
+            response.output
+        );
+        assert!(response.output.contains("ok"), "{}", response.output);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The warm pool starts its own bootstrap; it must still become ready and must not let the
+    /// envelope through either.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_warm_shell_does_not_leak_clixml() {
+        let dir = temp_dir("warm_clixml");
+        let pool = Arc::new(crate::filesystem::PwshProcessPool::new(1));
+        let fs = SandboxBackedFilesystem::new(
+            Arc::new(LocalFilesystem::sandboxed(&dir)) as Arc<dyn Filesystem>,
+            dir.clone(),
+        )
+        .with_pwsh_pool(Arc::clone(&pool));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while pool.ready_count() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pool.ready_count() > 0, "the warm shell never became ready");
+
+        let response = fs
+            .execute(
+                &RuntimeContext::default(),
+                "Write-Progress -Activity 'Web 请求状态' -PercentComplete 30; \
+                 Write-Error 'boom-e1'; Write-Output 'ok'",
+                120,
+            )
+            .await
+            .expect("execute");
+
+        assert!(
+            !response.output.contains("CLIXML") && !response.output.contains("<Objs"),
+            "the envelope must not reach the result: {}",
+            response.output
+        );
+        assert!(response.output.contains("boom-e1"), "{}", response.output);
+        assert!(response.output.contains("ok"), "{}", response.output);
+
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn cap_output_cuts_on_char_boundaries() {
         // 60_000 two-byte chars exceed the byte budget; neither cut may land mid-character.
@@ -1267,7 +1409,11 @@ mod tests {
             output.chars().all(|c| c == 'é' || c.is_ascii()),
             "cut mid-char would produce mojibake"
         );
-        assert!(output.len() <= MAX_OUTPUT_BYTES + 200, "kept {}", output.len());
+        assert!(
+            output.len() <= MAX_OUTPUT_BYTES + 200,
+            "kept {}",
+            output.len()
+        );
     }
 
     #[test]
@@ -1312,7 +1458,7 @@ mod tests {
             tx.write_all(&b"x".repeat(150_000)).await.unwrap();
             tx.write_all(b"\nERROR: build failed\n").await.unwrap();
         });
-        let (bytes, truncated) = read_capped(rx, MAX_OUTPUT_BYTES, None).await;
+        let (bytes, truncated) = read_capped(rx, MAX_OUTPUT_BYTES, None, None).await;
         writer.await.unwrap();
 
         assert!(truncated);
@@ -1324,7 +1470,11 @@ mod tests {
             &text[text.len() - 40..]
         );
         assert!(text.contains("[truncated "));
-        assert!(bytes.len() <= MAX_OUTPUT_BYTES + 200, "kept {}", bytes.len());
+        assert!(
+            bytes.len() <= MAX_OUTPUT_BYTES + 200,
+            "kept {}",
+            bytes.len()
+        );
     }
 
     /// An empty prefix must leave the historical command line untouched; a prefix is only
@@ -1370,6 +1520,7 @@ mod tests {
             rx,
             MAX_OUTPUT_BYTES,
             Some((Arc::clone(&registry), "call-1".to_string())),
+            None,
         ));
 
         let mut expected = Vec::new();
@@ -1417,6 +1568,7 @@ mod tests {
             rx,
             MAX_OUTPUT_BYTES,
             Some((Arc::clone(&registry), "call-1".to_string())),
+            None,
         ));
 
         tx.write_all(b"press any key").await.unwrap();
