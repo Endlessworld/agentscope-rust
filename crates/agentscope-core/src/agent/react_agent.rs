@@ -3527,9 +3527,9 @@ impl BlockLifecycle {
 /// / (ToolCallStart → ToolCallDelta(s) → ToolCallEnd) → ModelCallEnd.
 ///
 /// `emit_reaches_consumer` states whether events handed to `emit` actually reach a
-/// downstream consumer. Retry suppression after partial output depends on it: the
-/// structured-output path passes a discarding emitter, so its text chunks are not
-/// visible to anyone and its retries must keep working.
+/// downstream consumer. Whether a failure keeps the partial output (instead of being
+/// retried) depends on it: the structured-output path passes a discarding emitter, so
+/// its text chunks are not visible to anyone and its retries must keep working.
 async fn model_call_impl(
     core: &Arc<AgentCore>,
     ctx: Option<&crate::agent::RuntimeContext>,
@@ -3708,48 +3708,41 @@ async fn model_call_impl(
                     )));
                 }
                 // Flush all remaining blocks and emit ModelCallEnd.
-                block_lifecycle.flush_all(&mut emit);
-                {
-                    let mut fields = JsonMap::new();
-                    fields.insert(
-                        "reply_id".to_string(),
-                        serde_json::Value::String(reply_id.clone()),
-                    );
-                    let usage = acc.usage.clone().unwrap_or_default();
-                    fields.insert(
-                        "usage".to_string(),
-                        serde_json::to_value(&usage).unwrap_or_default(),
-                    );
-                    emit(Ok(AgentEvent::with_fields(
-                        AgentEventType::ModelCallEnd,
-                        fields,
-                    )));
-                }
-                return Ok(acc.build_final_message());
+                return Ok(finish_model_call(
+                    acc,
+                    &reply_id,
+                    &mut block_lifecycle,
+                    &mut emit,
+                ));
             }
             Err(e) => {
                 // The stream borrows the model: release it before a possible switch.
                 drop(stream);
-                // Carry what this attempt delivered — including which blocks it closed — into
-                // the replay, so the retry neither duplicates nor fails to close them (#2478).
-                block_lifecycle.carry_into(&mut delivered, emit_reaches_consumer);
                 attempt += 1;
                 // Retrying is only safe while nothing has been shown to the user.
                 // Once visible text has been streamed, re-running the request would
-                // make the consumer render the same prefix again; surface the error
-                // instead and let the caller decide.
-                let retry_suppressed =
-                    visible_output_emitted && e.is_retryable() && attempt < max_attempts;
-                if retry_suppressed {
+                // make the consumer render the same prefix a second time. A retryable
+                // transport failure at that point (e.g. the provider dropped the SSE
+                // stream mid-answer) keeps what already reached the consumer: the call
+                // ends with a truncated reply instead of failing the whole turn and
+                // losing the partial answer. Replaying it is never an option here.
+                if visible_output_emitted && e.is_retryable() {
                     tracing::warn!(
                         model = model.model_name(),
                         attempt,
-                        max_attempts,
                         error = %e,
-                        "model call failed after partial output was emitted; retry suppressed"
+                        "model call failed after partial output was emitted; keeping the partial reply"
                     );
-                    return Err(retry_suppressed_error(e));
+                    return Ok(finish_model_call(
+                        acc,
+                        &reply_id,
+                        &mut block_lifecycle,
+                        &mut emit,
+                    ));
                 }
+                // Carry what this attempt delivered — including which blocks it closed — into
+                // the replay, so the retry neither duplicates nor fails to close them (#2478).
+                block_lifecycle.carry_into(&mut delivered, emit_reaches_consumer);
                 if attempt >= max_attempts || !e.is_retryable() {
                     // The primary model gave up: switch to the configured fallback and
                     // give it its own (identical) retry budget. Interrupts and
@@ -3806,25 +3799,33 @@ async fn model_call_impl(
     }
 }
 
-/// Marks a model failure whose retry was skipped because part of the answer had
-/// already been streamed to the consumer.
+/// Closes the block lifecycle, emits `ModelCallEnd`, and builds the assistant message.
 ///
-/// The variant is preserved where it carries information (an `HttpStatus` keeps its
-/// status code) so callers can still classify the failure; the note explains why the
-/// retry policy did not fire. `is_retryable` stays truthful about the *transport*
-/// error, but callers must not re-run the call — the guard exists precisely to stop
-/// duplicated output.
-fn retry_suppressed_error(e: Error) -> Error {
-    const NOTE: &str = "retry suppressed: partial output already emitted";
-    match e {
-        Error::HttpStatus { status, message } => Error::HttpStatus {
-            status,
-            message: format!("{message} ({NOTE})"),
-        },
-        Error::Http(message) => Error::Http(format!("{message} ({NOTE})")),
-        Error::Io(err) => Error::Io(std::io::Error::new(err.kind(), format!("{err} ({NOTE})"))),
-        other => Error::Agent(format!("{other} ({NOTE})")),
-    }
+/// Shared by the normal end-of-stream path and by the truncated-reply path (a retryable
+/// transport failure after visible output was already streamed): both must close the open
+/// blocks exactly once so the consumer's rendering matches the persisted message.
+fn finish_model_call(
+    acc: ReasoningContext,
+    reply_id: &str,
+    block_lifecycle: &mut BlockLifecycle,
+    emit: &mut impl FnMut(Result<AgentEvent>),
+) -> Msg {
+    block_lifecycle.flush_all(emit);
+    let mut fields = JsonMap::new();
+    fields.insert(
+        "reply_id".to_string(),
+        serde_json::Value::String(reply_id.to_string()),
+    );
+    let usage = acc.usage.clone().unwrap_or_default();
+    fields.insert(
+        "usage".to_string(),
+        serde_json::to_value(&usage).unwrap_or_default(),
+    );
+    emit(Ok(AgentEvent::with_fields(
+        AgentEventType::ModelCallEnd,
+        fields,
+    )));
+    acc.build_final_message()
 }
 
 /// Builds the chunk callback handed to a tool through its emitter.
@@ -7774,10 +7775,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_is_suppressed_after_visible_text_was_emitted() {
-        // A retry replays the request from scratch, so retrying after a partial
-        // answer would render that prefix twice. Once a text delta has reached the
-        // consumer, the failure must surface instead of being retried.
+    async fn a_retryable_failure_after_visible_text_keeps_the_partial_reply() {
+        // A retry replays the request from scratch, so retrying after a partial answer
+        // would render that prefix twice. Once a text delta has reached the consumer, a
+        // retryable transport failure therefore keeps the partial reply and ends the call
+        // instead of retrying — and it must not fail the turn either, or the text the user
+        // already saw would be lost.
         let model = Arc::new(FlakyStreamModel::new("partial answer"));
         let calls = Arc::clone(&model.calls);
         let agent = ReActAgent::builder()
@@ -7814,10 +7817,9 @@ mod tests {
             "partial answer",
             "the prefix reached the consumer once"
         );
-        let error = error.expect("the failure must be surfaced, not retried");
         assert!(
-            error.to_string().contains("retry suppressed"),
-            "the error must explain why it was not retried; got: {error}"
+            error.is_none(),
+            "the partial reply must end the turn gracefully; got: {error:?}"
         );
         assert_eq!(
             *calls.lock().unwrap(),
