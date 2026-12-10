@@ -1824,7 +1824,9 @@ fn reasoning_text_from<'a>(
 
 /// Maps OpenAI completion usage onto the core [`ChatUsage`]. Shared by the
 /// streaming accumulator and the non-streaming mapper so the two paths cannot
-/// drift (`cached_tokens` is a subset of `input_tokens` when reported).
+/// drift (`cached_tokens` / `reasoning_tokens` are subsets of `input_tokens` /
+/// `output_tokens` when reported). Completions has no prompt-cache-write
+/// concept, so `cache_creation_tokens` stays 0.
 fn usage_from_completion(usage: &CompletionUsage) -> ChatUsage {
     ChatUsage {
         input_tokens: usage.prompt_tokens as u64,
@@ -1833,6 +1835,11 @@ fn usage_from_completion(usage: &CompletionUsage) -> ChatUsage {
             .prompt_tokens_details
             .as_ref()
             .and_then(|d| d.cached_tokens)
+            .unwrap_or(0) as u64,
+        reasoning_tokens: usage
+            .completion_tokens_details
+            .as_ref()
+            .and_then(|d| d.reasoning_tokens)
             .unwrap_or(0) as u64,
         ..Default::default()
     }

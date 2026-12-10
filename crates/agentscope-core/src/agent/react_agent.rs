@@ -3200,6 +3200,9 @@ fn emit_tool_result_end(
         fields.insert("cancelled".to_string(), serde_json::Value::Bool(true));
     }
     let mut data = EventData::default();
+    // `EventData::default()` leaves `created_at` empty (`now_iso` only kicks in on
+    // deserialization), which made the ACP mapper unable to measure tool latency.
+    data.created_at = chrono::Utc::now().to_rfc3339();
     data.fields = fields;
     if !metadata.is_empty() {
         // Carried in the event's own `metadata` field, never as a `fields["metadata"]` entry:

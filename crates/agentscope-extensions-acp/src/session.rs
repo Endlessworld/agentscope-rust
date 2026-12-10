@@ -652,7 +652,11 @@ fn turn_usage_to_response(usage: &ChatUsage) -> Option<agent_client_protocol::v1
             usage.input_tokens,
             usage.output_tokens,
         )
-        .cached_read_tokens(Some(usage.cached_tokens)),
+        .cached_read_tokens(Some(usage.cached_tokens))
+        // A breakdown of the totals above, not an addition to them: without these a client
+        // shows the cached-write and thinking shares as permanently zero.
+        .cached_write_tokens(Some(usage.cache_creation_tokens))
+        .thought_tokens(Some(usage.reasoning_tokens)),
     )
 }
 
@@ -1116,17 +1120,36 @@ pub(crate) fn error_chunk_text(error: &str) -> String {
     format!("Agent error: {detail}")
 }
 
+/// Parses an event timestamp (`EventData::created_at`, RFC 3339) into a clock instant.
+fn parse_event_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.with_timezone(&chrono::Utc))
+}
+
 /// The ACP usage update for a session: `used` is the tokens in context, `size` the window.
 pub(crate) fn usage_update(
     session_id: SessionId,
     context_window: u64,
     used: u64,
 ) -> agent_client_protocol::v1::schema::SessionNotification {
+    usage_update_with_meta(session_id, context_window, used, None)
+}
+
+/// [`usage_update`] with per-call detail attached as `_meta.animus`.
+///
+/// The protocol carries no latency field, so the client can only show how long a model call
+/// took (and how its tokens split) if the agent measures it and sends it alongside.
+pub(crate) fn usage_update_with_meta(
+    session_id: SessionId,
+    context_window: u64,
+    used: u64,
+    meta: Option<agent_client_protocol::v1::schema::Meta>,
+) -> agent_client_protocol::v1::schema::SessionNotification {
     use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate, UsageUpdate};
-    SessionNotification::new(
-        session_id,
-        SessionUpdate::UsageUpdate(UsageUpdate::new(used, context_window)),
-    )
+    let mut update = UsageUpdate::new(used, context_window);
+    update.meta = meta;
+    SessionNotification::new(session_id, SessionUpdate::UsageUpdate(update))
 }
 
 /// What the render step needs from the running turn.
@@ -1147,11 +1170,30 @@ pub(crate) struct RenderCtx<'a> {
     /// how many of its bytes the deltas have already replayed.
     pub(crate) replayed_result: &'a mut Option<(String, usize)>,
     pub(crate) tool_events: &'a mut super::event::ToolEventMapper,
+    /// When the current model call began (`MODEL_CALL_START.created_at`).
+    ///
+    /// Providers report tokens, not time: measuring the gap to `MODEL_CALL_END` is the only
+    /// way to tell the client how long a call took. Taken (not copied) on every end event, so a
+    /// missing start reports no latency instead of a stale one.
+    pub(crate) model_call_started: &'a mut Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl RenderCtx<'_> {
     fn usage(&self, used: u64) -> agent_client_protocol::v1::schema::SessionNotification {
         usage_update(self.session_id.clone(), self.context_window, used)
+    }
+
+    fn usage_detail(
+        &self,
+        used: u64,
+        meta: agent_client_protocol::v1::schema::Meta,
+    ) -> agent_client_protocol::v1::schema::SessionNotification {
+        usage_update_with_meta(
+            self.session_id.clone(),
+            self.context_window,
+            used,
+            Some(meta),
+        )
     }
 }
 
@@ -1233,7 +1275,18 @@ pub(crate) fn render_event(
                 }
             }
         }
+        AgentEventType::ModelCallStart => {
+            // Remember when the call began: the end event reports the latency against it.
+            *ctx.model_call_started = parse_event_time(&agent_event.data().created_at);
+        }
         AgentEventType::ModelCallEnd => {
+            // How long this call took, when its start event was seen in this turn.
+            let duration_ms = ctx
+                .model_call_started
+                .take()
+                .zip(parse_event_time(&agent_event.data().created_at))
+                .map(|(started, ended)| (ended - started).num_milliseconds().max(0) as u64)
+                .unwrap_or(0);
             // Accumulate usage and push a context-window UsageUpdate after every model call.
             // `used` reflects the tokens in the current context (latest call's input tokens),
             // NOT the cumulative session count.
@@ -1246,10 +1299,27 @@ pub(crate) fn render_event(
                 turn_usage.input_tokens += usage.input_tokens;
                 turn_usage.output_tokens += usage.output_tokens;
                 turn_usage.cached_tokens += usage.cached_tokens;
+                turn_usage.cache_creation_tokens += usage.cache_creation_tokens;
+                turn_usage.reasoning_tokens += usage.reasoning_tokens;
                 ctx.caps
                     .last_input_tokens
                     .store(usage.input_tokens, Ordering::SeqCst);
-                out(ctx.usage(usage.input_tokens));
+                // The token split and the measured latency ride along with the gauge: this is
+                // the only per-call sample a client gets, so a panel can count model calls,
+                // average their latency and show what each one spent.
+                let mut meta = agent_client_protocol::v1::schema::Meta::new();
+                meta.insert(
+                    "animus".to_string(),
+                    serde_json::json!({
+                        "durationMs": duration_ms,
+                        "inputTokens": usage.input_tokens,
+                        "outputTokens": usage.output_tokens,
+                        "thoughtTokens": usage.reasoning_tokens,
+                        "cacheReadTokens": usage.cached_tokens,
+                        "cacheWriteTokens": usage.cache_creation_tokens,
+                    }),
+                );
+                out(ctx.usage_detail(usage.input_tokens, meta));
             } else {
                 // No usage on this event: keep showing the last provider-reported context size
                 // instead of 0.
@@ -1644,6 +1714,8 @@ impl DurableDriver {
                 .unwrap_or(0)
         ));
         let message_id_opt: Option<MessageId> = Some(message_id);
+        // When the current model call began; `MODEL_CALL_END` reports the latency against it.
+        let mut model_call_started: Option<chrono::DateTime<chrono::Utc>> = None;
         let mut tool_events =
             super::event::ToolEventMapper::new().with_message_id(message_id_opt.clone());
         // File diffs are parked in the registry by the agent: take them there instead of
@@ -1932,6 +2004,7 @@ impl DurableDriver {
                                     emitted_text,
                                     replayed_result: &mut replayed_result,
                                     tool_events: &mut tool_events,
+                                    model_call_started: &mut model_call_started,
                                 };
                                 render_event(
                                     &mut render,
@@ -5507,6 +5580,8 @@ impl AcpAgentSession {
         self.turn.usage.input_tokens += usage.input_tokens;
         self.turn.usage.output_tokens += usage.output_tokens;
         self.turn.usage.cached_tokens += usage.cached_tokens;
+        self.turn.usage.cache_creation_tokens += usage.cache_creation_tokens;
+        self.turn.usage.reasoning_tokens += usage.reasoning_tokens;
     }
 
     /// Builds the ACP `Usage` for the running turn, or `None` when no model

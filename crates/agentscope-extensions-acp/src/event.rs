@@ -641,6 +641,13 @@ fn result_fields(
         .content(non_empty(content))
 }
 
+/// Event timestamps are RFC 3339 strings; a tool's execution time is measured between two.
+fn event_time_millis(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.timestamp_millis())
+}
+
 /// Accumulated state of a single tool call.
 #[derive(Default)]
 struct ToolCallAcc {
@@ -649,6 +656,9 @@ struct ToolCallAcc {
     output: String,
     /// `false` until the ACP `ToolCall` creation notification has been sent.
     created: bool,
+    /// When the tool began executing (`TOOL_RESULT_START.created_at`), so the terminal update
+    /// can report how long the call ran instead of leaving the client to guess.
+    exec_started_ms: Option<i64>,
 }
 
 /// Stateful mapper that accumulates streamed tool-call inputs (`ToolCallDelta`)
@@ -794,6 +804,7 @@ impl ToolEventMapper {
                 let Some(acc) = self.calls.get_mut(&id) else {
                     return Vec::new();
                 };
+                acc.exec_started_ms = event_time_millis(&data.created_at);
                 if !acc.created {
                     acc.created = true;
                     let name = acc.name.clone();
@@ -853,6 +864,10 @@ impl ToolEventMapper {
                 };
                 let (name, input, output) =
                     (acc.name.clone(), acc.input.clone(), acc.output.clone());
+                let exec_ms = acc
+                    .exec_started_ms
+                    .zip(event_time_millis(&data.created_at))
+                    .map(|(started, ended)| (ended - started).max(0) as u64);
                 let raw_input = json_value_from(input.clone());
                 self.calls.remove(&id);
                 let mut update = tool_call_update(
@@ -871,10 +886,20 @@ impl ToolEventMapper {
                         .and_then(|metadata| metadata.get("cancelled"))
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false);
+                let mut meta = agent_client_protocol::v1::schema::Meta::new();
                 if cancelled {
+                    meta.insert("cancelled".to_string(), serde_json::Value::Bool(true));
+                }
+                // Execution time is not part of the protocol; it rides in `_meta.animus` so a
+                // client can show what a tool call cost on the clock.
+                if let Some(exec_ms) = exec_ms {
+                    meta.insert(
+                        "animus".to_string(),
+                        serde_json::json!({ "toolCallMs": exec_ms }),
+                    );
+                }
+                if !meta.is_empty() {
                     if let SessionUpdate::ToolCallUpdate(inner) = &mut update.update {
-                        let mut meta = agent_client_protocol::v1::schema::Meta::new();
-                        meta.insert("cancelled".to_string(), serde_json::Value::Bool(true));
                         inner.meta = Some(meta);
                     }
                 }

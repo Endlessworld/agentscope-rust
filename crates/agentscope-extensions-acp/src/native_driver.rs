@@ -200,6 +200,8 @@ impl TurnDriver for NativeDriver {
         let mut turn_usage = ChatUsage::default();
         let mut emitted_text = false;
         let mut replayed_result: Option<(String, usize)> = None;
+        // When the current model call began; `MODEL_CALL_END` reports the latency against it.
+        let mut model_call_started: Option<chrono::DateTime<chrono::Utc>> = None;
         let mut reply: Option<Msg> = None;
         let mut failure: Option<String> = None;
         let mut cancelled = false;
@@ -249,6 +251,7 @@ impl TurnDriver for NativeDriver {
                             emitted_text,
                             replayed_result: &mut replayed_result,
                             tool_events: &mut tool_events,
+                            model_call_started: &mut model_call_started,
                         };
                         render_event(
                             &mut render,
