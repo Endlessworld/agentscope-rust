@@ -1356,8 +1356,7 @@ mod tests {
     }
 
     /// The warm pool starts its own bootstrap; it must still become ready and must not let the
-    /// envelope through either.
-    #[cfg(windows)]
+    /// envelope through either.    #[cfg(windows)]
     #[tokio::test]
     async fn the_warm_shell_does_not_leak_clixml() {
         let dir = temp_dir("warm_clixml");
@@ -1391,6 +1390,54 @@ mod tests {
         );
         assert!(response.output.contains("boom-e1"), "{}", response.output);
         assert!(response.output.contains("ok"), "{}", response.output);
+
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command with a syntax error never runs; the warm shell must report failure and say why
+    /// instead of exiting 0 with a bare `#< CLIXML` marker.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_syntax_error_in_the_warm_shell_fails_with_its_message() {
+        let dir = temp_dir("warm_syntax_error");
+        let pool = Arc::new(crate::filesystem::PwshProcessPool::new(1));
+        let fs = SandboxBackedFilesystem::new(
+            Arc::new(LocalFilesystem::sandboxed(&dir)) as Arc<dyn Filesystem>,
+            dir.clone(),
+        )
+        .with_pwsh_pool(Arc::clone(&pool));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while pool.ready_count() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pool.ready_count() > 0, "the warm shell never became ready");
+
+        // `<<` is not PowerShell syntax, so the whole script fails to parse.
+        let response = fs
+            .execute(
+                &RuntimeContext::default(),
+                "Write-Output hello <<'EOF'",
+                120,
+            )
+            .await
+            .expect("execute");
+
+        assert_ne!(
+            response.exit_code, 0,
+            "a command that never ran must not report success: {}",
+            response.output
+        );
+        assert!(
+            !response.output.contains("#< CLIXML") && !response.output.contains("<Objs"),
+            "the envelope must not reach the result: {}",
+            response.output
+        );
+        assert!(
+            !response.output.trim().is_empty(),
+            "the parse error must reach the caller"
+        );
 
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

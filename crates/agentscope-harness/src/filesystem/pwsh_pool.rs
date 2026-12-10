@@ -306,9 +306,27 @@ fn build_warm_bootstrap() -> Vec<String> {
            $__as_cwd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($__as_cwd))\n\
            $__as_cmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($__as_cmd))\n\
            Set-Location -LiteralPath $__as_cwd\n\
-           $__as_ok = $true\n\
-           $__as_wrapped = $__as_cmd + [Environment]::NewLine + '$__as_ok = $?'\n\
-           Invoke-Expression $__as_wrapped\n\
+           # Start from failure. A command with a syntax error never reaches the `$?` line
+\
+           # below, which used to leave `$__as_ok` at its initial `$true`: a command that did
+\
+           # not run at all was reported as a success.
+\
+           $__as_ok = $false\n\
+           # A parse error is a terminating error, so the wrapper is skipped and the error
+\
+           # only goes out through the CLIXML envelope — which the shell drops when it exits
+\
+           # right afterwards. Print it as plain text so the caller can read the cause.
+\
+           try {{
+\
+             $__as_wrapped = $__as_cmd + [Environment]::NewLine + '$__as_ok = $?'\n\
+             Invoke-Expression $__as_wrapped\n\
+           }} catch {{
+\
+             [Console]::Error.WriteLine($_.ToString())\n\
+           }}\n\
            [Console]::Out.Flush()\n\
            [Console]::Error.Flush()\n\
            if ($__as_ok) {{ exit 0 }} else {{ exit 1 }}\n\
@@ -348,6 +366,11 @@ mod tests {
         assert!(script.contains(READY_MARKER));
         assert!(script.contains("Invoke-Expression $__as_wrapped"));
         assert!(script.contains("$__as_ok = $?"));
+        // A command that never ran (syntax error) must not look like a success: the flag
+        // starts false and the parse error is printed as plain text by the catch block.
+        assert!(script.contains("$__as_ok = $false"));
+        assert!(script.contains("catch"));
+        assert!(script.contains("[Console]::Error.WriteLine($_.ToString())"));
         // The one-time pipeline/JIT priming must finish before the process is advertised as
         // ready; otherwise the first real command still pays ~90ms.
         let ready = script.find(READY_MARKER).expect("ready marker");

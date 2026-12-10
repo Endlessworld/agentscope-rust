@@ -27,6 +27,10 @@ const DOC_TAIL: &[u8] = b"</Objs>";
 /// and buffering it without bound would let a malformed stream grow forever.
 const MAX_DOCUMENT_BYTES: usize = 4 << 20;
 
+/// Stands in for the document when the marker arrived but its bytes never did: the shell
+/// exited before flushing its error stream, so a bare `#< CLIXML` would be all a reader gets.
+const MISSING_DOCUMENT: &str = "[pwsh exited before flushing its error output]";
+
 /// Filters a stderr byte stream for CLIXML documents.
 pub(crate) struct ClixmlFilter {
     state: State,
@@ -85,11 +89,16 @@ impl ClixmlFilter {
             },
         ) {
             State::Pass { matched, .. } => out.extend_from_slice(&MARKER[..matched]),
-            State::Document(document) => {
+            State::Document(document) => match document.phase {
+                // The marker arrived but no document bytes followed: nothing to render, so
+                // name the loss instead of leaving the marker to speak for itself.
+                Phase::Head => out.extend_from_slice(MISSING_DOCUMENT.as_bytes()),
                 // A document that never ended is still rendered: dropping it would lose the
-                // error text it may already hold. A truncated `<Objs>` simply yields nothing.
-                out.extend_from_slice(render_document(&document.bytes).as_bytes());
-            }
+                // error text it may already hold.
+                Phase::Body => out.extend_from_slice(render_document(&document.bytes).as_bytes()),
+                // A finished document was already rendered; only its line break was pending.
+                Phase::Eol => {}
+            },
         }
         out
     }
@@ -339,6 +348,16 @@ mod tests {
     fn a_marker_without_a_document_is_literal() {
         let input = b"#< CLIXML\nnot xml at all\n";
         assert_eq!(run(&[input]), "#< CLIXML\nnot xml at all\n");
+    }
+
+    /// The marker announcing a document that never arrived must not survive alone: the shell
+    /// shut down before flushing its error stream, so name what was lost.
+    #[test]
+    fn a_marker_whose_document_never_arrives_is_reported() {
+        assert_eq!(
+            run(&[b"#< CLIXML\r\n"]),
+            "[pwsh exited before flushing its error output]"
+        );
     }
 
     /// A marker cut off at end of stream must not swallow the bytes that were held back.
