@@ -147,6 +147,16 @@ fn without_nul(text: &str) -> Cow<'_, str> {
 /// Default command timeout in seconds, mirroring Java `ShellExecuteTool`.
 const DEFAULT_TIMEOUT_SECONDS: u32 = 30;
 
+/// Reads the `background` flag.
+///
+/// A background command outlives the turn that started it, so it must not be cut by the 30
+/// second default: it gets the same ceiling as an explicit `timeout`.
+fn background_arg(args: &JsonMap) -> bool {
+    args.get("background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Longest single command this tool accepts.
 ///
 /// A command past this budget used to be accepted (`timeout: 1200`) but was silently cut at
@@ -164,9 +174,13 @@ fn invalid_timeout_message() -> String {
 ///
 /// Mirrors Java: a non-positive timeout used to be silently replaced by the default, which made
 /// an explicit `timeout: 0` look like a 30 second run. It is now an error the model can fix.
-fn timeout_arg(args: &JsonMap) -> std::result::Result<u32, String> {
+fn timeout_arg(args: &JsonMap, background: bool) -> std::result::Result<u32, String> {
     match args.get("timeout") {
-        None | Some(serde_json::Value::Null) => Ok(DEFAULT_TIMEOUT_SECONDS),
+        None | Some(serde_json::Value::Null) => Ok(if background {
+            MAX_TIMEOUT_SECONDS
+        } else {
+            DEFAULT_TIMEOUT_SECONDS
+        }),
         Some(value) => match value.as_u64() {
             Some(seconds) if (1..=MAX_TIMEOUT_SECONDS as u64).contains(&seconds) => {
                 Ok(seconds as u32)
@@ -248,7 +262,8 @@ impl Tool for ShellExecuteTool {
             ));
         }
         let wd = opt_str_arg(&args, "working_directory");
-        let timeout = match timeout_arg(&args) {
+        let background = background_arg(&args);
+        let timeout = match timeout_arg(&args, background) {
             Ok(seconds) => seconds,
             Err(message) => return Ok(ToolResultBlock::error(message)),
         };
@@ -578,11 +593,21 @@ mod tests {
             map
         };
 
-        assert_eq!(timeout_arg(&args(None)).unwrap(), 30);
-        assert_eq!(timeout_arg(&args(Some(serde_json::json!(90)))).unwrap(), 90);
+        assert_eq!(timeout_arg(&args(None), false).unwrap(), 30);
+        // A background command outlives the turn, so the 30s default would cut it.
+        assert_eq!(timeout_arg(&args(None), true).unwrap(), 1800);
+        assert_eq!(
+            timeout_arg(&args(Some(serde_json::json!(90))), false).unwrap(),
+            90
+        );
+        // An explicit timeout wins in background mode too.
+        assert_eq!(
+            timeout_arg(&args(Some(serde_json::json!(90))), true).unwrap(),
+            90
+        );
         // The longest accepted budget is the host's background-offload ceiling.
         assert_eq!(
-            timeout_arg(&args(Some(serde_json::json!(1800)))).unwrap(),
+            timeout_arg(&args(Some(serde_json::json!(1800))), false).unwrap(),
             1800
         );
         for rejected in [
@@ -593,7 +618,7 @@ mod tests {
             serde_json::json!(12000),
         ] {
             assert_eq!(
-                timeout_arg(&args(Some(rejected))).unwrap_err(),
+                timeout_arg(&args(Some(rejected)), false).unwrap_err(),
                 "timeout must be a positive number of seconds no greater than 1800."
             );
         }

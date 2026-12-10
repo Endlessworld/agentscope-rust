@@ -34,16 +34,37 @@ fn new_hex() -> String {
 }
 
 /// Builds the placeholder reminder text for an offloaded tool call.
-fn placeholder_text(name: &str, id: &str, secs: u64) -> String {
+///
+/// `waited` is how long the turn already waited before offloading. `None` means the call
+/// asked to run in the background from the start, so there is no elapsed time to report.
+fn placeholder_text(name: &str, id: &str, waited: Option<u64>) -> String {
+    let opened = match waited {
+        Some(secs) => {
+            format!("Tool '{name}' is running in background (id={id}) for over {secs}s.")
+        }
+        None => format!("Tool '{name}' was started in background (id={id})."),
+    };
     format!(
-        "<system-reminder>Tool '{}' is running in background (id={}) for over {}s. \
+        "<system-reminder>{opened} \
          You will be notified automatically when it finishes, so DO NOT poll, \
          query, or wait for the result yourself. You have two options:\n\
          1. Continue with other independent tasks;\n\
          2. If nothing else to do, give a text reply without calling any tool.\
-         </system-reminder>",
-        name, id, secs
+         </system-reminder>"
     )
+}
+
+/// Whether a call asked to run in the background itself (`execute`'s `background` argument).
+///
+/// Waiting out the offload timeout first would block the turn for exactly the time the
+/// caller declared it does not want to spend.
+fn requested_background(tool_calls: &[ToolUseBlock]) -> bool {
+    tool_calls.iter().any(|call| {
+        call.input
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    })
 }
 
 /// Extracts the accumulated text from a `ToolResultTextDelta` event.
@@ -133,6 +154,8 @@ impl Middleware for AsyncToolMiddleware {
         let user_id = ctx.user_id().map(str::to_string).unwrap_or_default();
         let agent_id = ctx.agent_id().map(str::to_string).unwrap_or_default();
         let tool_calls: Vec<ToolUseBlock> = input.tool_calls.clone();
+        // A call that asks for background execution must not be waited for at all.
+        let offload_immediately = requested_background(&tool_calls);
         // Where the placeholder results go: `on_acting` only gets `&RuntimeContext`, so
         // the equivalent of Java's direct `state.contextMutable().add(...)` write in
         // `emitPlaceholderAndComplete` is a write to the acting results handle.
@@ -147,7 +170,7 @@ impl Middleware for AsyncToolMiddleware {
         // Shared state between the background task and the outer stream.
         let buffer = Arc::new(std::sync::Mutex::new(Vec::<Result<AgentEvent>>::new()));
         let result_buf = Arc::new(std::sync::Mutex::new(String::new()));
-        let offloaded = Arc::new(AtomicBool::new(false));
+        let offloaded = Arc::new(AtomicBool::new(offload_immediately));
         let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
 
         // Spawn the underlying tool execution in the background (never cancelled).
@@ -222,17 +245,31 @@ impl Middleware for AsyncToolMiddleware {
             }
         });
 
-        // Outer stream: race the inner completion against the offload timeout.
+        // Outer stream: race the inner completion against the offload timeout. A call that
+        // already asked for background execution skips the wait entirely.
         let fut = async move {
-            let wait = tokio::time::timeout(offload_timeout, done_rx.changed());
-            match wait.await {
+            // `None` when the caller asked not to wait: there is no elapsed time to report.
+            let offloaded_after = if offload_immediately {
+                None
+            } else {
+                Some(offload_timeout.as_secs())
+            };
+            let completed = if offload_immediately {
+                false
+            } else {
+                tokio::time::timeout(offload_timeout, done_rx.changed())
+                    .await
+                    .is_ok()
+            };
+            match completed {
                 // Inner completed within the timeout: stream the real events.
-                Ok(_) => {
+                true => {
                     let events = buffer.lock().unwrap().drain(..).collect::<Vec<_>>();
                     futures::stream::iter(events)
                 }
-                // Timed out: offload, register async records, emit placeholders.
-                Err(_) => {
+                // Timed out (or the call asked for background execution up front): offload,
+                // register async records, emit placeholders.
+                false => {
                     offloaded.store(true, Ordering::SeqCst);
                     if let Some(registry) = &async_registry {
                         for tc in &tool_calls {
@@ -253,23 +290,22 @@ impl Middleware for AsyncToolMiddleware {
                     // writing anything into the state context (a suspended result is skipped by
                     // the projection).
                     if let Some(recorder) = &recorder {
-                        let blocks: Vec<ContentBlock> = tool_calls
-                            .iter()
-                            .map(|tc| {
-                                ContentBlock::ToolResult(
-                                    ToolResultBlock::new(
-                                        &tc.id,
-                                        &tc.name,
-                                        vec![ContentBlock::Text(TextBlock::new(placeholder_text(
-                                            &tc.name,
+                        let blocks: Vec<ContentBlock> =
+                            tool_calls
+                                .iter()
+                                .map(|tc| {
+                                    ContentBlock::ToolResult(
+                                        ToolResultBlock::new(
                                             &tc.id,
-                                            offload_timeout.as_secs(),
-                                        )))],
+                                            &tc.name,
+                                            vec![ContentBlock::Text(TextBlock::new(
+                                                placeholder_text(&tc.name, &tc.id, offloaded_after),
+                                            ))],
+                                        )
+                                        .with_state(ToolResultState::Suspended),
                                     )
-                                    .with_state(ToolResultState::Suspended),
-                                )
-                            })
-                            .collect();
+                                })
+                                .collect();
                         let message = Msg::builder().role(MsgRole::Tool).content(blocks).build();
                         if let Err(error) = recorder
                             .record("tool/deferred", &json!({ "message": message }))
@@ -285,7 +321,7 @@ impl Middleware for AsyncToolMiddleware {
                     let reply_id = new_hex();
                     let mut events: Vec<agentscope_core::error::Result<AgentEvent>> = Vec::new();
                     for tc in &tool_calls {
-                        let text = placeholder_text(&tc.name, &tc.id, offload_timeout.as_secs());
+                        let text = placeholder_text(&tc.name, &tc.id, offloaded_after);
                         // Persist the placeholder so the next reasoning step sees a tool
                         // result for this call instead of an unanswered tool_use.
                         results_handle.record_placeholder(tc, &text);

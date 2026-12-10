@@ -281,3 +281,75 @@ async fn async_tool_passes_through_fast_tool() {
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_tool_offloads_immediately_when_the_call_asks_for_background() {
+    // A call that already declared `background` must not sit through the offload timeout:
+    // the placeholder has to come back at once and the command keeps running.
+    let dir = temp_dir("asynctool_background").await;
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(&dir));
+    let bus = Arc::new(WorkspaceMessageBus::new(fs, "/bus"));
+
+    let session = "sess-background";
+    // Far longer than the test: without the up-front offload this would time out.
+    let mw = AsyncToolMiddleware::new(bus.clone(), Duration::from_secs(30));
+    let ctx = RuntimeContext::new().with_session_id(session);
+
+    let next: Next<ActingInput> = Box::new(move |_input: ActingInput| {
+        Box::pin(futures::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(AgentEvent::with_fields(
+                AgentEventType::ToolResultTextDelta,
+                json_map(json!({ "delta": "background result text" })),
+            ))
+        }))
+    });
+
+    let tool_call = ToolUseBlock::new(
+        "c1",
+        "execute",
+        json_map(json!({ "command": "sleep 5", "title": "Sleep", "background": true })),
+    );
+    let results = ActingResultsHandle::new();
+    let input = ActingInput::with_results(vec![tool_call], results.clone());
+
+    let events = tokio::time::timeout(
+        Duration::from_secs(2),
+        mw.on_acting(&ctx, input, next).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("a background call must not wait for the offload timeout");
+
+    let starts = events
+        .iter()
+        .filter(|r| {
+            r.as_ref().ok().map(|e| e.event_type()) == Some(AgentEventType::ToolResultStart)
+        })
+        .count();
+    assert_eq!(
+        starts, 1,
+        "expected one placeholder ToolResultStart, got {:?}",
+        events
+    );
+
+    let snapshot = results.snapshot();
+    assert_eq!(
+        snapshot.results.len(),
+        1,
+        "one placeholder result per tool call"
+    );
+    let placeholder = format!("{:?}", snapshot.results[0].output);
+    assert!(
+        placeholder.contains("was started in background"),
+        "the placeholder must say the call was not waited for: {placeholder}"
+    );
+
+    // The command keeps running and reports through the inbox.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        bus.inbox_has_messages(session).await.unwrap(),
+        "background result should have been pushed to the inbox"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
