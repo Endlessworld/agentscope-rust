@@ -337,6 +337,7 @@ pub(crate) async fn replay_views(
                 snapshot.projection.uncertain_tool_calls.clone(),
                 snapshot.projection.active_runs.clone(),
                 snapshot.projection.verifications.clone(),
+                snapshot.projection.synthetic_message_ids.clone(),
             )?,
             None => ProjectionFold::default(),
         })
@@ -474,6 +475,14 @@ pub struct JournalProjection {
     ///
     /// Java keeps a `Set` here; a `Vec` preserves replay order, which is what recovery needs.
     pub verifications: Vec<TaskVerification>,
+    /// Message ids [`realign_tool_results`] synthesized into `state_json` from committed tool
+    /// outcomes that no `message/*` fact carries yet.
+    ///
+    /// A prefix checkpoint hashes the conversation, so such a message cannot be rebuilt from
+    /// the journal until its own fact is recorded. A caller that uses this projection as a
+    /// recorder baseline must not treat these ids as already recorded.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub synthetic_message_ids: BTreeSet<String>,
 }
 
 /// Accumulator for one projection replay.
@@ -486,6 +495,9 @@ pub(crate) struct ProjectionFold {
     uncertain: BTreeSet<String>,
     runs: BTreeSet<String>,
     results: BTreeMap<String, ToolResultBlock>,
+    /// When each entry of [`Self::results`] was committed, used as the synthetic message's
+    /// timestamp so two reads of the same journal agree byte for byte.
+    result_times: BTreeMap<String, i64>,
     verifications: Vec<TaskVerification>,
     extensions: Vec<JournalEvent>,
     /// The conversation, rebuilt from the `message/*` facts in commit order.
@@ -497,6 +509,9 @@ pub(crate) struct ProjectionFold {
     message_ids: HashSet<String>,
     /// Whether the newest checkpoint deferred its `context` to the facts above.
     context_from_events: bool,
+    /// Ids in [`Self::messages`] that only a realignment synthesized (no journal fact backs
+    /// them yet). Cleared when a fact carries the message or a state event replaces the list.
+    synthetic_message_ids: BTreeSet<String>,
 }
 
 /// Appends a message, or replaces an already projected one when the same id is re-committed.
@@ -554,6 +569,7 @@ fn seeded_fold(
     uncertain: BTreeSet<String>,
     runs: BTreeSet<String>,
     verifications: Vec<TaskVerification>,
+    synthetic_message_ids: BTreeSet<String>,
 ) -> crate::error::Result<ProjectionFold> {
     let messages = context_of_state(state.as_deref())?;
     let message_ids = messages.iter().map(|message| message.id.clone()).collect();
@@ -562,11 +578,13 @@ fn seeded_fold(
         uncertain,
         runs,
         results: BTreeMap::new(),
+        result_times: BTreeMap::new(),
         verifications,
         extensions: Vec::new(),
         messages,
         message_ids,
         context_from_events: false,
+        synthetic_message_ids,
     })
 }
 
@@ -579,17 +597,21 @@ pub(crate) fn apply_projection_event(
         uncertain,
         runs,
         results,
+        result_times,
         verifications,
         extensions,
         messages,
         message_ids,
         context_from_events,
+        synthetic_message_ids,
     } = fold;
     super::JournalEventTypes::validate(event)?;
     let data = event.data()?;
     // The conversation lives once, in the `message/*` facts: folding it here is what lets a
     // checkpoint leave `context` out.
     if let Some(message) = message_of(event) {
+        // A journal fact now carries this message, so it is no longer only synthesized.
+        synthetic_message_ids.remove(&message.id);
         push_message(messages, message_ids, message);
     }
     // Dispatch/start and their terminal answers are the only facts that decide whether a call
@@ -633,10 +655,14 @@ pub(crate) fn apply_projection_event(
                         for message in std::mem::take(restored.context_mut()) {
                             push_message(messages, message_ids, message);
                         }
+                        // A full frame's payload carries the conversation itself, so every
+                        // message read from it is backed by the journal.
+                        synthetic_message_ids.clear();
                     }
                 }
             }
             results.clear();
+            result_times.clear();
             verifications.clear();
             extensions.clear();
         }
@@ -645,6 +671,7 @@ pub(crate) fn apply_projection_event(
         "context/replaced" => {
             messages.clear();
             message_ids.clear();
+            synthetic_message_ids.clear();
             if let Some(values) = data.get("messages").and_then(|value| value.as_array()) {
                 for value in values {
                     if let Ok(message) = Msg::deserialize(value) {
@@ -679,7 +706,8 @@ pub(crate) fn apply_projection_event(
                         .entry("type")
                         .or_insert_with(|| serde_json::json!("tool_result"));
                 }
-                results.insert(id, serde_json::from_value(value)?);
+                results.insert(id.clone(), serde_json::from_value(value)?);
+                result_times.insert(id, event.occurred_at);
             }
         }
         "tool/result" => {
@@ -690,7 +718,8 @@ pub(crate) fn apply_projection_event(
                 if let Ok(message) = Msg::deserialize(value) {
                     for result in message.tool_result_blocks() {
                         if let Some(id) = result.id.clone() {
-                            results.insert(id, result.clone());
+                            results.insert(id.clone(), result.clone());
+                            result_times.insert(id, event.occurred_at);
                         }
                     }
                 }
@@ -783,16 +812,34 @@ fn apply_uncertain_tool_event(
 /// The journal and the checkpoint are written by different batches: a result can be committed
 /// while the newest checkpoint predates it. Restoring only the checkpoint then leaves the call
 /// looking unanswered, and the next acting phase would execute the same effect again.
+///
+/// Returns the ids of the messages it appended. They have no backing `message/*` fact yet, so
+/// a caller that hands this state to a recorder must not present them as already recorded
+/// (see [`JournalProjection::synthetic_message_ids`]).
 pub fn realign_tool_results(
     state: &mut crate::state::AgentState,
     results: &BTreeMap<String, ToolResultBlock>,
-) {
+) -> Vec<String> {
+    realign_tool_results_with_times(state, results, &BTreeMap::new())
+}
+
+/// [`realign_tool_results`], stamping each synthetic message with the time its outcome was
+/// committed.
+///
+/// The timestamp is part of the message's serialized form (and so of a checkpoint digest):
+/// using `occurred_at` instead of the wall clock keeps two reads of the same journal identical.
+pub fn realign_tool_results_with_times(
+    state: &mut crate::state::AgentState,
+    results: &BTreeMap<String, ToolResultBlock>,
+    occurred_at: &BTreeMap<String, i64>,
+) -> Vec<String> {
     let existing: HashSet<String> = state
         .context()
         .iter()
         .flat_map(|message| message.tool_result_blocks())
         .filter_map(|result| result.id.clone())
         .collect();
+    let mut added = Vec::new();
     for (id, result) in results {
         // A *suspended* result is a committed outcome as well, and skipping it re-opened the
         // bug the realignment exists to prevent: the call looked unanswered, so the next acting
@@ -804,14 +851,23 @@ pub fn realign_tool_results(
         }
         let mut block = result.clone();
         block.id = Some(id.clone());
+        let message_id = format!("recovered_{id}");
+        let timestamp = occurred_at
+            .get(id)
+            .and_then(|at| chrono::DateTime::from_timestamp_millis(*at))
+            .map(|at| at.naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+            .unwrap_or_default();
         state.context_mut().push(
             crate::message::MsgBuilder::new()
-                .id(format!("recovered_{id}"))
+                .id(message_id.clone())
                 .role(MsgRole::Tool)
                 .content(vec![ContentBlock::ToolResult(block)])
+                .timestamp(timestamp)
                 .build(),
         );
+        added.push(message_id);
     }
+    added
 }
 
 /// Collects the committed tool outcomes in `events`, keyed by call id.
@@ -823,7 +879,15 @@ pub fn realign_tool_results(
 pub fn committed_tool_results(
     events: &[JournalEvent],
 ) -> crate::error::Result<BTreeMap<String, ToolResultBlock>> {
+    Ok(committed_tool_results_with_times(events)?.0)
+}
+
+/// [`committed_tool_results`] plus the time each outcome's event was committed.
+pub fn committed_tool_results_with_times(
+    events: &[JournalEvent],
+) -> crate::error::Result<(BTreeMap<String, ToolResultBlock>, BTreeMap<String, i64>)> {
     let mut results: BTreeMap<String, ToolResultBlock> = BTreeMap::new();
+    let mut times: BTreeMap<String, i64> = BTreeMap::new();
     for event in events {
         // Parse only the two outcome-bearing types: a `state/checkpoint` payload repeats the
         // whole conversation and must not be materialized a second time here.
@@ -844,7 +908,8 @@ pub fn committed_tool_results(
                             .entry("type")
                             .or_insert_with(|| serde_json::json!("tool_result"));
                     }
-                    results.insert(id, serde_json::from_value(value)?);
+                    results.insert(id.clone(), serde_json::from_value(value)?);
+                    times.insert(id, event.occurred_at);
                 }
             }
             "tool/result" => {
@@ -852,7 +917,8 @@ pub fn committed_tool_results(
                     if let Ok(message) = Msg::deserialize(value) {
                         for result in message.tool_result_blocks() {
                             if let Some(id) = result.id.clone() {
-                                results.insert(id, result.clone());
+                                results.insert(id.clone(), result.clone());
+                                times.insert(id, event.occurred_at);
                             }
                         }
                     }
@@ -861,7 +927,7 @@ pub fn committed_tool_results(
             _ => {}
         }
     }
-    Ok(results)
+    Ok((results, times))
 }
 
 /// Finalizes a projection replay: realigns the recovered state with facts an older checkpoint
@@ -875,12 +941,14 @@ pub(crate) fn finish_projection(
         uncertain,
         runs,
         results,
+        result_times,
         verifications,
         extensions,
         messages,
         // The transcript is spent here: the projection carries a state whose `context` is whole.
         message_ids: _,
         context_from_events,
+        mut synthetic_message_ids,
     } = fold;
     {
         // Realign a recovered state with facts whose effect may be lost in an older
@@ -893,7 +961,11 @@ pub(crate) fn finish_projection(
                 if context_from_events {
                     *restored.context_mut() = messages;
                 }
-                realign_tool_results(&mut restored, &results);
+                synthetic_message_ids.extend(realign_tool_results_with_times(
+                    &mut restored,
+                    &results,
+                    &result_times,
+                ));
                 for extension in &extensions {
                     super::JournalEventCodecRegistry::default_registry()
                         .apply_extension(&mut restored, extension)?;
@@ -912,6 +984,7 @@ pub(crate) fn finish_projection(
         uncertain_tool_calls: uncertain,
         active_runs: runs,
         verifications,
+        synthetic_message_ids,
     })
 }
 
@@ -958,6 +1031,7 @@ impl JournalProjection {
             self.uncertain_tool_calls.clone(),
             self.active_runs.clone(),
             self.verifications.clone(),
+            self.synthetic_message_ids.clone(),
         )?;
         log.visit(self.as_of_seq, head.seq, &mut |event| {
             apply_projection_event(&mut fold, event)
@@ -1713,6 +1787,108 @@ mod tests {
             .filter(|m| m.id.starts_with("recovered_call-1"))
             .collect();
         assert_eq!(recovered.len(), 1);
+    }
+
+    /// A recovered tool result that only the realignment synthesized has no `message/*` fact
+    /// behind it, so a recorder baseline must not count it as already recorded. Its timestamp
+    /// comes from the committed event (not the wall clock), so two reads agree byte for byte.
+    #[tokio::test]
+    async fn a_realigned_tool_result_is_marked_synthetic_until_a_fact_backs_it() {
+        let (_storage, log, writer) = journal().await;
+        let state = crate::state::AgentState::builder().session_id("s1").build();
+        let result = ToolResultBlock::new(
+            "call-1",
+            "create_order",
+            text_blocks("Order ORD-42 confirmed"),
+        );
+        commit(
+            &*log,
+            &writer,
+            "b1",
+            &[
+                event(
+                    1,
+                    "state/checkpoint",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({ "stateJson": state.to_json().unwrap() }),
+                ),
+                event(
+                    2,
+                    "action/end",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({
+                        "toolCallId": "call-1",
+                        "result": serde_json::to_value(&result).unwrap(),
+                    }),
+                ),
+            ],
+        )
+        .await;
+
+        let mut projection = JournalProjection::read(&*log).await.unwrap();
+        assert_eq!(
+            projection
+                .synthetic_message_ids
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["recovered_call-1".to_string()]
+        );
+        let restored = projection.restore().unwrap().expect("state");
+        let recovered = restored
+            .context()
+            .iter()
+            .find(|message| message.id == "recovered_call-1")
+            .expect("the committed outcome must be realigned into the state");
+        assert_eq!(
+            recovered.timestamp, "1970-01-01 00:00:00.000",
+            "the synthetic timestamp comes from the committed event, not the wall clock"
+        );
+        assert_eq!(projection, JournalProjection::read(&*log).await.unwrap());
+
+        // The marker survives a catch-up that folds unrelated facts ...
+        commit(
+            &*log,
+            &writer,
+            "b2",
+            &[event(
+                3,
+                "message/user",
+                Some("run-1"),
+                Some("t1"),
+                serde_json::json!({ "message": Msg::user("later") }),
+            )],
+        )
+        .await;
+        projection.catch_up(&*log).await.unwrap();
+        assert!(
+            projection
+                .synthetic_message_ids
+                .contains("recovered_call-1"),
+            "an unrelated fact must not pass the recovered message off as recorded"
+        );
+
+        // ... and clears once a journal fact actually carries the message.
+        commit(
+            &*log,
+            &writer,
+            "b3",
+            &[event(
+                4,
+                "tool/result",
+                Some("run-1"),
+                Some("t1"),
+                serde_json::json!({ "message": recovered.clone() }),
+            )],
+        )
+        .await;
+        projection.catch_up(&*log).await.unwrap();
+        assert!(
+            projection.synthetic_message_ids.is_empty(),
+            "a message fact now backs the recovered message"
+        );
     }
 
     #[tokio::test]

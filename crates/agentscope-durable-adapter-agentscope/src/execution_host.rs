@@ -23,8 +23,9 @@ use agentscope_core::agent::{
 };
 use agentscope_core::error::{Error, Result};
 use agentscope_core::journal::{
-    committed_tool_results, journal_error, realign_tool_results, InvocationRecorder, JournalEvent,
-    JournalEventCodec, JournalEventCodecRegistry, JournalProjection,
+    committed_tool_results_with_times, journal_error, realign_tool_results_with_times,
+    InvocationRecorder, JournalEvent, JournalEventCodec, JournalEventCodecRegistry,
+    JournalProjection,
 };
 use agentscope_core::message::{ContentBlock, Msg, MsgRole, TextBlock};
 use agentscope_core::state::AgentState;
@@ -135,8 +136,8 @@ impl AgentScopeExecutionHost {
         // already committed — that dispatch was rejected as `NOT_FOUND: Execution does not
         // exist` because it carried the new turn's id.
         if let Some(state) = state.as_mut() {
-            let results = committed_tool_results(&events)?;
-            realign_tool_results(state, &results);
+            let (results, times) = committed_tool_results_with_times(&events)?;
+            let _ = realign_tool_results_with_times(state, &results, &times);
         }
         for event in &events {
             if event.turn_id.as_deref() != Some(turn_id.as_str()) {

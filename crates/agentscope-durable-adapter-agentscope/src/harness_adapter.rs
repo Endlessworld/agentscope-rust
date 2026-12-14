@@ -210,6 +210,14 @@ impl AgentScopeHarnessAdapter {
         if view.catch_up(log).await.is_err() {
             return None;
         }
+        // A projection that restored tool outcomes as synthetic messages (`recovered_*`) has
+        // messages in `state_json` that no journal fact carries yet. Opening the recorder from
+        // such a baseline would count them as already recorded and never write their fact, so
+        // the first prefix checkpoint would hash a message the journal cannot rebuild. Fall
+        // back to a full replay (transcript = facts only), which emits the fact once.
+        if !view.synthetic_message_ids.is_empty() {
+            return None;
+        }
         let head = log.head().await.ok()?;
         if head.seq != view.as_of_seq || !view.uncertain_tool_calls.is_empty() {
             return None;

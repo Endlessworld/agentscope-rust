@@ -982,6 +982,7 @@ impl InvocationRecorder {
                     uncertain_tool_calls: baseline.uncertain_tool_calls,
                     active_runs: baseline.active_runs,
                     verifications: Vec::new(),
+                    synthetic_message_ids: BTreeSet::new(),
                 };
                 if !initial.uncertain_tool_calls.is_empty() {
                     return Err(journal_error(format!(
