@@ -2866,11 +2866,12 @@ impl HarnessAgentBuilder {
                         .effective_window(model.as_ref())
                 })
                 .unwrap_or(0);
-            let pressure = Arc::new(ContextPressureMiddleware::new(
-                &cfg,
-                window,
-                agent_id.clone(),
-            ));
+            let mut pressure_middleware =
+                ContextPressureMiddleware::new(&cfg, window, agent_id.clone());
+            if let Some(model) = self.model.as_ref() {
+                pressure_middleware = pressure_middleware.with_model(Arc::clone(model));
+            }
+            let pressure = Arc::new(pressure_middleware);
             middleware.add(Box::new(SharedContextPressure(Arc::clone(&pressure))));
             pressure_handle = Some(pressure);
         }

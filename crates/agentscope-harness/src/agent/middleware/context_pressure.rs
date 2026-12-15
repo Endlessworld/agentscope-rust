@@ -21,7 +21,7 @@
 //! - the reminder is appended to the **request** (tail-only), never persisted and never written
 //!   into `messages[0]`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agentscope_core::agent::RuntimeContext;
@@ -29,6 +29,7 @@ use agentscope_core::message::{JsonMap, Msg, MsgRole};
 use agentscope_core::middleware::{
     ActingInput, EventStream, ExtensionPoint, Middleware, Next, ReasoningInput,
 };
+use agentscope_core::model::Model;
 
 use crate::agent::memory::compaction::CompactionConfig;
 use crate::tool::compact_conversation::{
@@ -43,10 +44,16 @@ pub const DEFAULT_TRIGGER_RATIO: f64 = 0.85;
 
 /// Watches the provider-reported request size and applies the model's own compaction.
 pub struct ContextPressureMiddleware {
-    /// Absolute trigger in input tokens; `0` falls back to `window * DEFAULT_TRIGGER_RATIO`.
-    threshold_tokens: usize,
-    /// The model window the ratio applies to.
-    window: usize,
+    /// Absolute trigger named by the config; `0` falls back to `window * DEFAULT_TRIGGER_RATIO`.
+    configured_trigger: usize,
+    /// Window used when no model is known (model-less builds, unit tests).
+    fallback_window: usize,
+    /// The window of the model serving the current round; per-call model selection can change it.
+    window: AtomicUsize,
+    /// The effective trigger in input tokens; `0` means the window is unknown.
+    threshold_tokens: AtomicUsize,
+    /// Build-time model, used when a run does not pin a per-call model.
+    model: Option<Arc<dyn Model>>,
     /// Default tail size when a call does not name one.
     keep_last: usize,
     /// Prefix used in logs.
@@ -67,27 +74,63 @@ impl ContextPressureMiddleware {
     /// window); `keep_messages` is the default tail; `window` is only used when the config
     /// carries no absolute threshold.
     pub fn new(config: &CompactionConfig, window: usize, agent_id: impl Into<String>) -> Self {
-        let threshold_tokens = if config.trigger_tokens > 0 {
-            config.trigger_tokens
-        } else if window > 0 {
-            (window as f64 * DEFAULT_TRIGGER_RATIO) as usize
-        } else {
-            0
-        };
-        Self {
-            threshold_tokens,
-            window,
+        let middleware = Self {
+            configured_trigger: config.trigger_tokens,
+            fallback_window: window,
+            window: AtomicUsize::new(window),
+            threshold_tokens: AtomicUsize::new(0),
+            model: None,
             keep_last: config.keep_messages.clamp(1, MAX_KEEP_LAST),
             agent_id: agent_id.into(),
             pending: Mutex::new(None),
             just_compacted: AtomicBool::new(false),
             last_input_tokens: Mutex::new(None),
-        }
+        };
+        middleware.apply_window(window);
+        middleware
+    }
+
+    /// Uses `model` when a run does not pin a per-call model (`RuntimeContext::model_id`).
+    pub fn with_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    fn apply_window(&self, window: usize) {
+        let threshold = if self.configured_trigger > 0 {
+            self.configured_trigger
+        } else if window > 0 {
+            (window as f64 * DEFAULT_TRIGGER_RATIO) as usize
+        } else {
+            0
+        };
+        self.window.store(window, Ordering::Relaxed);
+        self.threshold_tokens.store(threshold, Ordering::Relaxed);
+    }
+
+    /// Recomputes the window from the model serving this round: a run that pins a per-call
+    /// model, or a model whose window was just learned from an overflow error, gets that
+    /// model's budget instead of the build-time one.
+    fn refresh_window(&self, ctx: &RuntimeContext) {
+        let Some(model) = ctx.pinned_model().or_else(|| self.model.clone()) else {
+            self.apply_window(self.fallback_window);
+            return;
+        };
+        let window =
+            crate::agent::context::LearnedContextWindows::global().effective_window(model.as_ref());
+        // A model that declares no window (and has not learned one from an overflow) must not
+        // disable the trigger: the build-time fallback window stays in force.
+        let window = if window > 0 {
+            window
+        } else {
+            self.fallback_window
+        };
+        self.apply_window(window);
     }
 
     /// The effective trigger in input tokens (`0` means the window is unknown).
     pub fn threshold_tokens(&self) -> usize {
-        self.threshold_tokens
+        self.threshold_tokens.load(Ordering::Relaxed)
     }
 
     /// The last provider-reported input size, when a response carried usage.
@@ -107,21 +150,17 @@ impl ContextPressureMiddleware {
     }
 
     fn prompt_text(&self, used: u64) -> String {
-        let window = if self.window > 0 {
-            self.window.to_string()
+        let window = self.window.load(Ordering::Relaxed);
+        let threshold = self.threshold_tokens();
+        let window = if window > 0 {
+            window.to_string()
         } else {
             "未知".to_string()
         };
         let measured = if used > 0 {
-            format!(
-                "当前会话上下文已达 {used}/{window} tokens（阈值 {}）。",
-                self.threshold_tokens
-            )
+            format!("当前会话上下文已达 {used}/{window} tokens（阈值 {threshold}）。")
         } else {
-            format!(
-                "宿主请求压缩上下文（窗口 {window}，阈值 {}）。",
-                self.threshold_tokens
-            )
+            format!("宿主请求压缩上下文（窗口 {window}，阈值 {threshold}）。")
         };
         format!(
             "<context-budget>\n{measured}\n\
@@ -211,10 +250,13 @@ impl Middleware for ContextPressureMiddleware {
 
     fn on_reasoning(
         &self,
-        _ctx: &RuntimeContext,
+        ctx: &RuntimeContext,
         mut input: ReasoningInput,
         next: Next<ReasoningInput>,
     ) -> EventStream {
+        // Per-call model selection (`RuntimeContext::model_id`, pinned at run entry) can change
+        // the window between rounds; recompute the budget before this request.
+        self.refresh_window(ctx);
         // Tail-only: `messages[0]` and every earlier message stay byte-identical so the
         // provider's cached prefix survives. The reminder is request-scoped on purpose; the
         // state this middleware could write is the snapshot the call started from, and that
@@ -225,13 +267,14 @@ impl Middleware for ContextPressureMiddleware {
         next(input)
     }
 
-    async fn on_reasoning_result(&self, _ctx: &RuntimeContext, message: &Msg) {
+    async fn on_reasoning_result(&self, ctx: &RuntimeContext, message: &Msg) {
         let Some(usage) = message.usage.as_ref() else {
             return;
         };
         if usage.input_tokens == 0 {
             return;
         }
+        self.refresh_window(ctx);
         *self
             .last_input_tokens
             .lock()
@@ -241,7 +284,7 @@ impl Middleware for ContextPressureMiddleware {
         if self.just_compacted.swap(false, Ordering::SeqCst) {
             return;
         }
-        let threshold = self.threshold_tokens;
+        let threshold = self.threshold_tokens();
         if threshold == 0 || (usage.input_tokens as usize) < threshold {
             return;
         }
@@ -388,10 +431,17 @@ mod tests {
     }
 
     async fn report(middleware: &ContextPressureMiddleware, input_tokens: u64) {
+        report_with_ctx(middleware, &RuntimeContext::new(), input_tokens).await;
+    }
+
+    async fn report_with_ctx(
+        middleware: &ContextPressureMiddleware,
+        ctx: &RuntimeContext,
+        input_tokens: u64,
+    ) {
         let mut message = Msg::assistant("reply");
         message.usage = Some(ChatUsage::builder().input_tokens(input_tokens).build());
-        let ctx = RuntimeContext::new();
-        middleware.on_reasoning_result(&ctx, &message).await;
+        middleware.on_reasoning_result(ctx, &message).await;
     }
 
     fn reasoning_input(messages: Vec<Msg>) -> ReasoningInput {
@@ -403,17 +453,50 @@ mod tests {
         middleware: &ContextPressureMiddleware,
         input: ReasoningInput,
     ) -> ReasoningInput {
+        run_reasoning_with_ctx(middleware, &RuntimeContext::new(), input).await
+    }
+
+    async fn run_reasoning_with_ctx(
+        middleware: &ContextPressureMiddleware,
+        ctx: &RuntimeContext,
+        input: ReasoningInput,
+    ) -> ReasoningInput {
         let seen: Arc<Mutex<Vec<ReasoningInput>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let next: Next<ReasoningInput> = Box::new(move |input: ReasoningInput| {
             sink.lock().unwrap().push(input);
             Box::pin(futures::stream::empty())
         });
-        let ctx = RuntimeContext::new();
-        let mut stream = middleware.on_reasoning(&ctx, input, next);
+        let mut stream = middleware.on_reasoning(ctx, input, next);
         assert!(futures::StreamExt::next(&mut stream).await.is_none());
         let mut seen = seen.lock().unwrap();
         seen.pop().expect("the chain always delegates")
+    }
+
+    /// A model stub with a fixed declared context window.
+    struct WindowModel(usize);
+
+    #[async_trait::async_trait]
+    impl Model for WindowModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<agentscope_core::model::ToolSchema>,
+            _options: GenerateOptions,
+        ) -> futures::stream::BoxStream<
+            '_,
+            agentscope_core::error::Result<agentscope_core::model::ChatResponse>,
+        > {
+            Box::pin(futures::stream::empty())
+        }
+
+        fn model_name(&self) -> &str {
+            "window-stub"
+        }
+
+        fn context_window_size(&self) -> usize {
+            self.0
+        }
     }
 
     #[test]
@@ -724,5 +807,61 @@ mod tests {
         assert!(futures::StreamExt::next(&mut stream).await.is_none());
         assert_eq!(*seen.lock().unwrap(), 1);
         assert!(results.snapshot().compaction.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_pinned_model_uses_the_build_time_model_window() {
+        let config = CompactionConfig::builder().trigger_tokens(0).build();
+        let middleware = ContextPressureMiddleware::new(&config, 10_000, "agent")
+            .with_model(Arc::new(WindowModel(100_000)));
+        assert_eq!(middleware.threshold_tokens(), 8_500);
+        run_reasoning(&middleware, reasoning_input(vec![Msg::user("work")])).await;
+        assert_eq!(middleware.threshold_tokens(), 85_000);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_per_call_model_recomputes_the_threshold_from_its_window() {
+        let config = CompactionConfig::builder().trigger_tokens(0).build();
+        let middleware = ContextPressureMiddleware::new(&config, 10_000, "agent")
+            .with_model(Arc::new(WindowModel(100_000)));
+        let mut ctx = RuntimeContext::new();
+        ctx.set_pinned_model(Arc::new(WindowModel(200_000)));
+        run_reasoning_with_ctx(&middleware, &ctx, reasoning_input(vec![Msg::user("work")])).await;
+        assert_eq!(middleware.threshold_tokens(), 170_000);
+    }
+
+    #[tokio::test]
+    async fn a_model_with_an_unknown_window_keeps_the_build_time_fallback() {
+        let config = CompactionConfig::builder().trigger_tokens(0).build();
+        let middleware = ContextPressureMiddleware::new(&config, 10_000, "agent")
+            .with_model(Arc::new(WindowModel(0)));
+        run_reasoning(&middleware, reasoning_input(vec![Msg::user("work")])).await;
+        assert_eq!(middleware.threshold_tokens(), 8_500);
+    }
+
+    #[tokio::test]
+    async fn a_reading_between_the_build_time_and_per_call_thresholds_does_not_prompt() {
+        let config = CompactionConfig::builder().trigger_tokens(0).build();
+        let middleware = ContextPressureMiddleware::new(&config, 10_000, "agent")
+            .with_model(Arc::new(WindowModel(100_000)));
+        let mut ctx = RuntimeContext::new();
+        ctx.set_pinned_model(Arc::new(WindowModel(200_000)));
+        report_with_ctx(&middleware, &ctx, 100_000).await;
+        assert!(
+            middleware.pending_reminder().is_none(),
+            "100k is below the pinned model's 170k threshold"
+        );
+        assert_eq!(middleware.threshold_tokens(), 170_000);
+        report_with_ctx(&middleware, &ctx, 170_000).await;
+        assert!(middleware.pending_reminder().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_trigger_is_kept_for_every_model() {
+        let middleware = middleware(1000, 3).with_model(Arc::new(WindowModel(200_000)));
+        let mut ctx = RuntimeContext::new();
+        ctx.set_pinned_model(Arc::new(WindowModel(200_000)));
+        run_reasoning_with_ctx(&middleware, &ctx, reasoning_input(vec![Msg::user("work")])).await;
+        assert_eq!(middleware.threshold_tokens(), 1000);
     }
 }
