@@ -665,6 +665,31 @@ impl ToolResultBlock {
         }
     }
 
+    /// Resolves the completed state of a returned tool invocation, mirroring Java
+    /// `ToolResultBlock.completedState()`.
+    ///
+    /// Order: a suspended result is [`ToolResultState::Suspended`]; an explicit
+    /// non-[`ToolResultState::Running`] state is kept verbatim; any `[ERROR]`-prefixed
+    /// text output is [`ToolResultState::Error`]; everything else is
+    /// [`ToolResultState::Success`].
+    pub fn completed_state(&self) -> ToolResultState {
+        if self.is_suspended() {
+            return ToolResultState::Suspended;
+        }
+        if self.state != ToolResultState::Running {
+            return self.state;
+        }
+        let has_error_prefix = self.output.iter().any(|block| match block {
+            ContentBlock::Text(text) => text.text.starts_with("[ERROR]"),
+            _ => false,
+        });
+        if has_error_prefix {
+            ToolResultState::Error
+        } else {
+            ToolResultState::Success
+        }
+    }
+
     /// Creates a result with a single output block.
     pub fn of(output: ContentBlock) -> Self {
         Self {

@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 
 use crate::preview::PreviewSink;
-use crate::types::{ExecutionRequest, ExecutionResult};
+use crate::types::{ExecutionRequest, ExecutionResult, ExecutionState};
 use crate::Result;
 
 /// The name [`ExecutorRegistry::new`] registers the default executor under.
@@ -68,6 +68,22 @@ pub trait Executor: Send + Sync {
         Ok(ExecutionResult::unknown(
             "query is not supported by this executor",
         ))
+    }
+
+    /// Whether recovery may issue a fresh `start` after a lookup answered `NOT_FOUND`.
+    ///
+    /// A provider handle already issued for the execution is evidence that it was admitted:
+    /// a lookup that cannot see it (for example a different Hands with a weaker view) must not
+    /// let `idempotent_start` replace that operation. Only a call with no previous handle may
+    /// be restarted.
+    fn may_restart_after_not_found(
+        &self,
+        previous: &ExecutionResult,
+        observed: &ExecutionResult,
+    ) -> bool {
+        observed.state == ExecutionState::NotFound
+            && previous.handle.is_none()
+            && self.capabilities().idempotent_start
     }
 
     async fn cancel(&self, _request: &ExecutionRequest) -> Result<ExecutionResult> {
@@ -145,5 +161,49 @@ impl ExecutorRegistry {
                 .values()
                 .any(|executor| executor.capabilities().lookup_by_execution_id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    struct IdempotentExecutor;
+
+    #[async_trait]
+    impl Executor for IdempotentExecutor {
+        fn capabilities(&self) -> ExecutorCapabilities {
+            ExecutorCapabilities {
+                lookup_by_execution_id: true,
+                idempotent_start: true,
+                cancellation: false,
+            }
+        }
+
+        async fn start(&self, _request: &ExecutionRequest) -> Result<ExecutionResult> {
+            Ok(ExecutionResult::succeeded(Value::Null))
+        }
+    }
+
+    #[test]
+    fn a_not_found_for_an_issued_handle_is_not_restarted() {
+        let executor = IdempotentExecutor;
+        let observed = ExecutionResult::missing();
+        let with_handle = ExecutionResult {
+            state: ExecutionState::Pending,
+            handle: Some("provider-handle".to_string()),
+            result: Value::Null,
+            error: None,
+        };
+        assert!(
+            !executor.may_restart_after_not_found(&with_handle, &observed),
+            "a previously issued handle is evidence of admission"
+        );
+        let without_handle = ExecutionResult::unknown("no handle yet");
+        assert!(executor.may_restart_after_not_found(&without_handle, &observed));
+        let succeeded = ExecutionResult::succeeded(Value::Null);
+        assert!(!executor.may_restart_after_not_found(&without_handle, &succeeded));
     }
 }

@@ -91,6 +91,19 @@ pub fn tools_call_for_execution(
     tools_call_request(id, &request.call.name, &request.call.arguments)
 }
 
+/// Whether a frozen `tools/list` descriptor declares `annotations.readOnlyHint = true`.
+///
+/// Only a literal JSON `true` counts: a missing annotation, a missing hint or a non-boolean
+/// value describes a tool whose effects are unknown, and such a tool must be authorized
+/// explicitly on every call.
+pub fn read_only_hint(descriptor: &Value) -> bool {
+    descriptor
+        .get("annotations")
+        .and_then(|annotations| annotations.get("readOnlyHint"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// A `tools/call` result, as MCP defines it.
 ///
 /// `content` blocks are kept unmodelled ([`Value`]) on purpose: this crate never interprets

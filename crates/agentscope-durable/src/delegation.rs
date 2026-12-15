@@ -64,6 +64,7 @@ pub async fn fork_thread(
             checkpoint: checkpoint.checkpoint,
             journal: Vec::new(),
             resources: Vec::new(),
+            policy: None,
         })
         .await
 }

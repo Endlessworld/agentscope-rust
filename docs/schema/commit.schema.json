@@ -59,6 +59,10 @@
       "type": "array",
       "items": { "$ref": "#/$defs/ModelCallChange" },
       "description": "Model calls this commit observed (a dispatch, its ending, or both). Omitted when empty, so a commit that observes no model call serializes to exactly the bytes it did before this fact existed."
+    },
+    "changes": {
+      "$ref": "#/$defs/PhaseChanges",
+      "description": "Tool phase decisions and application-state writes applied with this commit (Java Commit.changes; optional, omitted when absent)."
     }
   },
   "$defs": {
@@ -121,7 +125,11 @@
         "name": { "$ref": "#/$defs/IdentityText" },
         "arguments": {},
         "binding": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
-        "origin": { "$ref": "#/$defs/RunStepRef" }
+        "origin": { "$ref": "#/$defs/RunStepRef" },
+        "parentCallId": {
+          "$ref": "#/$defs/IdentityText",
+          "description": "Parent tool call when this call is nested under another one (optional; ToolCall::validate rejects a self-parent)."
+        }
       }
     },
     "StoredExecutionResult": {
@@ -154,7 +162,11 @@
       "required": ["executionId", "appliedAt"],
       "properties": {
         "executionId": { "$ref": "#/$defs/ExecutionId" },
-        "appliedAt": { "$ref": "#/$defs/RunStepRef" }
+        "appliedAt": { "$ref": "#/$defs/RunStepRef" },
+        "lease": {
+          "type": "object",
+          "description": "Lease under which the result was applied, when recorded (Java AppliedResult.lease; optional)."
+        }
       }
     },
     "EventInput": {
@@ -271,6 +283,67 @@
           "then": { "not": { "required": ["usage"] } }
         }
       ]
+    },
+    "ToolPhase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["binding", "phase", "checkpoint", "waiting", "result"],
+      "description": "Private re-entry record for one Agent-owned tool call (Java DurableTypes.ToolPhase). A phase waits for one signal, waits for one operation (executionId), or finishes (result); the three are mutually exclusive.",
+      "properties": {
+        "executionId": { "$ref": "#/$defs/ExecutionId" },
+        "binding": { "$ref": "#/$defs/IdentityText" },
+        "phase": { "$ref": "#/$defs/IdentityText" },
+        "checkpoint": {},
+        "waiting": {
+          "anyOf": [
+            { "$ref": "#/$defs/WaitCondition" },
+            { "type": "null" }
+          ]
+        },
+        "result": {
+          "description": "Structured tool_response object once the phase completed; null while it waits or runs."
+        }
+      }
+    },
+    "StateWrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "expectedRevision", "value"],
+      "description": "Compare-and-set write of one application state, committed with a phase decision (Java ThreadState.Write). A mismatch on version is INCOMPATIBLE, on expectedRevision CONFLICT.",
+      "properties": {
+        "name": { "$ref": "#/$defs/IdentityText" },
+        "version": { "$ref": "#/$defs/IdentityText" },
+        "expectedRevision": { "type": "integer", "minimum": 0 },
+        "value": {}
+      }
+    },
+    "PhaseChanges": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tools", "state"],
+      "description": "Tool phase decisions keyed by call id plus application-state writes (Java DurableTypes.PhaseChanges).",
+      "properties": {
+        "tools": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/IdentityText" },
+          "additionalProperties": { "$ref": "#/$defs/ToolPhase" }
+        },
+        "state": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StateWrite" }
+        }
+      }
+    },
+    "ThreadStateStored": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "revision", "value"],
+      "description": "Stored application state of one thread (Java ThreadState.Stored); revision zero is the definition's initial value, so a stored value always has revision >= 1.",
+      "properties": {
+        "version": { "$ref": "#/$defs/IdentityText" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "value": {}
+      }
     }
   }
 }

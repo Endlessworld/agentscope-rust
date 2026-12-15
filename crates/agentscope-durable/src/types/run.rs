@@ -1,10 +1,10 @@
 //! Invocation facts: runs, steps, model calls and the changes a commit may declare.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::ThreadKey;
+use super::{DelegationLink, ThreadKey, TurnView};
 use crate::json;
 use crate::{DurableError, Result};
 
@@ -227,6 +227,9 @@ pub struct ModelRequestView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
     pub usage_complete: bool,
+    /// A queued reply collected in this run contributes usage without a second call.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collecting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_type: Option<String>,
 }
@@ -263,6 +266,9 @@ pub struct ModelCallView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
     pub usage_complete: bool,
+    /// A queued reply whose usage belongs to the receiving run, not to a new call.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collecting: bool,
     #[serde(default)]
     pub requests: Vec<ModelRequestView>,
 }
@@ -331,6 +337,321 @@ pub struct ModelCallPage {
     pub items: Vec<ModelCallView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn usage_complete_default() -> bool {
+    true
+}
+
+/// Committed consumption totals. Unknown token counters stay absent; `complete` is false when
+/// any contributing measurement was missing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub retries: u64,
+    #[serde(default)]
+    pub tokens: TokenUsage,
+    #[serde(default = "usage_complete_default")]
+    pub complete: bool,
+}
+
+impl Default for UsageTotals {
+    fn default() -> Self {
+        Self {
+            calls: 0,
+            requests: 0,
+            retries: 0,
+            tokens: TokenUsage::default(),
+            complete: true,
+        }
+    }
+}
+
+impl UsageTotals {
+    /// Known input + output tokens; absent counters count as zero, never invent a value.
+    pub fn known_tokens(&self) -> i64 {
+        self.tokens
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.tokens.output_tokens.unwrap_or(0))
+    }
+}
+
+/// Model calls attributed to the first attempt; retries keep their own provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub usage: UsageTotals,
+}
+
+/// One tool is counted once per call id; only explicitly reported usage is included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTool {
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub reports: u64,
+    #[serde(default)]
+    pub tokens: TokenUsage,
+}
+
+/// Durable usage view derived from committed model and tool facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableUsage {
+    #[serde(default)]
+    pub total: UsageTotals,
+    #[serde(default)]
+    pub models: Vec<UsageModel>,
+    #[serde(default)]
+    pub tools: BTreeMap<String, UsageTool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UsageCounts {
+    calls: u64,
+    requests: u64,
+    retries: u64,
+    tokens: TokenUsage,
+    complete: bool,
+}
+
+impl UsageCounts {
+    fn new() -> Self {
+        Self {
+            calls: 0,
+            requests: 0,
+            retries: 0,
+            tokens: TokenUsage::default(),
+            complete: true,
+        }
+    }
+
+    fn add(
+        &mut self,
+        starts: u64,
+        attempts: u64,
+        repeated: u64,
+        usage: Option<&TokenUsage>,
+        measured: bool,
+    ) -> Result<()> {
+        self.calls = self.calls.saturating_add(starts);
+        self.requests = self.requests.saturating_add(attempts);
+        self.retries = self.retries.saturating_add(repeated);
+        if let Some(usage) = usage {
+            usage.validate()?;
+            self.tokens = self.tokens.plus(usage)?;
+        }
+        self.complete &= measured;
+        Ok(())
+    }
+
+    fn totals(&self) -> UsageTotals {
+        UsageTotals {
+            calls: self.calls,
+            requests: self.requests,
+            retries: self.retries,
+            tokens: self.tokens.clone(),
+            complete: self.complete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct UsageKey {
+    provider: Option<String>,
+    model: Option<String>,
+    purpose: Option<String>,
+}
+
+/// Accumulates a [`DurableUsage`] view from model calls and tool results.
+///
+/// The accumulator is a pure derivation: the same committed facts always produce the same
+/// totals, and a call id (model or tool) contributes at most once. A collecting model call
+/// (a queued reply collected in this run) contributes its attempts and usage but no new call.
+#[derive(Debug, Clone)]
+pub struct UsageAccumulator {
+    total: UsageCounts,
+    models: Vec<(UsageKey, UsageCounts)>,
+    tools: BTreeMap<String, UsageTool>,
+    seen_calls: BTreeSet<String>,
+    seen_tools: BTreeSet<String>,
+}
+
+impl Default for UsageAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UsageAccumulator {
+    pub fn new() -> Self {
+        Self {
+            total: UsageCounts::new(),
+            models: Vec::new(),
+            tools: BTreeMap::new(),
+            seen_calls: BTreeSet::new(),
+            seen_tools: BTreeSet::new(),
+        }
+    }
+
+    pub fn model(&mut self, call: &ModelCallView) -> Result<()> {
+        if !self.seen_calls.insert(call.model_call_id.clone()) {
+            return Ok(());
+        }
+        let collecting = call.collecting;
+        let starts = if collecting { 0 } else { 1 };
+        let attempts = call.requests.len() as u64;
+        let requests_complete = call
+            .requests
+            .iter()
+            .all(|request| request.usage_complete && request.usage.is_some());
+        let total_complete = call.usage_complete && requests_complete;
+        self.total.add(
+            starts,
+            attempts,
+            attempts.saturating_sub(1),
+            call.usage.as_ref(),
+            total_complete,
+        )?;
+        if call.requests.is_empty() {
+            self.bucket(None, call)
+                .add(starts, 0, 0, call.usage.as_ref(), call.usage_complete)?;
+            return Ok(());
+        }
+        for request in &call.requests {
+            let first = request.attempt == 1;
+            let measured = request.usage_complete && request.usage.is_some() && call.usage_complete;
+            self.bucket(Some(request.provider.clone()), call).add(
+                if first { starts } else { 0 },
+                1,
+                if first { 0 } else { 1 },
+                request.usage.as_ref(),
+                measured,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn bucket(&mut self, provider: Option<String>, call: &ModelCallView) -> &mut UsageCounts {
+        let key = UsageKey {
+            provider,
+            model: call.model.clone(),
+            purpose: call.purpose.clone(),
+        };
+        if let Some(index) = self.models.iter().position(|(known, _)| *known == key) {
+            return &mut self.models[index].1;
+        }
+        self.models.push((key, UsageCounts::new()));
+        match self.models.last_mut() {
+            Some((_, counts)) => counts,
+            None => unreachable!("a bucket was just inserted"),
+        }
+    }
+
+    pub fn tool(&mut self, call_id: &str, name: &str, usage: Option<&TokenUsage>) -> Result<()> {
+        if !self.seen_tools.insert(call_id.to_string()) {
+            return Ok(());
+        }
+        let entry = self.tools.entry(name.to_string()).or_default();
+        entry.calls = entry.calls.saturating_add(1);
+        if let Some(usage) = usage {
+            usage.validate()?;
+            entry.reports = entry.reports.saturating_add(1);
+            entry.tokens = entry.tokens.plus(usage)?;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(self) -> DurableUsage {
+        let models = self
+            .models
+            .into_iter()
+            .map(|(key, counts)| UsageModel {
+                provider: key.provider,
+                model: key.model,
+                purpose: key.purpose,
+                usage: counts.totals(),
+            })
+            .collect();
+        DurableUsage {
+            total: self.total.totals(),
+            models,
+            tools: self.tools,
+        }
+    }
+}
+
+/// Read-only relations observed at one committed revision of a turn.
+///
+/// Mirrors the Java `turnTaskGraph` shape using the existing run/step/model/tool facts. This
+/// backend does not derive scheduling blockers yet, so `blockers` stays empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTaskGraph {
+    pub turn: TurnView,
+    #[serde(default)]
+    pub blockers: Vec<TurnBlocker>,
+    #[serde(default)]
+    pub runs: Vec<RunView>,
+    #[serde(default)]
+    pub steps: Vec<StepView>,
+    #[serde(default)]
+    pub models: Vec<TurnTaskGraphModel>,
+    #[serde(default)]
+    pub tools: Vec<TurnTaskGraphTool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnBlocker {
+    pub kind: String,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub ready_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTaskGraphModel {
+    pub id: String,
+    pub origin: RunStepRef,
+    pub status: ModelStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTaskGraphTool {
+    pub call_id: String,
+    pub name: Option<String>,
+    pub execution_id: Option<String>,
+    pub status: super::ToolExecutionStatus,
+    pub origin: Option<RunStepRef>,
+    pub applied: bool,
+    pub applied_at: Option<RunStepRef>,
+    pub phase: Option<String>,
+    pub waiting: Option<serde_json::Value>,
+    pub child: Option<DelegationLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
 }
 
 /// Invocation facts commit with the native checkpoint; only takeover may declare `Lost`.

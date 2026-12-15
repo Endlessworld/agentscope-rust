@@ -74,7 +74,11 @@
           "pattern": "^[0-9a-fA-F]{64}$",
           "description": "Digest of the bound tool catalog entry (64 hex characters)."
         },
-        "origin": { "$ref": "#/$defs/RunStepRef" }
+        "origin": { "$ref": "#/$defs/RunStepRef" },
+        "parentCallId": {
+          "$ref": "#/$defs/IdentityText",
+          "description": "Parent tool call when this call is nested under another one (optional; ToolCall::validate rejects a self-parent)."
+        }
       }
     },
     "ExecutionRequest": {

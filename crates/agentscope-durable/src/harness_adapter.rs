@@ -157,6 +157,7 @@ pub async fn settle_turn(
             .map(|tool| AppliedResult {
                 execution_id: tool.request.execution_id.clone(),
                 applied_at: applied_at.clone(),
+                lease: None,
             })
             .collect();
         backend.commit(lease, commit).await?;

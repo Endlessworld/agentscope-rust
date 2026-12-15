@@ -737,6 +737,14 @@ impl SessionBackend for TxnBackend {
         query::thread_state(self.store.as_ref(), key)
     }
 
+    async fn application_state(
+        &self,
+        key: &ThreadKey,
+        name: &str,
+    ) -> Result<Option<ThreadStateStored>> {
+        query::application_state(self.store.as_ref(), key, name)
+    }
+
     async fn close_thread(&self, key: &ThreadKey) -> Result<ThreadView> {
         identity::close_thread(self.store.as_ref(), key)
     }
@@ -889,6 +897,28 @@ impl SessionBackend for TxnBackend {
         tools::model_calls(self.store.as_ref(), thread, turn_id, cursor, limit)
     }
 
+    async fn usage(
+        &self,
+        session: &SessionKey,
+        thread_id: Option<&str>,
+        turn_id: Option<&str>,
+        run_id: Option<&str>,
+        include_tools: bool,
+    ) -> Result<DurableUsage> {
+        query::usage(
+            self.store.as_ref(),
+            session,
+            thread_id,
+            turn_id,
+            run_id,
+            include_tools,
+        )
+    }
+
+    async fn task_graph(&self, thread: &ThreadKey, turn_id: &str) -> Result<TurnTaskGraph> {
+        query::task_graph(self.store.as_ref(), thread, turn_id)
+    }
+
     async fn journal(&self, lease: &Lease, after: u64, limit: usize) -> Result<Vec<Value>> {
         commit::journal(self.store.as_ref(), lease, after, limit)
     }
@@ -943,6 +973,15 @@ impl SessionBackend for TxnBackend {
 
     async fn checkpoints(&self, thread: &ThreadKey, after: u64, limit: usize) -> Result<Vec<u64>> {
         query::checkpoints(self.store.as_ref(), thread, after, limit)
+    }
+
+    async fn checkpoint_history(
+        &self,
+        thread: &ThreadKey,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<CheckpointCandidate>> {
+        query::checkpoint_history(self.store.as_ref(), thread, after, limit)
     }
 
     async fn checkpoint(&self, thread: &ThreadKey, position: u64) -> Result<CheckpointView> {
@@ -1425,6 +1464,90 @@ mod prune_tests {
             Ok(state.sequence)
         })?;
         assert!(sequence > 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_history_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::session_backend::SessionBackend;
+
+    async fn started() -> (TxnBackend, ThreadKey, Lease) {
+        let backend = TxnBackend::in_memory();
+        let session = SessionKey::new("ns", "s1").expect("session");
+        let binding = ThreadBinding::new("harness-a", "def-1", "state-1").expect("binding");
+        backend
+            .create(SessionSpec {
+                key: session.clone(),
+                primary_binding: binding,
+                metadata: Value::Null,
+            })
+            .await
+            .expect("create session");
+        let thread = ThreadKey::new(session, "main").expect("thread");
+        backend
+            .submit(&thread, "req-1", serde_json::json!({ "text": "hi" }))
+            .await
+            .expect("submit");
+        let lease = backend
+            .claim(&thread, "owner-a", Duration::from_secs(30))
+            .await
+            .expect("claim")
+            .expect("a claimable turn");
+        (backend, thread, lease)
+    }
+
+    #[tokio::test]
+    async fn checkpoints_report_settled_and_unsettled_states() -> Result<()> {
+        let (backend, thread, lease) = started().await;
+        let frame = backend.frame(&lease).await?;
+        let mut first = Commit::new("c1", frame.turn.revision, TurnStatus::Running);
+        first.checkpoint = serde_json::json!({ "messages": [] });
+        backend.commit(&lease, first).await?;
+
+        let page = backend.checkpoint_history(&thread, 0, 10).await?;
+        assert_eq!(page.len(), 1);
+        assert!(!page[0].settled);
+        assert_eq!(page[0].eligibility, CheckpointEligibility::Unsettled);
+
+        let frame = backend.frame(&lease).await?;
+        let terminal = Commit::new("c2", frame.turn.revision, TurnStatus::Succeeded);
+        backend.commit(&lease, terminal).await?;
+
+        let page = backend.checkpoint_history(&thread, 0, 10).await?;
+        assert_eq!(page.len(), 1);
+        assert!(page[0].settled);
+        assert_eq!(page[0].eligibility, CheckpointEligibility::Candidate);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_for_another_binding_is_incompatible() -> Result<()> {
+        let (backend, thread, lease) = started().await;
+        let frame = backend.frame(&lease).await?;
+        let mut first = Commit::new("c1", frame.turn.revision, TurnStatus::Running);
+        first.checkpoint = serde_json::json!({ "messages": [] });
+        backend.commit(&lease, first).await?;
+
+        let scope = thread.session.storage_key();
+        let store = backend.store.as_ref();
+        crate::store::txn(store, &scope, |txn: &mut dyn Txn| -> Result<()> {
+            let part = checkpoint_history_part(&thread.thread_id, 1);
+            let mut record: CheckpointRecord = load_json(txn, &part)?.expect("checkpoint record");
+            record.settled = true;
+            record.metadata.harness = "harness-b".to_string();
+            store_json(txn, &part, &record)
+        })?;
+        let page = backend.checkpoint_history(&thread, 0, 10).await?;
+        assert_eq!(page.len(), 1);
+        assert!(page[0].settled);
+        assert_eq!(
+            page[0].eligibility,
+            CheckpointEligibility::IncompatibleBinding
+        );
         Ok(())
     }
 }

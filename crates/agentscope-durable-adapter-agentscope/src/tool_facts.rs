@@ -64,6 +64,8 @@ pub(crate) fn from_batch(
             }
             // `action/start` is deliberately ignored: core already records `tool/dispatch`
             // for the same call, and a dispatch mark before its intent would fail the commit.
+            // Native recovery freezes `replay` (and core records `returnDirect`) on this fact;
+            // both are recovery hints and never change the durable dispatch derived here.
             "tool/dispatch" => {
                 let call_id = call_id(&data)?;
                 let id = execution_id(turn_id, &call_id);
@@ -202,5 +204,49 @@ fn result_of(block: &ToolResultBlock) -> ExecutionResult {
         handle: None,
         result: serde_json::to_value(&block.output).unwrap_or(Value::Null),
         error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dispatch_facts_accept_the_native_recovery_fields() {
+        let call = ToolUseBlock::new("call-1", "echo", Default::default());
+        let requested = JournalEvent::from_payload(
+            "e1",
+            1,
+            0,
+            "tool/requested",
+            None,
+            Some("t1".into()),
+            true,
+            &json!({ "call": call }),
+        )
+        .unwrap();
+        let dispatch = JournalEvent::from_payload(
+            "e2",
+            2,
+            0,
+            "tool/dispatch",
+            None,
+            Some("t1".into()),
+            true,
+            &json!({
+                "toolCallId": "call-1",
+                "toolName": "echo",
+                "returnDirect": true,
+                "replay": "safe",
+            }),
+        )
+        .unwrap();
+
+        let facts = from_batch("t1", &[requested, dispatch], None).unwrap();
+        assert_eq!(facts.intents.len(), 1);
+        assert_eq!(facts.intents[0].call_id, "call-1");
+        assert_eq!(facts.dispatches, vec!["t1:call-1".to_string()]);
+        assert!(facts.results.is_empty());
     }
 }

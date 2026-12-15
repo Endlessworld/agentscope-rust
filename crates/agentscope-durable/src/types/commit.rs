@@ -1,11 +1,14 @@
 //! Commits, checkpoints and the public event contract.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    AppliedResult, ModelCallChange, ResourceValue, RunChange, SessionKey, Signal, StepChange,
-    ThreadSpec, ToolCall, ToolExecution, ToolResultRecord, TurnStatus, TurnView, WaitCondition,
+    AppliedResult, ModelCallChange, RecoveryPolicy, ResourceValue, RunChange, SessionKey, Signal,
+    StepChange, ThreadSpec, ToolCall, ToolExecution, ToolResultRecord, TurnStatus, TurnView,
+    WaitCondition,
 };
 use crate::json;
 use crate::{DurableError, Result};
@@ -125,6 +128,12 @@ pub struct EventPage {
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_watermark: Option<String>,
+    /// Sequence scanned through by this page; older peers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_sequence: Option<String>,
+    /// Session sequence high watermark when the page was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_watermark_sequence: Option<String>,
 }
 
 /// A committed snapshot of one session, used for resync after a lost cursor.
@@ -147,6 +156,114 @@ pub struct JournalAppend {
     /// Entries exactly as the journal produced them.
     #[serde(default)]
     pub entries: Vec<Value>,
+}
+
+/// Private re-entry record for one approved, Agent-owned tool call.
+///
+/// Mirrors Java `DurableTypes.ToolPhase` / the `toolPhase` wire shape. `result` is the structured
+/// `tool_response` object (or `null` while the phase is unfinished); `result`/`waiting`/
+/// `execution_id` are mutually exclusive: a phase either waits for one condition, waits for one
+/// operation, or finishes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolPhase {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    pub binding: String,
+    pub phase: String,
+    #[serde(default)]
+    pub checkpoint: Value,
+    #[serde(default)]
+    pub waiting: Option<WaitCondition>,
+    #[serde(default)]
+    pub result: Option<Value>,
+}
+
+impl ToolPhase {
+    pub fn validate(&self) -> Result<()> {
+        json::text(&self.binding, "tool binding")?;
+        json::text(&self.phase, "tool phase")?;
+        if let Some(execution_id) = &self.execution_id {
+            json::text(execution_id, "phase execution ID")?;
+        }
+        if (self.result.is_some() && self.waiting.is_some())
+            || (self.execution_id.is_some() && (self.result.is_some() || self.waiting.is_some()))
+        {
+            return Err(DurableError::invalid(
+                "A tool phase can wait for one condition or finish",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Stored application state of one thread. Revision zero denotes the initial value, so a stored
+/// value always has a positive revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadStateStored {
+    pub version: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub value: Value,
+}
+
+impl ThreadStateStored {
+    pub fn validate(&self) -> Result<()> {
+        json::text(&self.version, "state version")?;
+        if self.revision < 1 {
+            return Err(DurableError::invalid("State revision must be positive"));
+        }
+        Ok(())
+    }
+}
+
+/// Compare-and-set write of one application state, committed with a phase decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateWrite {
+    pub name: String,
+    pub version: String,
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub value: Value,
+}
+
+impl StateWrite {
+    pub fn validate(&self) -> Result<()> {
+        json::text(&self.name, "state name")?;
+        json::text(&self.version, "state version")?;
+        Ok(())
+    }
+}
+
+/// Tool progress and application-state writes that land in the same fenced commit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseChanges {
+    #[serde(default)]
+    pub tools: BTreeMap<String, ToolPhase>,
+    #[serde(default)]
+    pub state: Vec<StateWrite>,
+}
+
+impl PhaseChanges {
+    pub fn validate(&self) -> Result<()> {
+        for (call_id, phase) in &self.tools {
+            json::text(call_id, "call ID")?;
+            phase.validate()?;
+        }
+        for write in &self.state {
+            write.validate()?;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for write in &self.state {
+            if !names.insert(write.name.as_str()) {
+                return Err(DurableError::invalid("Duplicate state write"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One fenced state transition. Every field is optional except the identity and target status.
@@ -196,6 +313,17 @@ pub struct Commit {
     /// bytes it did before this fact existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_calls: Vec<ModelCallChange>,
+    /// Tool progress and application-state writes applied with this commit.
+    ///
+    /// The wire key is Java's `changes`; `phaseChanges` is accepted as an alias on decode. An
+    /// older commit that never carried one leaves the field absent.
+    #[serde(
+        default,
+        rename = "changes",
+        alias = "phaseChanges",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub phase_changes: Option<PhaseChanges>,
 }
 
 impl Commit {
@@ -218,6 +346,7 @@ impl Commit {
             run: None,
             steps: Vec::new(),
             model_calls: Vec::new(),
+            phase_changes: None,
         }
     }
 
@@ -250,6 +379,9 @@ impl Commit {
         for call in &self.model_calls {
             call.validate()?;
         }
+        if let Some(changes) = &self.phase_changes {
+            changes.validate()?;
+        }
         Ok(())
     }
 }
@@ -276,12 +408,17 @@ pub struct CheckpointMetadata {
 }
 
 impl CheckpointMetadata {
+    /// Whether this checkpoint was frozen for `definition`: schema version and binding identity
+    /// all agree. The integrity of the payload is checked separately by [`Self::verify`].
+    pub fn matches(&self, definition: &ThreadSpec) -> bool {
+        self.schema_version == CHECKPOINT_SCHEMA_VERSION
+            && definition.harness() == self.harness
+            && definition.definition_version() == self.definition_version
+            && definition.state_version() == self.state_version
+    }
+
     pub fn verify(&self, definition: &ThreadSpec, checkpoint: &Value) -> Result<()> {
-        if self.schema_version != CHECKPOINT_SCHEMA_VERSION
-            || definition.harness() != self.harness
-            || definition.definition_version() != self.definition_version
-            || definition.state_version() != self.state_version
-        {
+        if !self.matches(definition) {
             return Err(DurableError::incompatible(
                 "Checkpoint binding/version mismatch",
             ));
@@ -294,6 +431,28 @@ impl CheckpointMetadata {
         }
         Ok(())
     }
+}
+
+/// Eligibility of one checkpoint for explicit history operations.
+///
+/// A candidate still needs native validation before it can be restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CheckpointEligibility {
+    Candidate,
+    Unsettled,
+    Restricted,
+    IncompatibleBinding,
+    RestorerUnavailable,
+}
+
+/// Public metadata and the current seal, without a native checkpoint or journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointCandidate {
+    pub metadata: CheckpointMetadata,
+    pub settled: bool,
+    pub eligibility: CheckpointEligibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -318,6 +477,9 @@ pub struct Restoration {
     pub journal: Vec<Value>,
     #[serde(default)]
     pub resources: Vec<ResourceValue>,
+    /// Recovery policy pinned for the restored thread, when the request carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<RecoveryPolicy>,
 }
 
 /// The material state a worker needs to make progress on one thread.
@@ -336,6 +498,9 @@ pub struct Frame {
     pub tools: Vec<ToolExecution>,
     #[serde(default)]
     pub signals: Vec<Signal>,
+    /// Re-entry records of recoverable tool calls, keyed by call id (Java `Frame.toolPhases`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_phases: BTreeMap<String, ToolPhase>,
     pub now: i64,
 }
 
@@ -401,5 +566,182 @@ impl EventFilter {
         field_matches(&self.thread_id, thread)
             && field_matches(&self.turn_id, turn)
             && field_matches(&self.run_id, run)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::run::RunStepRef;
+    use crate::types::turn::Lease;
+
+    #[test]
+    fn older_restoration_and_applied_results_still_load() {
+        let restoration: Restoration = serde_json::from_value(json!({
+            "requestId": "r1",
+            "expectedPosition": 0,
+            "target": {
+                "key": {
+                    "session": { "namespace": "ns", "sessionId": "s1" },
+                    "threadId": "main"
+                },
+                "binding": {
+                    "harness": "harness-a",
+                    "definitionVersion": "def-1",
+                    "stateVersion": "state-1"
+                }
+            },
+            "checkpoint": { "messages": [] },
+            "journal": [],
+            "resources": []
+        }))
+        .expect("an older restoration loads");
+        assert!(restoration.policy.is_none());
+        let serialized = serde_json::to_value(&restoration).expect("serialize");
+        assert!(
+            serialized.get("policy").is_none(),
+            "absent policy stays absent"
+        );
+
+        let applied: AppliedResult = serde_json::from_value(json!({
+            "executionId": "turn-1:call-1",
+            "appliedAt": { "runId": "run-1" }
+        }))
+        .expect("an older applied result loads");
+        assert!(applied.lease.is_none());
+        let serialized = serde_json::to_value(&applied).expect("serialize");
+        assert!(serialized.get("lease").is_none());
+    }
+
+    #[test]
+    fn new_wire_fields_use_the_java_names() {
+        let mut restoration: Restoration = serde_json::from_value(json!({
+            "requestId": "r1",
+            "expectedPosition": 0,
+            "target": {
+                "key": {
+                    "session": { "namespace": "ns", "sessionId": "s1" },
+                    "threadId": "main"
+                },
+                "binding": {
+                    "harness": "harness-a",
+                    "definitionVersion": "def-1",
+                    "stateVersion": "state-1"
+                }
+            },
+            "checkpoint": null
+        }))
+        .expect("restoration");
+        restoration.policy = Some(RecoveryPolicy::defaults());
+        let serialized = serde_json::to_value(&restoration).expect("serialize");
+        assert_eq!(serialized["policy"]["maxRetries"], json!(6));
+
+        let lease = Lease {
+            thread: restoration.target.key.clone(),
+            turn_id: "turn-1".to_string(),
+            owner: "owner-1".to_string(),
+            epoch: 1,
+            expires_at: 1_000,
+        };
+        let applied = AppliedResult {
+            execution_id: "turn-1:call-1".to_string(),
+            applied_at: RunStepRef::new("run-1", None).expect("origin"),
+            lease: Some(lease),
+        };
+        let serialized = serde_json::to_value(&applied).expect("serialize");
+        assert_eq!(serialized["lease"]["turnId"], json!("turn-1"));
+        assert_eq!(serialized["lease"]["thread"]["threadId"], json!("main"));
+    }
+
+    #[test]
+    fn an_older_commit_without_phase_changes_still_loads() {
+        let commit: Commit = serde_json::from_value(json!({
+            "commitId": "c1",
+            "expectedRevision": 0,
+            "checkpoint": null,
+            "status": "RUNNING"
+        }))
+        .expect("an older commit loads");
+        assert!(commit.phase_changes.is_none());
+        let serialized = serde_json::to_value(&commit).expect("serialize");
+        assert!(
+            serialized.get("changes").is_none(),
+            "an absent phase change stays absent on the wire"
+        );
+    }
+
+    #[test]
+    fn phase_changes_use_the_java_wire_names() {
+        let commit: Commit = serde_json::from_value(json!({
+            "commitId": "c1",
+            "expectedRevision": 0,
+            "status": "WAITING",
+            "changes": {
+                "tools": {
+                    "call-1": {
+                        "binding": "b1",
+                        "phase": "verify",
+                        "checkpoint": { "step": 1 },
+                        "waiting": { "key": "x.receipt.R42", "deadline": 0 },
+                        "result": null
+                    }
+                },
+                "state": [
+                    { "name": "refund", "version": "1", "expectedRevision": 0, "value": "verified" }
+                ]
+            }
+        }))
+        .expect("phase changes load");
+        let changes = commit.phase_changes.as_ref().expect("changes");
+        assert_eq!(changes.tools["call-1"].phase, "verify");
+        assert_eq!(
+            changes.tools["call-1"].waiting,
+            Some(WaitCondition {
+                key: "x.receipt.R42".to_string(),
+                deadline: 0
+            })
+        );
+        assert!(changes.tools["call-1"].result.is_none());
+        assert_eq!(changes.state[0].expected_revision, 0);
+        let serialized = serde_json::to_value(&commit).expect("serialize");
+        assert!(serialized.get("phaseChanges").is_none());
+        assert_eq!(
+            serialized["changes"]["tools"]["call-1"]["phase"],
+            json!("verify")
+        );
+        assert_eq!(
+            serialized["changes"]["state"][0]["expectedRevision"],
+            json!(0)
+        );
+
+        let aliased: Commit = serde_json::from_value(json!({
+            "commitId": "c1",
+            "expectedRevision": 0,
+            "status": "RUNNING",
+            "phaseChanges": { "tools": {}, "state": [] }
+        }))
+        .expect("the descriptive alias also loads");
+        assert!(aliased.phase_changes.is_some());
+    }
+
+    #[test]
+    fn stored_application_state_validates_its_version_and_revision() {
+        let stored = ThreadStateStored {
+            version: "1".to_string(),
+            revision: 1,
+            value: json!("verified"),
+        };
+        stored.validate().expect("a written state is valid");
+        let invalid = ThreadStateStored {
+            version: "1".to_string(),
+            revision: 0,
+            value: Value::Null,
+        };
+        assert_eq!(
+            invalid.validate().expect_err("zero").code(),
+            crate::ErrorCode::Invalid
+        );
     }
 }

@@ -37,6 +37,7 @@ pub(super) fn commit(
         }
         let now = txn.now();
         assert_owned(&turn, lease, now)?;
+        validate_phase_operations(&turn, &command)?;
         // A compaction cannot see how big the document it trimmed will be, so the commit after it
         // records the size it wrote — this one, when the last commit did not trim. A concurrent
         // writer may have grown the scope in between, which only makes the recorded size larger
@@ -60,11 +61,17 @@ pub(super) fn commit(
             apply_step(&mut turn, step, now)?;
         }
         apply_model_calls(&mut turn, &command.model_calls, now)?;
-        if !command.applied_results.is_empty() && command.checkpoint.is_null() {
+        if command.checkpoint.is_null()
+            && command
+                .applied_results
+                .iter()
+                .any(|applied| !phase_application(&turn, &command, applied))
+        {
             return Err(DurableError::invalid(
                 "Result application requires a native checkpoint",
             ));
         }
+        apply_phase_changes(txn, &mut state, &mut thread, &mut turn, lease, &command)?;
         apply_tools(txn, &mut state, &mut turn, lease, &command, now)?;
         for execution_id in &command.dispatches {
             apply_dispatch(txn, &mut state, &mut turn, lease, execution_id)?;
@@ -369,19 +376,170 @@ fn apply_model_calls(turn: &mut TurnData, changes: &[ModelCallChange], now: i64)
         if let Some(provider) = &change.provider {
             let attempt = call.requests.len() as i32 + 1;
             let ended = change.status.terminal().then_some(now);
+            let collecting = call.collecting;
+            let started_at = call.started_at;
             call.requests.push(ModelRequestView {
                 request_id: format!("{}:{attempt}", change.model_call_id),
                 attempt,
                 provider: provider.clone(),
                 status: change.status,
-                started_at: call.started_at,
+                started_at,
                 ended_at: ended,
-                duration_millis: ended.map(|ended| ended.saturating_sub(call.started_at)),
+                duration_millis: ended.map(|ended| ended.saturating_sub(started_at)),
                 usage: change.usage.clone(),
                 usage_complete: change.usage_complete,
+                collecting,
                 error_type: change.error_type.clone(),
             });
         }
+    }
+    Ok(())
+}
+
+/// Whether this applied result settles the operation of a tool phase declared by the same commit.
+///
+/// Such an application is carried by the phase decision itself, so it does not need a new native
+/// checkpoint (Java `phaseApplication`).
+fn phase_application(turn: &TurnData, command: &Commit, applied: &AppliedResult) -> bool {
+    let owner = turn
+        .tools
+        .get(&applied.execution_id)
+        .and_then(|tool| tool.request.call.parent_call_id.as_deref());
+    match (owner, &command.phase_changes) {
+        (Some(owner), Some(changes)) => changes.tools.contains_key(owner),
+        _ => false,
+    }
+}
+
+/// Guards the phase/operation pairing a commit declares (Java `validatePhaseOperations`).
+///
+/// A nested intent belongs to one parent phase, an applied result belongs to the phase that
+/// declared its operation, and a phase decision names exactly the execution its previous record
+/// still had to apply.
+fn validate_phase_operations(turn: &TurnData, command: &Commit) -> Result<()> {
+    let empty = std::collections::BTreeMap::new();
+    let phases = match &command.phase_changes {
+        Some(changes) => &changes.tools,
+        None => &empty,
+    };
+    let mut intents: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    for call in &command.tools {
+        let Some(parent) = call.parent_call_id.as_deref() else {
+            continue;
+        };
+        if !phases.contains_key(parent)
+            || intents
+                .insert(parent, call.execution_id(&turn.turn_id))
+                .is_some()
+        {
+            return Err(DurableError::invalid(
+                "Expected one operation for its parent phase",
+            ));
+        }
+    }
+    // Keeps the borrowed execution ids alive for the comparison below.
+    let mut applied: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for result in &command.applied_results {
+        let Some(tool) = turn.tools.get(&result.execution_id) else {
+            return Err(DurableError::invalid("Unknown execution"));
+        };
+        let Some(owner) = tool.request.call.parent_call_id.as_deref() else {
+            continue;
+        };
+        if !phases.contains_key(owner)
+            || applied
+                .insert(owner, result.execution_id.as_str())
+                .is_some()
+        {
+            return Err(DurableError::invalid(
+                "Expected a phase decision for the applied operation",
+            ));
+        }
+    }
+    if phases.is_empty() {
+        return Ok(());
+    }
+    for (owner, next) in phases {
+        let previous = turn.phases.get(owner);
+        if applied.get(owner.as_str()).copied() != previous.and_then(|p| p.execution_id.as_deref())
+        {
+            return Err(DurableError::invalid(
+                "Previous phase execution must be applied",
+            ));
+        }
+        if intents.get(owner.as_str()).map(String::as_str) != next.execution_id.as_deref() {
+            return Err(DurableError::invalid("Missing execution intent for phase"));
+        }
+    }
+    Ok(())
+}
+
+/// Applies tool phase decisions and application-state writes (Java `applyPhaseChanges`).
+fn apply_phase_changes(
+    txn: &mut dyn Txn,
+    state: &mut SessionState,
+    thread: &mut ThreadData,
+    turn: &mut TurnData,
+    lease: &Lease,
+    command: &Commit,
+) -> Result<()> {
+    let Some(changes) = &command.phase_changes else {
+        return Ok(());
+    };
+    for (call_id, next) in &changes.tools {
+        if let Some(previous) = turn.phases.get(call_id) {
+            if previous.binding != next.binding || previous.result.is_some() {
+                return Err(DurableError::conflict(
+                    "Tool phase binding changed or result already committed",
+                ));
+            }
+        }
+        turn.phases.insert(call_id.clone(), next.clone());
+    }
+    for write in &changes.state {
+        let old = thread.state.get(&write.name);
+        if let Some(old) = old {
+            if old.version != write.version {
+                return Err(DurableError::incompatible(format!(
+                    "State definition changed: {}",
+                    write.name
+                )));
+            }
+        }
+        let current = old.map(|stored| stored.revision).unwrap_or(0);
+        if current != write.expected_revision {
+            return Err(DurableError::conflict(format!(
+                "State revision changed: {}",
+                write.name
+            )));
+        }
+        let revision = write
+            .expected_revision
+            .checked_add(1)
+            .ok_or_else(|| DurableError::invalid("State revision overflow"))?;
+        thread.state.insert(
+            write.name.clone(),
+            ThreadStateStored {
+                version: write.version.clone(),
+                revision,
+                value: write.value.clone(),
+            },
+        );
+        let event_id = format!(
+            "state:{}",
+            digest_of(&(&turn.turn_id, &command.commit_id, &write.name))?
+        );
+        append_event(
+            txn,
+            state,
+            &lease.thread,
+            &turn.turn_id,
+            None,
+            None,
+            &event_id,
+            "x.state.changed",
+            json!({ "name": write.name, "version": write.version, "revision": revision }),
+        )?;
     }
     Ok(())
 }
@@ -456,12 +614,12 @@ fn apply_results(
         let Some(tool) = turn.tools.get_mut(&applied.execution_id) else {
             return Err(DurableError::invalid("Unknown execution"));
         };
-        let terminal = tool
+        let concluded = tool
             .result
             .as_ref()
-            .is_some_and(|result| result.state.terminal());
-        if !terminal {
-            return Err(DurableError::invalid("Result is not terminal"));
+            .is_some_and(|result| result.state.concluded());
+        if !concluded {
+            return Err(DurableError::invalid("Result is not concluded"));
         }
         if tool.applied {
             if tool.applied_at.as_ref() != Some(&applied.applied_at) {

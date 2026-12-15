@@ -84,14 +84,15 @@ pub mod transport;
 
 pub use catalog::{ToolCatalog, ToolDefinition, ToolsListResult};
 pub use error::{classify, RpcErrorClass, TransportError};
-pub use executor::McpExecutor;
+pub use executor::{McpExecutor, RoutedMcpTool, ToolPermission};
 pub use jsonrpc::{
     codes, ErrorObject, Notification, Request, RequestId, Response, JSONRPC_VERSION,
 };
 pub use mapping::{
-    error_to_execution_result, tool_not_advertised_result, tools_call_for_execution,
-    tools_call_params, tools_call_request, tools_call_result_to_execution, CallToolResult,
-    TaskPointer, TaskStatus, ToolsCallParams, METHOD_TOOLS_CALL,
+    error_to_execution_result, read_only_hint, tool_not_advertised_result,
+    tools_call_for_execution, tools_call_params, tools_call_request,
+    tools_call_result_to_execution, CallToolResult, TaskPointer, TaskStatus, ToolsCallParams,
+    METHOD_TOOLS_CALL,
 };
 pub use pool::McpConnectionPool;
 pub use session::{

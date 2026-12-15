@@ -5,7 +5,7 @@
 //! probably exists" turns a typo or a stale catalog into an effect that is recorded as
 //! successful while nothing ran, which is unrecoverable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,6 +69,8 @@ impl ToolsListResult {
 pub struct ToolCatalog {
     tools: Vec<ToolDefinition>,
     names: BTreeSet<String>,
+    /// The exact `tools/list` entries, kept as received so permission hints stay frozen.
+    descriptors: BTreeMap<String, Value>,
 }
 
 impl ToolCatalog {
@@ -91,13 +93,20 @@ impl ToolCatalog {
     /// Adds one page; a duplicated tool name is a protocol error, not a silent overwrite.
     pub fn add_page(&mut self, page: &Value) -> Result<(), TransportError> {
         let result = ToolsListResult::from_value(page)?;
-        for tool in result.tools {
+        let raw_tools = page
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for (tool, descriptor) in result.tools.into_iter().zip(raw_tools.iter()) {
             if !self.names.insert(tool.name.clone()) {
                 return Err(TransportError::InvalidRequest(format!(
                     "tools/list advertises `{}` twice",
                     tool.name
                 )));
             }
+            self.descriptors
+                .insert(tool.name.clone(), descriptor.clone());
             self.tools.push(tool);
         }
         Ok(())
@@ -116,6 +125,11 @@ impl ToolCatalog {
     /// The declared tools, in `tools/list` order.
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
+    }
+
+    /// The frozen `tools/list` descriptor of one declared tool, exactly as the peer sent it.
+    pub fn descriptor(&self, name: &str) -> Option<&Value> {
+        self.descriptors.get(name)
     }
 
     /// How many tools are declared.

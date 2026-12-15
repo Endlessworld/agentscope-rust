@@ -53,5 +53,25 @@
       "usage": { "inputTokens": 120, "outputTokens": 40 },
       "usageComplete": true
     }
-  ]
+  ],
+  "changes": {
+    "tools": {
+      "call_2": {
+        "executionId": "turn_9f86d081884c7d65:phase-op:pay",
+        "binding": "b1",
+        "phase": "awaiting",
+        "checkpoint": { "slot": "pay" },
+        "waiting": null,
+        "result": null
+      }
+    },
+    "state": [
+      {
+        "name": "refund",
+        "version": "1",
+        "expectedRevision": 0,
+        "value": "verified"
+      }
+    ]
+  }
 }

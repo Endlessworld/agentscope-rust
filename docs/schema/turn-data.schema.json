@@ -100,6 +100,11 @@
     "receipts": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/CommitReceipt" }
+    },
+    "phases": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/ToolPhase" },
+      "description": "Recoverable tool phases keyed by call id (optional; omitted when empty)."
     }
   },
   "$defs": {
@@ -315,6 +320,10 @@
         "durationMillis": { "type": "integer", "minimum": 0 },
         "usage": { "$ref": "#/$defs/TokenUsage" },
         "usageComplete": { "type": "boolean" },
+        "collecting": {
+          "type": "boolean",
+          "description": "A queued reply collected in this run contributes usage without a new call (omitted when false)."
+        },
         "errorType": { "type": "string" }
       }
     },
@@ -346,6 +355,10 @@
         "observation": { "$ref": "#/$defs/ModelObservation" },
         "usage": { "$ref": "#/$defs/TokenUsage" },
         "usageComplete": { "type": "boolean" },
+        "collecting": {
+          "type": "boolean",
+          "description": "A queued reply whose usage belongs to the receiving run, not to a new call (omitted when false)."
+        },
         "requests": {
           "type": "array",
           "items": { "$ref": "#/$defs/ModelRequestView" }
@@ -379,7 +392,11 @@
           "pattern": "^[0-9a-fA-F]{64}$",
           "description": "Digest of the bound tool catalog entry; required by catalog-backed workers (ToolCall::validate requires 64 hex characters)."
         },
-        "origin": { "$ref": "#/$defs/RunStepRef" }
+        "origin": { "$ref": "#/$defs/RunStepRef" },
+        "parentCallId": {
+          "$ref": "#/$defs/IdentityText",
+          "description": "Parent tool call when this call is nested under another one (optional; ToolCall::validate rejects a self-parent)."
+        }
       }
     },
     "ExecutionResult": {
@@ -443,6 +460,31 @@
         "digest": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
         "revision": { "type": "integer", "minimum": 0 },
         "cursor": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ToolPhase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["binding", "phase", "checkpoint", "waiting", "result"],
+      "description": "Private re-entry record for one Agent-owned tool call; waiting, result and executionId are mutually exclusive.",
+      "properties": {
+        "executionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 513
+        },
+        "binding": { "$ref": "#/$defs/IdentityText" },
+        "phase": { "$ref": "#/$defs/IdentityText" },
+        "checkpoint": {},
+        "waiting": {
+          "anyOf": [
+            { "$ref": "#/$defs/WaitCondition" },
+            { "type": "null" }
+          ]
+        },
+        "result": {
+          "description": "Structured tool_response object once the phase completed; null while it waits or runs."
+        }
       }
     }
   }

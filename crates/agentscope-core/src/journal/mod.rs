@@ -41,7 +41,7 @@ pub use recorder::{
     outcome, InvocationRecorder, RecorderBaseline, RecordingPolicy, SessionMetrics,
     PARENT_CONTEXT_KEY, RECORDER_CONTEXT_KEY, TURN_ID_CONTEXT_KEY,
 };
-pub use recovery::{abandon_turn, cancel_pending, reconcile};
+pub use recovery::{abandon_turn, cancel_pending, reconcile, reconcile_one, returns_directly};
 pub use snapshot::{
     JournalRetention, JournalSnapshot, SnapshotPointer, SNAPSHOT_EVERY, SNAPSHOT_EVERY_EVENTS,
     SNAPSHOT_FORMAT, SNAPSHOT_TRACKED_RUNS,

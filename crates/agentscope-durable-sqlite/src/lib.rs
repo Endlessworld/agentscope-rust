@@ -432,6 +432,21 @@ impl RecordStore for SqliteStore {
         self.run(scope, work, false)
     }
 
+    fn has_scheduled_work(&self, queue: &str) -> Result<Option<bool>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| DurableError::unavailable("the sqlite connection lock was poisoned"))?;
+        let mut statement = connection
+            .prepare_cached("SELECT 1 FROM agentscope_work WHERE queue = ?1 LIMIT 1")
+            .map_err(unavailable)?;
+        let found: Option<i64> = statement
+            .query_row(params![queue], |row| row.get(0))
+            .optional()
+            .map_err(unavailable)?;
+        Ok(Some(found.is_some()))
+    }
+
     fn ready(&self, queue: &str, now: i64, limit: usize) -> Result<Vec<WorkItem>> {
         let connection = self
             .connection
@@ -1237,5 +1252,25 @@ mod tests {
         .expect("write");
         let keys = txn(&store, "s:1", |txn| txn.keys("row:", None, count * 2)).expect("page");
         assert_eq!(keys.len(), MAX_PAGE);
+    }
+
+    #[test]
+    fn scheduled_work_includes_deferred_entries() {
+        let store = SqliteStore::in_memory().expect("store");
+        let now = now_millis();
+        assert_eq!(store.has_scheduled_work("q").expect("inspect"), Some(false));
+        txn(&store, "s:1", |txn| {
+            txn.schedule("q", "later", now + 60_000, None)?;
+            txn.schedule("other", "due", now - 1, None)
+        })
+        .expect("schedule");
+        assert_eq!(store.has_scheduled_work("q").expect("inspect"), Some(true));
+        assert!(store.ready("q", now, 10).expect("ready").is_empty());
+        txn(&store, "s:1", |txn| txn.schedule("q", "later", -1, None)).expect("remove");
+        assert_eq!(store.has_scheduled_work("q").expect("inspect"), Some(false));
+        assert_eq!(
+            store.has_scheduled_work("other").expect("inspect"),
+            Some(true)
+        );
     }
 }

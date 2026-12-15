@@ -20,6 +20,12 @@
       "type": "array",
       "items": { "$ref": "#/$defs/Signal" }
     },
+    "toolPhases": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/IdentityText" },
+      "additionalProperties": { "$ref": "#/$defs/ToolPhase" },
+      "description": "Re-entry records of recoverable tool calls keyed by call id (Java Frame.toolPhases; optional, omitted when empty)."
+    },
     "now": { "type": "integer", "minimum": 0 }
   },
   "$defs": {
@@ -173,7 +179,11 @@
         "executor": { "$ref": "#/$defs/IdentityText" },
         "name": { "$ref": "#/$defs/IdentityText" },
         "arguments": {},
-        "binding": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+        "binding": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        "parentCallId": {
+          "$ref": "#/$defs/IdentityText",
+          "description": "Parent tool call when this call is nested under another one (optional; ToolCall::validate rejects a self-parent)."
+        }
       }
     },
     "ToolExecution": {
@@ -222,6 +232,40 @@
         "id": { "$ref": "#/$defs/IdentityText" },
         "key": { "$ref": "#/$defs/IdentityText" },
         "value": {}
+      }
+    },
+    "WaitCondition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "deadline"],
+      "properties": {
+        "key": { "$ref": "#/$defs/IdentityText" },
+        "deadline": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ToolPhase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["binding", "phase", "checkpoint", "waiting", "result"],
+      "description": "Private re-entry record for one Agent-owned tool call (Java DurableTypes.ToolPhase); waiting, result and executionId are mutually exclusive.",
+      "properties": {
+        "executionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 513
+        },
+        "binding": { "$ref": "#/$defs/IdentityText" },
+        "phase": { "$ref": "#/$defs/IdentityText" },
+        "checkpoint": {},
+        "waiting": {
+          "anyOf": [
+            { "$ref": "#/$defs/WaitCondition" },
+            { "type": "null" }
+          ]
+        },
+        "result": {
+          "description": "Structured tool_response object once the phase completed; null while it waits or runs."
+        }
       }
     }
   }

@@ -378,6 +378,7 @@ fn baseline(thread: &ThreadKey, request_id: &str) -> Restoration {
         checkpoint: json!({ "messages": [{ "role": "user", "content": "hi" }] }),
         journal: vec![json!({ "type": "message" }), json!({ "type": "message" })],
         resources: vec![value(&["notes"], "a", json!({ "text": "restored" }), 3)],
+        policy: None,
     }
 }
 

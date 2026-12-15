@@ -161,6 +161,13 @@ impl RecordStore for InMemoryStore {
         Ok(())
     }
 
+    fn has_scheduled_work(&self, queue: &str) -> Result<Option<bool>> {
+        let work_index = self.work.lock().expect("work lock");
+        Ok(Some(
+            work_index.keys().any(|(item_queue, _)| item_queue == queue),
+        ))
+    }
+
     fn ready(&self, queue: &str, now: i64, limit: usize) -> Result<Vec<WorkItem>> {
         let work_index = self.work.lock().expect("work lock");
         let mut due: Vec<WorkItem> = work_index
@@ -180,5 +187,29 @@ impl RecordStore for InMemoryStore {
 
     fn shared_across_hosts(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::txn;
+
+    #[test]
+    fn scheduled_work_includes_deferred_entries() -> Result<()> {
+        let store = InMemoryStore::new();
+        let now = crate::now_millis();
+        txn(&store, "scope", |txn: &mut dyn Txn| {
+            txn.schedule("queue-a", "later", now + 60_000, None)?;
+            txn.schedule("queue-b", "due", now - 1, None)
+        })?;
+        assert_eq!(store.has_scheduled_work("queue-a")?, Some(true));
+        assert!(store.ready("queue-a", now, 10)?.is_empty());
+        assert_eq!(store.has_scheduled_work("missing")?, Some(false));
+        txn(&store, "scope", |txn: &mut dyn Txn| {
+            txn.schedule("queue-a", "later", -1, None)
+        })?;
+        assert_eq!(store.has_scheduled_work("queue-a")?, Some(false));
+        Ok(())
     }
 }

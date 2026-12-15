@@ -1438,6 +1438,21 @@ impl RecordStore for FileStore {
         Ok(Some(document + self.log_size(scope)))
     }
 
+    fn has_scheduled_work(&self, queue: &str) -> Result<Option<bool>> {
+        let entries = match retry_while_held(|| fs::read_dir(self.work_dir(queue))) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+
     fn ready(&self, queue: &str, now: i64, limit: usize) -> Result<Vec<WorkItem>> {
         let mut due: Vec<WorkItem> = Vec::new();
         // Reading needs no index lock: every document is replaced by an atomic rename, so a

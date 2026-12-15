@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{RunStepRef, ThreadKey, ThreadSpec};
+use super::{Lease, RunStepRef, ThreadKey, ThreadSpec};
 use crate::json;
 use crate::{DurableError, Result};
 
@@ -21,6 +21,9 @@ pub struct ToolCall {
     pub binding: Option<String>,
     #[serde(default)]
     pub origin: Option<RunStepRef>,
+    /// The parent tool call when this call is nested under another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
 }
 
 impl ToolCall {
@@ -37,6 +40,7 @@ impl ToolCall {
             arguments: json::copy(&arguments),
             binding: None,
             origin: None,
+            parent_call_id: None,
         };
         call.validate()?;
         Ok(call)
@@ -53,10 +57,22 @@ impl ToolCall {
         self
     }
 
+    pub fn with_parent_call_id(mut self, parent_call_id: impl Into<String>) -> Result<Self> {
+        self.parent_call_id = Some(parent_call_id.into());
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<()> {
         json::text(&self.call_id, "callId")?;
         json::text(&self.executor, "executor")?;
         json::text(&self.name, "tool name")?;
+        if let Some(parent_call_id) = &self.parent_call_id {
+            json::text(parent_call_id, "parent call ID")?;
+            if parent_call_id == &self.call_id {
+                return Err(DurableError::invalid("A tool cannot own itself"));
+            }
+        }
         if let Some(binding) = &self.binding {
             let valid = binding.len() == 64 && binding.chars().all(|c| c.is_ascii_hexdigit());
             if !valid {
@@ -126,6 +142,20 @@ pub enum ExecutionState {
     Failed,
     Cancelled,
     NotFound,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ToolExecutionStatus {
+    Requested,
+    Waiting,
+    Dispatched,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Denied,
     Unknown,
 }
 
@@ -305,6 +335,9 @@ pub struct DelegationView {
 pub struct AppliedResult {
     pub execution_id: String,
     pub applied_at: RunStepRef,
+    /// Lease the application was reported under, when the wire carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<Lease>,
 }
 
 /// Host-verified terminal fact for an UNKNOWN effect; evidence is an audit reference.

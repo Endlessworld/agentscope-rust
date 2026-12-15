@@ -121,7 +121,7 @@ Draft202012Validator(schema).validate(json.loads(pathlib.Path("docs/schema/examp
 | `page.invalid.json` | `limit = 1001` → 违反 `maximum: 1000`；Rust 侧 `clamp_limit` 报 `Page limit must be 1..=1000` |
 | `frame.invalid.json` | `now` 是字符串 → 违反 `integer`；worker 不得用自己的时钟做租约判断 |
 
-合法样例是每种形状的一个真实形态（例如 `commit.valid.json` 覆盖 `tools`/`dispatches`/`results`/`appliedResults`/`modelCalls`/`journal` 同时在场的提交）。
+合法样例是每种形状的一个真实形态（例如 `commit.valid.json` 覆盖 `tools`/`dispatches`/`results`/`appliedResults`/`modelCalls`/`journal`/`changes` 同时在场的提交）。
 
 ## 未覆盖的形状
 

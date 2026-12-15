@@ -340,6 +340,7 @@ impl DurableRuntime {
                 checkpoint: checkpoint.checkpoint,
                 journal,
                 resources: Vec::new(),
+                policy: None,
             })
             .await?;
         Ok(())
@@ -1356,6 +1357,7 @@ mod tests {
             checkpoint_metadata: None,
             tools: Vec::new(),
             signals: Vec::new(),
+            tool_phases: Default::default(),
             now: 0,
         })
     }

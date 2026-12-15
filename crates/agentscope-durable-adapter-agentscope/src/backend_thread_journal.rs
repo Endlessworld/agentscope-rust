@@ -52,6 +52,8 @@ pub struct BackendThreadJournal {
     tool_facts: bool,
     /// Where a tool call's executor/binding comes from; absent means every call is `"local"`.
     catalog: Option<Arc<dyn agentscope_durable::ToolCatalog>>,
+    /// Replay policies frozen into `tool/dispatch` events (native recovery).
+    native_recovery: Option<Arc<crate::native_recovery::NativeToolRecovery>>,
     /// What this bridge's last commit left behind (see [`Committed`]).
     committed: Mutex<Option<Committed>>,
 }
@@ -87,6 +89,7 @@ impl BackendThreadJournal {
             lease: Mutex::new(None),
             tool_facts: true,
             catalog: None,
+            native_recovery: None,
             committed: Mutex::new(None),
         }
     }
@@ -95,6 +98,15 @@ impl BackendThreadJournal {
     /// a miss keeps the historical `"local"` executor.
     pub fn with_catalog(mut self, catalog: Arc<dyn agentscope_durable::ToolCatalog>) -> Self {
         self.catalog = Some(catalog);
+        self
+    }
+
+    /// Freezes the configured native recovery policy (`replay`) into `tool/dispatch` events.
+    pub fn with_native_recovery(
+        mut self,
+        recovery: Arc<crate::native_recovery::NativeToolRecovery>,
+    ) -> Self {
+        self.native_recovery = Some(recovery);
         self
     }
 
@@ -327,6 +339,21 @@ impl ThreadJournal for BackendThreadJournal {
             return Err(journal_error("Empty journal batch"));
         }
         let lease = self.lease_for(writer)?;
+        // Native recovery freezes its replay policy into `tool/dispatch` before the batch is
+        // stored, once: a later recovery reads the policy from the journal, never from the
+        // host's current configuration.
+        let frozen;
+        let events: &[JournalEvent] = match &self.native_recovery {
+            Some(recovery)
+                if events
+                    .iter()
+                    .any(|event| event.event_type == "tool/dispatch") =>
+            {
+                frozen = recovery.freeze_dispatch_replay(events)?;
+                &frozen
+            }
+            _ => events,
+        };
         // A bridge writes under one lease and commits batch after batch at the position its own
         // previous commit produced. There the turn and its revision are already known -- a
         // successful commit leaves exactly `expected_revision + 1` behind -- so the thread

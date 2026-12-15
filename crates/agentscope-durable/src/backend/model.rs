@@ -197,6 +197,13 @@ pub(crate) struct ThreadData {
     /// Monotonic fencing counter for the whole thread.
     pub epoch: u64,
     pub resource_position: u64,
+    /// Application-owned typed state, keyed by state name (`ThreadState.defineState`).
+    ///
+    /// `serde(default)` keeps every thread written before application state existed readable:
+    /// such a thread has no written state, which reads as the definition's initial value at
+    /// revision zero.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub state: BTreeMap<String, ThreadStateStored>,
 }
 
 impl ThreadData {
@@ -212,6 +219,7 @@ impl ThreadData {
             journal_branch: "initial".to_string(),
             epoch: 0,
             resource_position: 0,
+            state: BTreeMap::new(),
         }
     }
 }
@@ -245,6 +253,8 @@ pub(crate) struct ModelCallData {
     pub usage_complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_type: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collecting: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<ModelRequestView>,
 }
@@ -264,11 +274,16 @@ impl ModelCallData {
             usage: None,
             usage_complete: false,
             error_type: None,
+            collecting: false,
             requests: Vec::new(),
         }
     }
 
     pub fn view(&self, thread: &ThreadKey, turn_id: &str) -> ModelCallView {
+        let mut requests = self.requests.clone();
+        for request in &mut requests {
+            request.collecting = self.collecting;
+        }
         ModelCallView {
             thread: thread.clone(),
             turn_id: turn_id.to_string(),
@@ -285,7 +300,8 @@ impl ModelCallData {
             observation: ModelObservation::ModelCall,
             usage: self.usage.clone(),
             usage_complete: self.usage_complete,
-            requests: self.requests.clone(),
+            collecting: self.collecting,
+            requests,
         }
     }
 }
@@ -389,6 +405,9 @@ pub(crate) struct TurnData {
     pub tool_order: Vec<String>,
     #[serde(default)]
     pub receipts: BTreeMap<String, CommitReceipt>,
+    /// Recoverable tool phases keyed by call id; written by `phase_changes`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phases: BTreeMap<String, ToolPhase>,
 }
 
 impl TurnData {
@@ -427,6 +446,7 @@ impl TurnData {
             tools: BTreeMap::new(),
             tool_order: Vec::new(),
             receipts: BTreeMap::new(),
+            phases: BTreeMap::new(),
         }
     }
 
@@ -470,10 +490,19 @@ impl TurnData {
     /// Facts that keep a turn legitimately `Waiting` without a fresh wait condition.
     ///
     /// A recovery budget or an applied-result marker already gives the next tick a reason to
-    /// wake the turn. A merely dispatched tool does *not*: the adapter has to carry a `waiting`
-    /// condition for that case.
+    /// wake the turn. A recovered tool phase waiting on an application signal or on its
+    /// operation is the same kind of witness: the operation result or the signal is what wakes
+    /// it. A merely dispatched tool is *not*: the adapter has to carry a `waiting` condition for
+    /// that case.
     pub fn has_persistent_witness(&self) -> bool {
-        self.recovery.is_some() || self.unapplied_tool()
+        self.recovery.is_some() || self.unapplied_tool() || self.has_waiting_phase()
+    }
+
+    /// A recovered tool phase parked on an application signal or on its operation result.
+    fn has_waiting_phase(&self) -> bool {
+        self.phases
+            .values()
+            .any(|phase| phase.waiting.is_some() || phase.execution_id.is_some())
     }
 
     /// Whether the current turn already has a reason to stay `Waiting`.
@@ -578,6 +607,7 @@ mod tests {
             duration_millis: Some(123),
             usage: call.usage.clone(),
             usage_complete: true,
+            collecting: false,
             error_type: None,
         });
         let bytes = serde_json::to_vec(&call).expect("serialize").len();

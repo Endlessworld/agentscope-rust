@@ -1,5 +1,6 @@
 //! Contract tests for the invariants a durable backend must never relax.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use agentscope_durable::backend::TxnBackend;
@@ -268,6 +269,7 @@ async fn an_unsettled_tool_blocks_a_terminal_commit_until_it_is_applied() {
     terminal.applied_results = vec![AppliedResult {
         execution_id: execution_id.clone(),
         applied_at: RunStepRef::new("run-1", None).expect("origin"),
+        lease: None,
     }];
     let done = backend.commit(&lease, terminal).await.expect("terminal");
     assert_eq!(done.revision, 2);
@@ -452,4 +454,256 @@ async fn a_call_with_the_longest_allowed_id_can_be_committed() {
         .await
         .expect("execution");
     assert!(execution.dispatch_attempted);
+}
+
+fn phase(binding: &str, name: &str) -> ToolPhase {
+    ToolPhase {
+        execution_id: None,
+        binding: binding.to_string(),
+        phase: name.to_string(),
+        checkpoint: Value::Null,
+        waiting: None,
+        result: None,
+    }
+}
+
+async fn commit_phase(
+    backend: &TxnBackend,
+    lease: &Lease,
+    commit_id: &str,
+    tool_phase: ToolPhase,
+) -> agentscope_durable::Result<CommitReceipt> {
+    let revision = backend.frame(lease).await?.turn.revision;
+    let mut commit = Commit::new(commit_id, revision, TurnStatus::Running);
+    commit.phase_changes = Some(PhaseChanges {
+        tools: BTreeMap::from([("call".to_string(), tool_phase)]),
+        state: Vec::new(),
+    });
+    backend.commit(lease, commit).await
+}
+
+async fn write_state(
+    backend: &TxnBackend,
+    lease: &Lease,
+    write: StateWrite,
+) -> agentscope_durable::Result<CommitReceipt> {
+    let revision = backend.frame(lease).await?.turn.revision;
+    let commit_id = format!("state:{}:{revision}", write.name);
+    let mut commit = Commit::new(commit_id, revision, TurnStatus::Running);
+    commit.phase_changes = Some(PhaseChanges {
+        tools: BTreeMap::new(),
+        state: vec![write],
+    });
+    backend.commit(lease, commit).await
+}
+
+/// Java `SessionBackendContract.conflictingBusinessStateRollsBackPhaseSignalAndEventsTogether`:
+/// a phase decision, its state write, the consumed signal and the events are one transaction.
+#[tokio::test]
+async fn committing_a_phase_and_a_state_write_rolls_back_together() {
+    let (backend, thread, _receipt, lease) = running().await;
+    backend
+        .signal(
+            &thread,
+            &lease.turn_id,
+            Signal::new("early", "x.receipt", json!("R42")).expect("signal"),
+        )
+        .await
+        .expect("early signal");
+    let before = backend.frame(&lease).await.expect("frame");
+    let verified = ToolPhase {
+        execution_id: None,
+        binding: "binding".to_string(),
+        phase: "verify".to_string(),
+        checkpoint: json!("R42"),
+        waiting: None,
+        result: None,
+    };
+    let mut commit = Commit::new("verified", before.turn.revision, TurnStatus::Running);
+    commit.consumed_signals = vec!["early".to_string()];
+    commit.phase_changes = Some(PhaseChanges {
+        tools: BTreeMap::from([("call".to_string(), verified.clone())]),
+        state: vec![StateWrite {
+            name: "refund".to_string(),
+            version: "1".to_string(),
+            expected_revision: 0,
+            value: json!("verified"),
+        }],
+    });
+    let receipt = backend
+        .commit(&lease, commit.clone())
+        .await
+        .expect("commit");
+    assert_eq!(
+        receipt,
+        backend
+            .commit(&lease, commit)
+            .await
+            .expect("replayed commit")
+    );
+
+    let frame = backend.frame(&lease).await.expect("frame");
+    assert_eq!(frame.tool_phases.get("call"), Some(&verified));
+    let stored = backend
+        .application_state(&thread, "refund")
+        .await
+        .expect("state")
+        .expect("written");
+    assert_eq!(
+        stored,
+        ThreadStateStored {
+            version: "1".to_string(),
+            revision: 1,
+            value: json!("verified"),
+        }
+    );
+
+    backend
+        .signal(
+            &thread,
+            &lease.turn_id,
+            Signal::new("second", "x.next", json!(true)).expect("signal"),
+        )
+        .await
+        .expect("second signal");
+    let current = backend.frame(&lease).await.expect("frame");
+    let mut stale = Commit::new("stale", current.turn.revision, TurnStatus::Waiting);
+    stale.waiting = Some(WaitCondition::new("x.done", 0).expect("wait condition"));
+    stale.consumed_signals = vec!["second".to_string()];
+    stale.phase_changes = Some(PhaseChanges {
+        tools: BTreeMap::from([("call".to_string(), phase("binding", "finish"))]),
+        state: vec![
+            StateWrite {
+                name: "audit".to_string(),
+                version: "1".to_string(),
+                expected_revision: 0,
+                value: json!(true),
+            },
+            StateWrite {
+                name: "refund".to_string(),
+                version: "1".to_string(),
+                expected_revision: 0,
+                value: json!("stale"),
+            },
+        ],
+    });
+    let conflict = backend
+        .commit(&lease, stale)
+        .await
+        .expect_err("stale state");
+    assert_eq!(conflict.code(), ErrorCode::Conflict);
+
+    let after = backend.frame(&lease).await.expect("frame");
+    assert_eq!(after.turn.revision, current.turn.revision);
+    assert_eq!(after.signals, current.signals);
+    assert_eq!(after.tool_phases.get("call"), Some(&verified));
+    let stored = backend
+        .application_state(&thread, "refund")
+        .await
+        .expect("state")
+        .expect("written");
+    assert_eq!(stored.revision, 1);
+    assert_eq!(stored.value, json!("verified"));
+    assert!(
+        backend
+            .application_state(&thread, "audit")
+            .await
+            .expect("state")
+            .is_none(),
+        "a rolled-back state write leaves no record"
+    );
+}
+
+/// The state compare-and-set: a changed definition is `INCOMPATIBLE`, a stale revision is
+/// `CONFLICT`, and only a matching revision advances it.
+#[tokio::test]
+async fn application_state_reports_a_changed_definition_and_a_stale_revision() {
+    let (backend, thread, _receipt, lease) = running().await;
+    let write = |version: &str, expected_revision: u64, value: Value| StateWrite {
+        name: "refund".to_string(),
+        version: version.to_string(),
+        expected_revision,
+        value,
+    };
+    let first = write_state(&backend, &lease, write("1", 0, json!("waiting")))
+        .await
+        .expect("first write");
+    assert_eq!(first.revision, 1);
+    let stored = backend
+        .application_state(&thread, "refund")
+        .await
+        .expect("state")
+        .expect("written");
+    assert_eq!(stored.revision, 1);
+    assert_eq!(stored.value, json!("waiting"));
+
+    let changed = write_state(&backend, &lease, write("2", 1, json!("x")))
+        .await
+        .expect_err("changed definition");
+    assert_eq!(changed.code(), ErrorCode::Incompatible);
+
+    let stale = write_state(&backend, &lease, write("1", 0, json!("stale")))
+        .await
+        .expect_err("stale revision");
+    assert_eq!(stale.code(), ErrorCode::Conflict);
+
+    let frame = backend.frame(&lease).await.expect("frame");
+    assert_eq!(
+        frame.turn.revision, first.revision,
+        "failed writes do not land"
+    );
+
+    let second = write_state(&backend, &lease, write("1", 1, json!("verified")))
+        .await
+        .expect("second write");
+    assert_eq!(second.revision, first.revision + 1);
+    let stored = backend
+        .application_state(&thread, "refund")
+        .await
+        .expect("state")
+        .expect("written");
+    assert_eq!(stored.revision, 2);
+    assert_eq!(stored.value, json!("verified"));
+}
+
+/// A phase record keeps its binding; once a result is committed the phase is finished.
+#[tokio::test]
+async fn a_phase_record_keeps_its_binding_and_its_committed_result() {
+    let (backend, thread, _receipt, lease) = running().await;
+    commit_phase(&backend, &lease, "p-start", phase("b1", "start"))
+        .await
+        .expect("start phase");
+
+    let changed = commit_phase(&backend, &lease, "p-other", phase("b2", "start"))
+        .await
+        .expect_err("binding changed");
+    assert_eq!(changed.code(), ErrorCode::Conflict);
+
+    let mut complete = phase("b1", "verify");
+    complete.result = Some(json!({ "type": "tool_response", "error": false, "content": [] }));
+    commit_phase(&backend, &lease, "p-complete", complete.clone())
+        .await
+        .expect("completed phase");
+    let frame = backend.frame(&lease).await.expect("frame");
+    assert_eq!(frame.tool_phases.get("call"), Some(&complete));
+
+    let reopened = commit_phase(&backend, &lease, "p-reopen", phase("b1", "next"))
+        .await
+        .expect_err("result already committed");
+    assert_eq!(reopened.code(), ErrorCode::Conflict);
+
+    // `application_state` is scoped to its thread: another thread never sees the value.
+    let other = ThreadKey::new(thread.session.clone(), "other").expect("thread key");
+    backend
+        .create_thread(ThreadSpec {
+            key: other.clone(),
+            binding: binding(),
+        })
+        .await
+        .expect("other thread");
+    assert!(backend
+        .application_state(&other, "refund")
+        .await
+        .expect("state")
+        .is_none());
 }

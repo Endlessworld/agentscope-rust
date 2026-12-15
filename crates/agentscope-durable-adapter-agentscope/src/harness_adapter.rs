@@ -110,6 +110,8 @@ pub struct AgentScopeHarnessAdapter {
     build: Arc<dyn Fn() -> Arc<HarnessAgent> + Send + Sync>,
     /// The tools this host exposes; absent keeps every call on the `"local"` executor.
     tool_catalog: Option<Arc<dyn ToolCatalog>>,
+    /// Native recovery: replay policies frozen into `tool/dispatch` records.
+    native_recovery: Option<Arc<crate::native_recovery::NativeToolRecovery>>,
     /// Prefix of the tool names this adapter answers as delegations (`""` → `delegate`/`fork`).
     delegation_prefix: String,
     /// The committed projection, advanced with the journal.
@@ -131,6 +133,7 @@ impl AgentScopeHarnessAdapter {
         Self {
             build: Arc::new(build),
             tool_catalog: None,
+            native_recovery: None,
             delegation_prefix: "durable_".to_string(),
             projection: tokio::sync::Mutex::new(None),
             interrupted_scan: tokio::sync::Mutex::new(None),
@@ -141,6 +144,16 @@ impl AgentScopeHarnessAdapter {
     /// miss keeps the historical `"local"` executor.
     pub fn with_tool_catalog(mut self, catalog: Arc<dyn ToolCatalog>) -> Self {
         self.tool_catalog = Some(catalog);
+        self
+    }
+
+    /// Configures native tool recovery: the replay policy frozen into `tool/dispatch` and the
+    /// read-only lookup consulted for `Never` dispatches.
+    pub fn with_native_tool_recovery(
+        mut self,
+        recovery: Arc<crate::native_recovery::NativeToolRecovery>,
+    ) -> Self {
+        self.native_recovery = Some(recovery);
         self
     }
 
@@ -257,12 +270,15 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         let backend = Arc::clone(&ctx.backend);
         // The journal writes under the lease this tick already holds; it must not claim.
         let journal = Arc::new({
-            let journal = BackendThreadJournal::new(Arc::clone(&backend), lease.thread.clone())
+            let mut journal = BackendThreadJournal::new(Arc::clone(&backend), lease.thread.clone())
                 .attach_lease(lease.clone());
-            match &self.tool_catalog {
-                Some(catalog) => journal.with_catalog(Arc::clone(catalog)),
-                None => journal,
+            if let Some(catalog) = &self.tool_catalog {
+                journal = journal.with_catalog(Arc::clone(catalog));
             }
+            if let Some(recovery) = &self.native_recovery {
+                journal = journal.with_native_recovery(Arc::clone(recovery));
+            }
+            journal
         });
         // A retry runs over the journal the attempt that just failed left behind, and the
         // recorder refuses to open one that holds a dispatched call without a result. Nothing is

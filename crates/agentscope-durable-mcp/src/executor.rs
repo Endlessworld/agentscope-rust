@@ -11,16 +11,82 @@
 use std::sync::Arc;
 
 use agentscope_durable::executor::{Executor, ExecutorCapabilities};
-use agentscope_durable::{ExecutionRequest, ExecutionResult, Result};
+use agentscope_durable::{DurableError, ExecutionRequest, ExecutionResult, Result};
 use async_trait::async_trait;
 
 use crate::catalog::ToolCatalog;
 use crate::error::TransportError;
 use crate::jsonrpc::{RequestId, Response};
-use crate::mapping::{error_to_execution_result, tool_not_advertised_result};
-use crate::mapping::{tools_call_for_execution, tools_call_result_to_execution};
+use crate::mapping::{
+    error_to_execution_result, read_only_hint, tool_not_advertised_result,
+    tools_call_for_execution, tools_call_result_to_execution,
+};
 use crate::pool::McpConnectionPool;
 use crate::transport::McpTransport;
+
+/// What one routed MCP tool call needs before it may reach the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPermission {
+    /// A read-only tool needs no per-call authorization.
+    Allow,
+    /// A tool whose effects are not known to be read-only must be authorized on every call.
+    Ask,
+}
+
+/// The frozen permission profile of one routed MCP tool.
+///
+/// Mirrors Java `RoutedMcpTool`: the Brain knows a routed tool only by the `tools/list`
+/// descriptor frozen in its binding, so `annotations.readOnlyHint` is the only permission
+/// evidence. A read-only tool is allowed without asking; anything else (including a missing
+/// hint) asks on every call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedMcpTool {
+    name: String,
+    read_only: bool,
+}
+
+impl RoutedMcpTool {
+    /// Builds the profile from a frozen `tools/list` descriptor.
+    pub fn new(name: impl Into<String>, descriptor: &serde_json::Value) -> Self {
+        Self {
+            name: name.into(),
+            read_only: read_only_hint(descriptor),
+        }
+    }
+
+    /// The tool's declared name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the frozen descriptor declared `readOnlyHint: true`.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// The permission one call needs: `Allow` for a read-only tool, `Ask` otherwise.
+    pub fn permission(&self) -> ToolPermission {
+        if self.read_only {
+            ToolPermission::Allow
+        } else {
+            ToolPermission::Ask
+        }
+    }
+
+    /// Verifies that a tool already registered under the same name carries the frozen hint.
+    ///
+    /// A hint that changed since the binding was frozen is `INCOMPATIBLE`: trusting the old
+    /// permission could keep auto-allowing a tool that is now a write tool.
+    pub fn check_existing(&self, existing_read_only: bool) -> Result<()> {
+        if existing_read_only == self.read_only {
+            Ok(())
+        } else {
+            Err(DurableError::incompatible(
+                "MCP permission hint differs from frozen binding",
+            ))
+        }
+    }
+}
 
 /// Sends durable tool calls through an [`McpTransport`].
 ///
@@ -60,6 +126,13 @@ impl McpExecutor {
     /// The transport this executor writes through.
     pub fn transport(&self) -> &Arc<dyn McpTransport> {
         &self.transport
+    }
+
+    /// The routed permission profile of one catalogued tool, from its frozen descriptor.
+    pub fn routed_tool(&self, name: &str) -> Option<RoutedMcpTool> {
+        self.catalog
+            .descriptor(name)
+            .map(|descriptor| RoutedMcpTool::new(name, descriptor))
     }
 }
 
@@ -239,6 +312,58 @@ mod tests {
         assert_eq!(
             executor.cancel(&request).await.expect("cancel").state,
             ExecutionState::Unknown
+        );
+    }
+
+    fn routed(annotations: Option<serde_json::Value>) -> McpExecutor {
+        let mut tool = json!({ "name": "remote_job" });
+        if let Some(annotations) = annotations {
+            tool["annotations"] = annotations;
+        }
+        let catalog = ToolCatalog::from_tools_list(&json!({ "tools": [tool] })).expect("catalog");
+        McpExecutor::new(Arc::new(FakeTransport::empty()), catalog)
+    }
+
+    #[test]
+    fn a_read_only_mcp_tool_is_allowed_without_asking() {
+        let executor = routed(Some(json!({ "readOnlyHint": true })));
+        let tool = executor.routed_tool("remote_job").expect("routed tool");
+        assert!(tool.is_read_only());
+        assert_eq!(tool.permission(), ToolPermission::Allow);
+        assert!(tool.check_existing(true).is_ok());
+    }
+
+    #[test]
+    fn a_write_mcp_tool_asks_on_every_call() {
+        for annotations in [
+            None,
+            Some(json!({})),
+            Some(json!({ "readOnlyHint": false })),
+        ] {
+            let executor = routed(annotations);
+            let tool = executor.routed_tool("remote_job").expect("routed tool");
+            assert!(!tool.is_read_only());
+            assert_eq!(tool.permission(), ToolPermission::Ask);
+            assert_eq!(tool.permission(), ToolPermission::Ask);
+        }
+    }
+
+    #[test]
+    fn a_changed_hint_is_incompatible() {
+        let executor = routed(Some(json!({ "readOnlyHint": true })));
+        let tool = executor.routed_tool("remote_job").expect("routed tool");
+        let error = tool
+            .check_existing(false)
+            .expect_err("a changed hint must be incompatible");
+        assert_eq!(error.code(), agentscope_durable::ErrorCode::Incompatible);
+
+        let write = routed(None);
+        let tool = write.routed_tool("remote_job").expect("routed tool");
+        assert_eq!(
+            tool.check_existing(true)
+                .expect_err("a changed hint must be incompatible")
+                .code(),
+            agentscope_durable::ErrorCode::Incompatible
         );
     }
 }

@@ -99,6 +99,15 @@ pub trait RecordStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether the queue holds any scheduled work, including deferred entries.
+    ///
+    /// Unlike [`RecordStore::ready`], which only returns entries due at `now`, this answers
+    /// whether a row exists at all — ready, deferred or a negative (removed) tombstone on a
+    /// store that keeps one. `None` means the store has no queue inspection index.
+    fn has_scheduled_work(&self, _queue: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
     /// Entries that are due at or before `now`, ordered by readiness.
     fn ready(&self, queue: &str, now: i64, limit: usize) -> Result<Vec<WorkItem>>;
 

@@ -16,7 +16,7 @@ use agentscope_durable::backend::TxnBackend;
 use agentscope_durable::types::*;
 use agentscope_durable::{ErrorCode, SessionBackend};
 use agentscope_durable_adapter_agentscope::{
-    AgentScopeExecutionHost, BackendThreadJournal, STATE_VERSION,
+    AgentScopeExecutionHost, BackendThreadJournal, NativeToolRecovery, Replay, STATE_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -409,6 +409,7 @@ async fn an_unapplied_tool_blocks_a_succeeded_turn() {
     applied.applied_results = vec![AppliedResult {
         execution_id: execution_id(&lease, "c1"),
         applied_at: RunStepRef::new("run-1", None).expect("origin"),
+        lease: None,
     }];
     backend.commit(&lease, applied).await.expect("apply result");
 
@@ -697,4 +698,34 @@ async fn a_result_newer_than_the_checkpoint_is_not_dispatched_again() {
             .is_empty(),
         "a settled call must not be dispatched again"
     );
+}
+
+#[tokio::test]
+async fn native_recovery_freezes_replay_into_the_dispatch_event() {
+    let (backend, thread, _receipt, _lease) = session().await;
+    let recovery = Arc::new(NativeToolRecovery::new().with_replay("echo", Replay::Safe));
+    let journal =
+        BackendThreadJournal::new(backend.clone(), thread.clone()).with_native_recovery(recovery);
+    let writer = journal
+        .acquire("owner-a", Duration::from_secs(60))
+        .await
+        .expect("acquire");
+    journal
+        .commit(
+            &writer,
+            "batch-1",
+            0,
+            &[requested(1, "c1"), dispatched(2, "c1")],
+        )
+        .await
+        .expect("commit");
+    let head = journal.head().await.expect("head");
+    let events = journal.scan(0, head.seq).await.expect("scan");
+    let dispatch = events
+        .iter()
+        .find(|event| event.event_type == "tool/dispatch")
+        .expect("dispatch");
+    let data = dispatch.data().expect("data");
+    assert_eq!(data["replay"], json!("safe"));
+    assert_eq!(data["toolCallId"], json!("c1"));
 }

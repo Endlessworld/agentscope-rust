@@ -696,6 +696,7 @@ pub(super) fn frame(store: &dyn RecordStore, lease: &Lease) -> Result<Frame> {
         checkpoint_metadata: thread.checkpoint_metadata,
         tools,
         signals,
+        tool_phases: turn.phases,
         now,
     })
 }

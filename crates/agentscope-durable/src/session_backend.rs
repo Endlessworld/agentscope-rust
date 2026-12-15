@@ -71,6 +71,21 @@ pub trait SessionBackend: Send + Sync {
     async fn thread(&self, key: &ThreadKey) -> Result<ThreadView>;
     async fn close_thread(&self, key: &ThreadKey) -> Result<ThreadView>;
     async fn thread_state(&self, key: &ThreadKey) -> Result<ThreadStateView>;
+    /// Reads one application-owned state of `key` by name, or `None` when it was never written.
+    ///
+    /// Named `application_state` because [`SessionBackend::thread_state`] is already the
+    /// writer-side view of the thread (裁定 R5). A backend that cannot answer returns
+    /// `UNAVAILABLE`; revision zero is the definition's initial value, so an unwritten state is
+    /// `Ok(None)`, never an error.
+    async fn application_state(
+        &self,
+        _key: &ThreadKey,
+        _name: &str,
+    ) -> Result<Option<ThreadStateStored>> {
+        Err(DurableError::unavailable(
+            "backend cannot read application state",
+        ))
+    }
     async fn threads(
         &self,
         session: &SessionKey,
@@ -164,6 +179,32 @@ pub trait SessionBackend: Send + Sync {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<ModelCallPage>;
+    /// Aggregated consumption of committed model calls (and reported tool usage).
+    ///
+    /// `thread_id`/`turn_id`/`run_id` narrow the scope and must name their parents; no thread
+    /// aggregates the whole session. The default answers `UNAVAILABLE`: a backend that keeps no
+    /// model facts cannot tell zero consumption from unknown consumption.
+    async fn usage(
+        &self,
+        _session: &SessionKey,
+        _thread_id: Option<&str>,
+        _turn_id: Option<&str>,
+        _run_id: Option<&str>,
+        _include_tools: bool,
+    ) -> Result<DurableUsage> {
+        Err(DurableError::unavailable("backend cannot report usage"))
+    }
+
+    /// The read-only task graph of one turn: its runs, steps, model calls and tool calls.
+    ///
+    /// The default answers `UNAVAILABLE`: a backend that cannot see invocation facts must not
+    /// answer an empty graph, which is indistinguishable from a turn that did nothing.
+    async fn task_graph(&self, _thread: &ThreadKey, _turn_id: &str) -> Result<TurnTaskGraph> {
+        Err(DurableError::unavailable(
+            "backend cannot report task graphs",
+        ))
+    }
+
     async fn journal(&self, lease: &Lease, after: u64, limit: usize) -> Result<Vec<Value>>;
     /// Lease-free journal read for readers catching up outside the writer lease.
     async fn read_journal(
@@ -208,6 +249,23 @@ pub trait SessionBackend: Send + Sync {
     // ---- discovery, checkpoints, events ----
     async fn ready(&self, selectors: &[HarnessSelector], limit: usize) -> Result<Vec<ThreadSpec>>;
     async fn checkpoints(&self, thread: &ThreadKey, after: u64, limit: usize) -> Result<Vec<u64>>;
+    /// Public metadata, seal and eligibility of each checkpoint after `after`.
+    ///
+    /// Unlike [`checkpoints`](Self::checkpoints), which only lists positions, this reports
+    /// whether each candidate is settled and still matches the thread's binding, so a caller
+    /// can tell which history points may be restored without loading native checkpoints.
+    /// The default answers `INCOMPATIBLE`: a backend that cannot inspect settlement and binding
+    /// must not hand out candidates it cannot vouch for.
+    async fn checkpoint_history(
+        &self,
+        _thread: &ThreadKey,
+        _after: u64,
+        _limit: usize,
+    ) -> Result<Vec<CheckpointCandidate>> {
+        Err(DurableError::incompatible(
+            "Checkpoint eligibility is not supported",
+        ))
+    }
     async fn checkpoint(&self, thread: &ThreadKey, position: u64) -> Result<CheckpointView>;
     async fn events(
         &self,
@@ -619,6 +677,7 @@ mod default_contract_tests {
                 checkpoint: serde_json::json!({ "messages": [] }),
                 journal: Vec::new(),
                 resources: Vec::new(),
+                policy: None,
             })
             .await
             .expect_err("no restorations");
