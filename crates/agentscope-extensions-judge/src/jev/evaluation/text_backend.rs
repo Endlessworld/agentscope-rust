@@ -86,6 +86,9 @@ impl JevTextBackend {
     /// Builds the chat-completion body (`JevTextBackend.apply`).
     pub fn body(&self, request: &SystemOneRequest) -> Result<String, JevError> {
         validate_request(request)?;
+        if !request.assets.is_empty() {
+            return Err(JevError::invalid("JevTextBackend does not support images"));
+        }
         let user = serde_json::to_string(request)
             .map_err(|_error| JevError::invalid("cannot serialize evaluation request"))?;
         let body = json!({
@@ -206,6 +209,9 @@ impl JevTextBackend {
                             }),
                         );
                     }
+                    // Java records no answer for box questions here; `validate_response` then
+                    // rejects the reply, which surfaces as an invalid-reply failure.
+                    Question::Box(_) => {}
                 }
             }
             let result = SystemOneResult {
@@ -283,7 +289,7 @@ fn confidence(probabilities: &BTreeMap<String, f64>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jev::dto::{ChoiceQuestion, NoulQuestion, ScoreQuestion};
+    use crate::jev::dto::{BoxQuestion, ChoiceQuestion, ImageAsset, NoulQuestion, ScoreQuestion};
     use std::sync::Mutex;
 
     fn transport_returning(reply: &'static str) -> TextTransport {
@@ -401,6 +407,23 @@ mod tests {
         };
         assert!((score.score.unwrap() - (0.2 + 1.4)).abs() < 1e-9);
         assert_eq!(score.legend.as_ref().unwrap()["2"], "high");
+    }
+
+    #[tokio::test]
+    async fn rejects_image_requests_before_sending_them() {
+        let backend = JevTextBackend::new("m", transport_returning("")).unwrap();
+        let request = SystemOneRequest::builder()
+            .state(json!({"screen": "screen-1"}))
+            .asset("screen-1", ImageAsset::new("jpg", "/9j/").unwrap())
+            .question("loc", Question::Box(BoxQuestion::new("Locate the mug")))
+            .build();
+        assert_eq!(
+            backend.body(&request).unwrap_err().message(),
+            "JevTextBackend does not support images"
+        );
+        let failure = backend.apply(request).await.unwrap_err();
+        assert_eq!(failure.message(), "JevTextBackend does not support images");
+        assert!(!failure.is_invalid_reply());
     }
 
     #[tokio::test]

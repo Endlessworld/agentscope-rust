@@ -40,9 +40,9 @@ pub use confirmed_calls::{
     remember as remember_confirmed_call, Approval, JevConfirmedCalls, CONFIRMED_CALLS_KEY,
 };
 pub use dto::{
-    Answer, ChoiceAnswer, ChoiceQuestion, JsonMap, NoulAnswer, NoulCriteria, NoulQuestion,
-    Question, ScoreAnswer, ScoreQuestion, SystemOneRequest, SystemOneRequestBuilder,
-    SystemOneResult, Usage,
+    Answer, BoxAnswer, BoxBounds, BoxQuestion, ChoiceAnswer, ChoiceQuestion, ImageAsset, JsonMap,
+    NoulAnswer, NoulCriteria, NoulQuestion, Question, ScoreAnswer, ScoreQuestion, SystemOneRequest,
+    SystemOneRequestBuilder, SystemOneResult, Usage,
 };
 pub use execution::{Decision, JevExecution, Mode, Observer, Options, Record, Status};
 pub use guardrail::{Hazard, JevGuardrail, Outcome, Verdict};

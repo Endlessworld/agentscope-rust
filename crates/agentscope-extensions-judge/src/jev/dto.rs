@@ -13,8 +13,11 @@
 
 use std::collections::BTreeMap;
 
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::error::JevError;
 
 /// JSON object map for arbitrary rubric / instruction payloads (Java `Map<String, Object>`).
 pub type JsonMap = serde_json::Map<String, Value>;
@@ -130,10 +133,25 @@ impl ScoreQuestion {
     }
 }
 
+/// Locates one target in an image attached to a System One request (Jev 1.14).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxQuestion {
+    /// Free-form instructions (Java `Object`).
+    pub instructions: Option<Value>,
+}
+
+impl BoxQuestion {
+    /// Creates a box question.
+    pub fn new(instructions: impl Into<Value>) -> Self {
+        Self {
+            instructions: Some(instructions.into()),
+        }
+    }
+}
+
 /// A typed question sent to a TypeSafe System One model.
 ///
-/// Questions are intentionally closed-world: the caller declares the legal options or levels and
-/// the model returns a probability distribution over them.
+/// Ask for a yes/no probability, a choice, a score, or a bounding box in an image.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Question {
@@ -143,6 +161,8 @@ pub enum Question {
     Choice(ChoiceQuestion),
     /// Ordered rubric question.
     Score(ScoreQuestion),
+    /// Bounding-box question (Jev 1.14); requires at least one attached image.
+    Box(BoxQuestion),
 }
 
 impl Question {
@@ -152,6 +172,7 @@ impl Question {
             Question::Noul(_) => "noul",
             Question::Choice(_) => "choice",
             Question::Score(_) => "score",
+            Question::Box(_) => "box",
         }
     }
 }
@@ -187,6 +208,33 @@ pub struct ScoreAnswer {
     pub confidence: Option<f64>,
 }
 
+/// Edges measured from the top-left corner as fractions of image height and width
+/// (Java `BoxAnswer.Box`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxBounds {
+    /// Fraction of the image height.
+    pub top: Option<f64>,
+    /// Fraction of the image height.
+    pub bottom: Option<f64>,
+    /// Fraction of the image width.
+    pub left: Option<f64>,
+    /// Fraction of the image width.
+    pub right: Option<f64>,
+}
+
+/// A predicted bounding box and confidence (Jev 1.14).
+///
+/// A box alone does not establish target presence. Pair it with a [`NoulQuestion`] when the
+/// target might be absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxAnswer {
+    /// The predicted box (Java `BoxAnswer.box`).
+    #[serde(rename = "box")]
+    pub box_: Option<BoxBounds>,
+    /// Model confidence in `[0, 1]`.
+    pub confidence: Option<f64>,
+}
+
 /// A typed answer returned for a corresponding [`Question`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -197,6 +245,8 @@ pub enum Answer {
     Choice(ChoiceAnswer),
     /// Ordered rubric answer.
     Score(ScoreAnswer),
+    /// Bounding-box answer.
+    Box(BoxAnswer),
 }
 
 impl Answer {
@@ -206,6 +256,7 @@ impl Answer {
             Answer::Noul(_) => "noul",
             Answer::Choice(_) => "choice",
             Answer::Score(_) => "score",
+            Answer::Box(_) => "box",
         }
     }
 }
@@ -241,6 +292,161 @@ impl Usage {
     }
 }
 
+/// An inline PNG or JPEG image (`io.agentscope.extensions.judge.jev.ImageAsset`).
+///
+/// Use [`ImageAsset::from_bytes`] for raw file contents.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageAsset {
+    format: String,
+    data_base64: String,
+}
+
+impl ImageAsset {
+    /// Validates the format and the padded Base64 payload (Java `ImageAsset(format, dataBase64)`).
+    ///
+    /// `format` must be lowercase `png`, `jpg` or `jpeg`; `data_base64` must be standard Base64
+    /// without a data URI prefix.
+    pub fn new(
+        format: impl Into<String>,
+        data_base64: impl Into<String>,
+    ) -> Result<Self, JevError> {
+        let format = format.into();
+        if format != "png" && format != "jpg" && format != "jpeg" {
+            return Err(JevError::invalid("image format must be png, jpg or jpeg"));
+        }
+        let data_base64 = data_base64.into();
+        if !is_padded_base64(&data_base64) {
+            return Err(JevError::invalid(
+                "expected padded Base64 image data without a data URI prefix",
+            ));
+        }
+        Ok(Self {
+            format,
+            data_base64,
+        })
+    }
+
+    /// Encodes raw file contents once for reuse across requests or retries.
+    pub fn from_bytes(format: impl Into<String>, bytes: &[u8]) -> Result<Self, JevError> {
+        Self::new(format, encode_base64(bytes))
+    }
+
+    /// The lowercase image format (`png`, `jpg` or `jpeg`).
+    pub fn format(&self) -> &str {
+        &self.format
+    }
+
+    /// The standard Base64 payload without a data URI prefix.
+    pub fn data_base64(&self) -> &str {
+        &self.data_base64
+    }
+}
+
+impl std::fmt::Debug for ImageAsset {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImageAsset")
+            .field("format", &self.format)
+            .field("data_base64", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Display for ImageAsset {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "ImageAsset[format={}, dataBase64=<redacted>]",
+            self.format
+        )
+    }
+}
+
+impl Serialize for ImageAsset {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("ImageAsset", 3)?;
+        state.serialize_field("type", "image")?;
+        state.serialize_field("format", &self.format)?;
+        state.serialize_field("data_base64", &self.data_base64)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ImageAsset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            r#type: Option<String>,
+            #[serde(default)]
+            format: Option<String>,
+            #[serde(default)]
+            data_base64: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if let Some(kind) = wire.r#type.as_deref() {
+            if kind != "image" {
+                return Err(serde::de::Error::custom(
+                    "image asset type must be \"image\"",
+                ));
+            }
+        }
+        // Missing or `null` fields surface the same constructor messages as Java.
+        Self::new(
+            wire.format.unwrap_or_default(),
+            wire.data_base64.unwrap_or_default(),
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Standard padded Base64 matching Java's `[A-Za-z0-9+/]++={0,2}` plus length % 4 == 0.
+fn is_padded_base64(data: &str) -> bool {
+    if data.is_empty() || data.len() % 4 != 0 {
+        return false;
+    }
+    let bytes = data.as_bytes();
+    let padding = bytes.iter().rev().take_while(|byte| **byte == b'=').count();
+    if padding > 2 {
+        return false;
+    }
+    bytes[..bytes.len() - padding]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes bytes as standard padded Base64 (`Base64.getEncoder().encodeToString`).
+fn encode_base64(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(BASE64_ALPHABET[(first >> 2) as usize] as char);
+        encoded.push(BASE64_ALPHABET[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            encoded.push(BASE64_ALPHABET[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(BASE64_ALPHABET[(third & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
 /// A System One request.
 ///
 /// The model may be omitted; the client then applies its configured default model.
@@ -253,19 +459,37 @@ pub struct SystemOneRequest {
     pub model: Option<String>,
     /// Questions keyed by question id.
     pub questions: BTreeMap<String, Question>,
+    /// Inline images keyed by reference (Java `@JsonInclude(NON_EMPTY)` `assets`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_assets",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub assets: BTreeMap<String, ImageAsset>,
 }
 
 impl SystemOneRequest {
-    /// Creates a request.
+    /// Creates a request without images.
     pub fn new(
         state: Option<Value>,
         model: Option<String>,
         questions: BTreeMap<String, Question>,
     ) -> Self {
+        Self::new_with_assets(state, model, questions, BTreeMap::new())
+    }
+
+    /// Creates a request with inline images keyed by reference.
+    pub fn new_with_assets(
+        state: Option<Value>,
+        model: Option<String>,
+        questions: BTreeMap<String, Question>,
+        assets: BTreeMap<String, ImageAsset>,
+    ) -> Self {
         Self {
             state,
             model,
             questions,
+            assets,
         }
     }
 
@@ -275,12 +499,21 @@ impl SystemOneRequest {
     }
 }
 
+/// Accepts a missing or `null` `assets` object as empty, like Java's compact constructor.
+fn deserialize_assets<'de, D>(deserializer: D) -> Result<BTreeMap<String, ImageAsset>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<BTreeMap<String, ImageAsset>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Incremental builder for [`SystemOneRequest`], mirroring Java's `SystemOneRequest.Builder`.
 #[derive(Debug, Default)]
 pub struct SystemOneRequestBuilder {
     state: Option<Value>,
     model: Option<String>,
     questions: BTreeMap<String, Question>,
+    assets: BTreeMap<String, ImageAsset>,
 }
 
 impl SystemOneRequestBuilder {
@@ -308,9 +541,17 @@ impl SystemOneRequestBuilder {
         self
     }
 
+    /// Attaches an image and opts this request into experimental vision support.
+    ///
+    /// Reference the image from the state, instructions or criteria.
+    pub fn asset(mut self, reference: impl Into<String>, image: ImageAsset) -> Self {
+        self.assets.insert(reference.into(), image);
+        self
+    }
+
     /// Builds the request.
     pub fn build(self) -> SystemOneRequest {
-        SystemOneRequest::new(self.state, self.model, self.questions)
+        SystemOneRequest::new_with_assets(self.state, self.model, self.questions, self.assets)
     }
 }
 
@@ -526,5 +767,236 @@ mod tests {
 
         // Jackson fails to bind `null` onto a primitive long, and so does the port.
         assert!(serde_json::from_value::<Usage>(json!({ "input_tokens": null })).is_err());
+    }
+
+    #[test]
+    fn image_asset_validates_format_and_padded_base64() {
+        for format in ["gif", "PNG", "jpg ", ""] {
+            let error = ImageAsset::new(format, "YQ==").unwrap_err();
+            assert!(error.is_invalid_argument());
+            assert_eq!(error.message(), "image format must be png, jpg or jpeg");
+        }
+        for data in [
+            "",
+            "YQ",
+            "YQ =",
+            "Y===",
+            "data:image/png;base64,YQ==",
+            "YQ==\n",
+        ] {
+            let error = ImageAsset::new("png", data).unwrap_err();
+            assert!(error.is_invalid_argument());
+            assert_eq!(
+                error.message(),
+                "expected padded Base64 image data without a data URI prefix"
+            );
+        }
+        for (format, data) in [("png", "YQ=="), ("jpg", "/9j/"), ("jpeg", "iVBORw==")] {
+            let image = ImageAsset::new(format, data).unwrap();
+            assert_eq!(image.format(), format);
+            assert_eq!(image.data_base64(), data);
+        }
+    }
+
+    #[test]
+    fn image_asset_from_bytes_encodes_standard_base64() {
+        let png = ImageAsset::from_bytes("png", &[0x89, 0x50, 0x4e, 0x47]).unwrap();
+        assert_eq!(png.data_base64(), "iVBORw==");
+        assert_eq!(
+            ImageAsset::from_bytes("jpg", b"a").unwrap().data_base64(),
+            "YQ=="
+        );
+        assert_eq!(
+            ImageAsset::from_bytes("jpg", b"hi").unwrap().data_base64(),
+            "aGk="
+        );
+        assert_eq!(
+            ImageAsset::from_bytes("jpeg", b"abc")
+                .unwrap()
+                .data_base64(),
+            "YWJj"
+        );
+        assert!(ImageAsset::from_bytes("gif", b"a").is_err());
+    }
+
+    #[test]
+    fn image_asset_serializes_as_a_tagged_image_and_redacts_debug() {
+        let image = ImageAsset::from_bytes("png", &[0x89, 0x50, 0x4e, 0x47]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&image).unwrap(),
+            json!({
+                "type": "image",
+                "format": "png",
+                "data_base64": "iVBORw=="
+            })
+        );
+        let copied: ImageAsset = serde_json::from_value(json!({
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBORw=="
+        }))
+        .unwrap();
+        assert_eq!(copied, image);
+
+        assert!(!format!("{image:?}").contains("iVBORw=="));
+        assert!(!format!("{image}").contains("iVBORw=="));
+
+        // Invalid payloads are rejected on deserialization too, with Java's messages.
+        let error = serde_json::from_value::<ImageAsset>(json!({
+            "format": "gif",
+            "data_base64": "YQ=="
+        }))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("image format must be png, jpg or jpeg"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn image_asset_rejects_a_non_image_type_tag() {
+        let error = serde_json::from_value::<ImageAsset>(json!({
+            "type": "text",
+            "format": "png",
+            "data_base64": "iVBORw=="
+        }))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("image asset type must be \"image\""),
+            "{error}"
+        );
+
+        // A missing type keeps the previous behaviour: only format and payload are checked.
+        let without_type: ImageAsset = serde_json::from_value(json!({
+            "format": "png",
+            "data_base64": "iVBORw=="
+        }))
+        .unwrap();
+        assert_eq!(without_type, ImageAsset::new("png", "iVBORw==").unwrap());
+    }
+
+    #[test]
+    fn request_with_images_and_a_box_question_round_trips() {
+        let request = SystemOneRequest::builder()
+            .model("jev-1.14.0")
+            .state(json!({ "screen": "screen-1" }))
+            .asset(
+                "screen-1",
+                ImageAsset::from_bytes("png", &[0x89, 0x50, 0x4e, 0x47]).unwrap(),
+            )
+            .asset("icon-2", ImageAsset::new("jpeg", "/9j/").unwrap())
+            .question(
+                "visible",
+                Question::Noul(NoulQuestion::new("Does the screen show icon-2?", None)),
+            )
+            .question(
+                "location",
+                Question::Box(BoxQuestion::new("Locate icon-2 in the screen")),
+            )
+            .build();
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["model"], json!("jev-1.14.0"));
+        assert_eq!(json["state"]["screen"], json!("screen-1"));
+        assert_eq!(json["assets"]["screen-1"]["type"], json!("image"));
+        assert_eq!(json["assets"]["screen-1"]["format"], json!("png"));
+        assert_eq!(json["assets"]["screen-1"]["data_base64"], json!("iVBORw=="));
+        assert_eq!(json["assets"]["icon-2"]["format"], json!("jpeg"));
+        assert_eq!(json["assets"]["icon-2"]["data_base64"], json!("/9j/"));
+        assert_eq!(json["questions"]["location"]["type"], json!("box"));
+        assert_eq!(
+            json["questions"]["location"]["instructions"],
+            json!("Locate icon-2 in the screen")
+        );
+
+        let copied: SystemOneRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(request, copied);
+    }
+
+    #[test]
+    fn request_without_images_keeps_the_text_only_body() {
+        let request = all_types_request();
+        let json = serde_json::to_value(&request).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("assets"));
+        assert_eq!(
+            json,
+            json!({
+                "state": { "message": "My payouts are failing" },
+                "model": "jev-latest",
+                "questions": {
+                    "urgent": {
+                        "type": "noul",
+                        "instructions": "Does this message express urgency?",
+                        "criteria": { "true": "Time sensitive", "false": "No urgency" }
+                    },
+                    "team": {
+                        "type": "choice",
+                        "instructions": "Which team should handle this?",
+                        "criteria": { "billing": "Payments", "technical": "Bugs" }
+                    },
+                    "frustration": {
+                        "type": "score",
+                        "instructions": "How frustrated is the customer?",
+                        "criteria": ["Calm", "Frustrated", "Very angry"]
+                    }
+                }
+            })
+        );
+
+        // Absent or `null` `assets` deserializes as no images, like Java's compact constructor.
+        let mut body = json;
+        body.as_object_mut()
+            .unwrap()
+            .insert("assets".to_string(), Value::Null);
+        let parsed: SystemOneRequest = serde_json::from_value(body).unwrap();
+        assert!(parsed.assets.is_empty());
+        assert_eq!(parsed, request);
+    }
+
+    #[test]
+    fn deserializes_and_serializes_box_answers() {
+        let json = json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "visible": { "type": "noul", "noul": 0.99 },
+                "location": {
+                    "type": "box",
+                    "confidence": 0.9,
+                    "box": { "top": 0, "bottom": 0.4, "left": 0.5, "right": 1 }
+                }
+            },
+            "usage": { "input_tokens": 120, "output_tokens": 10 }
+        });
+        let result: SystemOneResult = serde_json::from_value(json).unwrap();
+        let answers = result.answers.as_ref().unwrap();
+        assert_eq!(
+            answers["visible"],
+            Answer::Noul(NoulAnswer { noul: Some(0.99) })
+        );
+        assert_eq!(
+            answers["location"],
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    top: Some(0.0),
+                    bottom: Some(0.4),
+                    left: Some(0.5),
+                    right: Some(1.0),
+                }),
+                confidence: Some(0.9),
+            })
+        );
+        assert_eq!(answers["location"].type_name(), "box");
+        let serialized = serde_json::to_value(&answers["location"]).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "type": "box",
+                "confidence": 0.9,
+                "box": { "top": 0.0, "bottom": 0.4, "left": 0.5, "right": 1.0 }
+            })
+        );
     }
 }

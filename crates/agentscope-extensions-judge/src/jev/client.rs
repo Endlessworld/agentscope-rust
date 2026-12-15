@@ -138,6 +138,7 @@ impl JevClient {
             state: request.state.clone(),
             model: Some(effective_model),
             questions: request.questions.clone(),
+            assets: request.assets.clone(),
         }
     }
 
@@ -146,9 +147,12 @@ impl JevClient {
         let body = serde_json::to_string(payload).map_err(|error| {
             JevError::protocol(format!("Failed to serialize System One request: {error}"))
         })?;
-        let http_request = JudgeHttpRequest::post_json(self.system_one_url(), body)
+        let mut http_request = JudgeHttpRequest::post_json(self.system_one_url(), body)
             .with_header("Authorization", format!("Bearer {}", self.api_key))
             .with_header("Accept", "application/json");
+        if !payload.assets.is_empty() {
+            http_request = http_request.with_header("TypeSafe-Danger-Zone-Images", "true");
+        }
 
         let response =
             match tokio::time::timeout(self.timeout, self.transport.execute(http_request)).await {
@@ -362,8 +366,8 @@ mod tests {
     use crate::http::testing::{HangingTransport, ScriptedTransport};
     use crate::http::JudgeTransportError;
     use crate::jev::dto::{
-        Answer, ChoiceAnswer, ChoiceQuestion, JsonMap, NoulAnswer, NoulCriteria, NoulQuestion,
-        Question, Usage,
+        Answer, BoxAnswer, BoxBounds, BoxQuestion, ChoiceAnswer, ChoiceQuestion, ImageAsset,
+        JsonMap, NoulAnswer, NoulCriteria, NoulQuestion, Question, Usage,
     };
     use crate::jev::validate_response;
 
@@ -652,6 +656,105 @@ mod tests {
         );
         assert!(!error.is_retryable());
         assert_eq!(transport.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn sends_inline_images_and_reads_mixed_answers() {
+        let image = ImageAsset::from_bytes("png", &[0x89, 0x50, 0x4e, 0x47]).unwrap();
+        let request = SystemOneRequest::builder()
+            .model("jev-1.14.0")
+            .state(serde_json::json!({ "screen": "screen-1" }))
+            .asset("screen-1", image.clone())
+            .asset("icon-2", ImageAsset::new("jpeg", "/9j/").unwrap())
+            .question(
+                "visible",
+                Question::Noul(NoulQuestion::new("Does the screen show icon-2?", None)),
+            )
+            .question(
+                "location",
+                Question::Box(BoxQuestion::new("Locate icon-2 in the screen")),
+            )
+            .build();
+        let body = serde_json::json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "visible": { "type": "noul", "noul": 0.99 },
+                "location": {
+                    "type": "box",
+                    "confidence": 0.9,
+                    "box": { "top": 0, "bottom": 0.4, "left": 0.5, "right": 1 }
+                }
+            },
+            "usage": { "input_tokens": 120, "output_tokens": 10 }
+        })
+        .to_string();
+        let transport = transport_with(vec![Ok(JudgeHttpResponse::new(200, body))]);
+        let result = client(transport.clone())
+            .system_one(&request)
+            .await
+            .unwrap();
+
+        let sent = transport.last_request();
+        assert_eq!(sent.header("TypeSafe-Danger-Zone-Images"), Some("true"));
+        let body: serde_json::Value = serde_json::from_str(&sent.body).unwrap();
+        assert_eq!(body["model"], "jev-1.14.0");
+        assert_eq!(body["state"]["screen"], "screen-1");
+        assert_eq!(body["assets"]["screen-1"]["type"], "image");
+        assert_eq!(body["assets"]["screen-1"]["format"], "png");
+        assert_eq!(body["assets"]["screen-1"]["data_base64"], "iVBORw==");
+        assert_eq!(body["assets"]["icon-2"]["data_base64"], "/9j/");
+        assert_eq!(body["questions"]["location"]["type"], "box");
+        let round_tripped: SystemOneRequest = serde_json::from_str(&sent.body).unwrap();
+        assert_eq!(round_tripped, request);
+        assert!(!format!("{request:?}").contains("iVBORw=="));
+        assert!(!format!("{image:?}").contains("iVBORw=="));
+
+        let answers = result.answers.as_ref().unwrap();
+        assert_eq!(
+            answers["visible"],
+            Answer::Noul(NoulAnswer { noul: Some(0.99) })
+        );
+        assert_eq!(
+            answers["location"],
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    top: Some(0.0),
+                    bottom: Some(0.4),
+                    left: Some(0.5),
+                    right: Some(1.0),
+                }),
+                confidence: Some(0.9),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_the_danger_zone_header_only_when_images_are_attached() {
+        let transport = transport_with(vec![
+            Ok(JudgeHttpResponse::new(200, success_body())),
+            Ok(JudgeHttpResponse::new(200, success_body())),
+        ]);
+        let with_image = SystemOneRequest::builder()
+            .state(serde_json::json!("image-1"))
+            .asset("image-1", ImageAsset::new("jpg", "/9j/").unwrap())
+            .questions(request().questions)
+            .build();
+        let client = client(transport.clone());
+        client.system_one(&with_image).await.unwrap();
+        client.system_one(&request()).await.unwrap();
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].header("TypeSafe-Danger-Zone-Images"),
+            Some("true")
+        );
+        let first: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(first["model"], "jev-latest");
+        assert_eq!(first["assets"]["image-1"]["format"], "jpg");
+        assert_eq!(requests[1].header("TypeSafe-Danger-Zone-Images"), None);
+        let second: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert!(second.get("assets").is_none());
     }
 
     #[test]

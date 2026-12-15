@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use crate::error::JevError;
 use crate::jev::dto::{
-    Answer, ChoiceAnswer, ChoiceQuestion, NoulAnswer, NoulQuestion, Question, ScoreAnswer,
-    ScoreQuestion, SystemOneRequest, SystemOneResult,
+    Answer, BoxAnswer, BoxQuestion, ChoiceAnswer, ChoiceQuestion, NoulAnswer, NoulQuestion,
+    Question, ScoreAnswer, ScoreQuestion, SystemOneRequest, SystemOneResult,
 };
 use crate::jev::probability::sum_within_tolerance;
 
@@ -36,6 +36,13 @@ fn is_null(value: &Option<Value>) -> bool {
 /// Also exposed as the entry point for injected offline/online evaluation backends
 /// (`JevClient.validateEvaluationRequest`).
 pub fn validate_request(request: &SystemOneRequest) -> Result<(), JevError> {
+    if request
+        .assets
+        .keys()
+        .any(|reference| reference.trim().is_empty())
+    {
+        return Err(JevError::invalid("image references must not be blank"));
+    }
     if is_null(&request.state) {
         return Err(JevError::invalid("state must not be null"));
     }
@@ -47,6 +54,11 @@ pub fn validate_request(request: &SystemOneRequest) -> Result<(), JevError> {
             return Err(JevError::invalid("question ids must not be blank"));
         }
         validate_question(id, Some(question))?;
+        if matches!(question, Question::Box(_)) && request.assets.is_empty() {
+            return Err(JevError::invalid(format!(
+                "box question '{id}' requires an image"
+            )));
+        }
     }
     Ok(())
 }
@@ -65,7 +77,12 @@ pub fn validate_question(id: &str, question: Option<&Question>) -> Result<(), Je
         Question::Noul(noul) => validate_noul_question(id, noul),
         Question::Choice(choice) => validate_choice_question(id, choice),
         Question::Score(score) => validate_score_question(id, score),
+        Question::Box(box_question) => validate_box_question(id, box_question),
     }
+}
+
+fn validate_box_question(id: &str, question: &BoxQuestion) -> Result<(), JevError> {
+    require_instructions(id, &question.instructions)
 }
 
 fn require_instructions(id: &str, instructions: &Option<Value>) -> Result<(), JevError> {
@@ -186,6 +203,7 @@ pub fn validate_answer(
         (Question::Noul(_), Answer::Noul(_))
             | (Question::Choice(_), Answer::Choice(_))
             | (Question::Score(_), Answer::Score(_))
+            | (Question::Box(_), Answer::Box(_))
     );
     if !matched {
         return Err(JevError::protocol(format!(
@@ -199,6 +217,7 @@ pub fn validate_answer(
             validate_choice_answer(id, choice, answer)
         }
         (Question::Score(score), Answer::Score(answer)) => validate_score_answer(id, score, answer),
+        (Question::Box(_), Answer::Box(answer)) => validate_box_answer(id, answer),
         _ => unreachable!("type mismatch was rejected above"),
     }
 }
@@ -281,6 +300,26 @@ fn validate_score_answer(
     require_confidence(id, answer.confidence)
 }
 
+/// Validates a bounding-box answer (`JevClient.validateBoxAnswer`).
+fn validate_box_answer(id: &str, answer: &BoxAnswer) -> Result<(), JevError> {
+    let valid = answer.box_.as_ref().is_some_and(|bounds| {
+        valid_span(bounds.top, bounds.bottom) && valid_span(bounds.left, bounds.right)
+    });
+    if !valid {
+        return Err(JevError::protocol(format!(
+            "System One answer for question '{id}' contains an invalid box"
+        )));
+    }
+    require_confidence(id, answer.confidence)
+}
+
+fn valid_span(start: Option<f64>, end: Option<f64>) -> bool {
+    match (start, end) {
+        (Some(start), Some(end)) => 0.0 <= start && start < end && end <= 1.0,
+        _ => false,
+    }
+}
+
 /// The level keys `"0".."n-1"` a score answer must cover.
 pub fn level_keys(levels: usize) -> BTreeSet<String> {
     (0..levels).map(|index| index.to_string()).collect()
@@ -338,7 +377,7 @@ pub fn require_confidence(id: &str, confidence: Option<f64>) -> Result<(), JevEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jev::dto::{JsonMap, Usage};
+    use crate::jev::dto::{BoxBounds, ImageAsset, JsonMap, Usage};
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -824,5 +863,167 @@ mod tests {
             assert!(error.message().contains("invalid probability"), "{error}");
         }
         require_probability("q", Some(0.5)).unwrap();
+    }
+
+    fn box_request() -> SystemOneRequest {
+        SystemOneRequest::builder()
+            .state("img-1")
+            .asset("img-1", ImageAsset::new("jpg", "/9j/").unwrap())
+            .question("loc", Question::Box(BoxQuestion::new("Locate the mug")))
+            .build()
+    }
+
+    #[test]
+    fn box_questions_require_instructions_and_an_attached_image() {
+        let missing_instructions = SystemOneRequest::builder()
+            .state("img-1")
+            .asset("img-1", ImageAsset::new("jpg", "/9j/").unwrap())
+            .question("loc", Question::Box(BoxQuestion { instructions: None }))
+            .build();
+        let error = validate_request(&missing_instructions).unwrap_err();
+        assert!(error.is_invalid_argument());
+        assert_eq!(
+            error.message(),
+            "question 'loc' instructions must not be null"
+        );
+
+        let without_image = SystemOneRequest::builder()
+            .state("img-1")
+            .question("loc", Question::Box(BoxQuestion::new("Locate the mug")))
+            .build();
+        let error = validate_request(&without_image).unwrap_err();
+        assert!(error.is_invalid_argument());
+        assert_eq!(error.message(), "box question 'loc' requires an image");
+
+        let blank_reference = SystemOneRequest::builder()
+            .state("img-1")
+            .asset(" ", ImageAsset::new("jpg", "/9j/").unwrap())
+            .question("loc", Question::Box(BoxQuestion::new("Locate the mug")))
+            .build();
+        let error = validate_request(&blank_reference).unwrap_err();
+        assert!(error.is_invalid_argument());
+        assert_eq!(error.message(), "image references must not be blank");
+
+        validate_request(&box_request()).unwrap();
+    }
+
+    #[test]
+    fn accepts_a_valid_box_answer_and_mixed_answers() {
+        let request = SystemOneRequest::builder()
+            .state("img-1")
+            .asset("img-1", ImageAsset::new("jpg", "/9j/").unwrap())
+            .question(
+                "visible",
+                Question::Noul(NoulQuestion::new("Does the screen show icon-2?", None)),
+            )
+            .question("loc", Question::Box(BoxQuestion::new("Locate the mug")))
+            .build();
+        let result: SystemOneResult = serde_json::from_value(json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "visible": { "type": "noul", "noul": 0.99 },
+                "loc": {
+                    "type": "box",
+                    "confidence": 0.9,
+                    "box": { "top": 0, "bottom": 0.4, "left": 0.5, "right": 1 }
+                }
+            },
+            "usage": { "input_tokens": 120, "output_tokens": 10 }
+        }))
+        .unwrap();
+        validate_result(&request, &result).unwrap();
+        validate_response(&request, &result).unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_inverted_or_out_of_range_boxes_and_wrong_answer_types() {
+        let request = box_request();
+        let valid = BoxBounds {
+            top: Some(0.1),
+            bottom: Some(0.5),
+            left: Some(0.1),
+            right: Some(0.4),
+        };
+        let invalid_answers = [
+            Answer::Noul(NoulAnswer { noul: Some(0.9) }),
+            Answer::Box(BoxAnswer {
+                box_: None,
+                confidence: Some(1.0),
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(valid.clone()),
+                confidence: None,
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(valid.clone()),
+                confidence: Some(1.1),
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    top: None,
+                    ..valid.clone()
+                }),
+                confidence: Some(0.9),
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    bottom: Some(0.1),
+                    ..valid.clone()
+                }),
+                confidence: Some(0.9),
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    left: Some(0.7),
+                    right: Some(0.4),
+                    ..valid.clone()
+                }),
+                confidence: Some(0.9),
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    top: Some(-0.1),
+                    ..valid.clone()
+                }),
+                confidence: Some(0.9),
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    right: Some(1.2),
+                    ..valid.clone()
+                }),
+                confidence: Some(0.9),
+            }),
+            Answer::Box(BoxAnswer {
+                box_: Some(BoxBounds {
+                    bottom: Some(f64::NAN),
+                    ..valid.clone()
+                }),
+                confidence: Some(0.9),
+            }),
+        ];
+        for answer in invalid_answers {
+            let result = SystemOneResult {
+                model: Some("jev-1.14.0".to_string()),
+                answers: Some(BTreeMap::from([("loc".to_string(), answer.clone())])),
+                usage: Some(Usage::new(1, 1)),
+            };
+            // A valid box with an invalid confidence fails the confidence check, not the box one.
+            let valid_box = matches!(
+                &answer,
+                Answer::Box(b) if b.box_.as_ref().is_some_and(|bounds| {
+                    valid_span(bounds.top, bounds.bottom) && valid_span(bounds.left, bounds.right)
+                })
+            );
+            let error = validate_response(&request, &result).unwrap_err();
+            let expected = if matches!(answer, Answer::Noul(_)) {
+                "System One answer for question 'loc' must have type box"
+            } else if valid_box {
+                "System One answer for question 'loc' contains invalid confidence"
+            } else {
+                "System One answer for question 'loc' contains an invalid box"
+            };
+            assert_eq!(error.message(), expected);
+        }
     }
 }
