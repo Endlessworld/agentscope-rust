@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 agentscope-core = { workspace = true }
+agentscope-macros = { workspace = true }
 agentscope-extensions-model = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true

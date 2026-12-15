@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use crate::error::Result;
 use crate::message::{JsonMap, Msg, ToolResultBlock, ToolUseBlock};
 use crate::model::ToolSchema;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use super::emitter::ToolEmitter;
@@ -277,8 +279,24 @@ pub struct FunctionTool {
     concurrency_safe: bool,
     /// Framework capability mark (see [`Tool::is_system`]).
     system: bool,
-    handler: Box<dyn Fn(JsonMap, ToolExecutionContext) -> Result<ToolResultBlock> + Send + Sync>,
+    handler: FunctionHandler,
     rebind: Option<Box<dyn Fn(&super::toolkit::Toolkit) -> Arc<dyn Tool> + Send + Sync>>,
+}
+
+/// Handler for an async [`FunctionTool`] (see [`FunctionTool::new_async`]).
+pub type AsyncFunctionHandler = Box<
+    dyn Fn(
+            JsonMap,
+            ToolExecutionContext,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolResultBlock>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// The synchronous or asynchronous handler a [`FunctionTool`] runs.
+enum FunctionHandler {
+    Sync(Box<dyn Fn(JsonMap, ToolExecutionContext) -> Result<ToolResultBlock> + Send + Sync>),
+    Async(AsyncFunctionHandler),
 }
 
 impl FunctionTool {
@@ -290,6 +308,35 @@ impl FunctionTool {
         handler: Box<
             dyn Fn(JsonMap, ToolExecutionContext) -> Result<ToolResultBlock> + Send + Sync,
         >,
+    ) -> Self {
+        Self::with_handler(
+            name,
+            description,
+            parameters,
+            FunctionHandler::Sync(handler),
+        )
+    }
+
+    /// Creates a function tool whose handler returns a boxed future.
+    pub fn new_async(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        handler: AsyncFunctionHandler,
+    ) -> Self {
+        Self::with_handler(
+            name,
+            description,
+            parameters,
+            FunctionHandler::Async(handler),
+        )
+    }
+
+    fn with_handler(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        handler: FunctionHandler,
     ) -> Self {
         Self {
             name: name.into(),
@@ -402,7 +449,10 @@ impl Tool for FunctionTool {
         self.parameters.clone()
     }
     async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
-        (self.handler)(args, ctx)
+        match &self.handler {
+            FunctionHandler::Sync(handler) => handler(args, ctx),
+            FunctionHandler::Async(handler) => handler(args, ctx).await,
+        }
     }
     fn rebind_toolkit(&self, toolkit: &super::toolkit::Toolkit) -> Option<Arc<dyn Tool>> {
         self.rebind.as_ref().map(|f| f(toolkit))

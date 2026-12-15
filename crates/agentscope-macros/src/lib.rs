@@ -43,8 +43,8 @@
 //! # 返回值
 //!
 //! 支持 `String` / `&str`（按成功结果返回文本）以及 `Result<String, E>`
-//! （`Err` 转成错误结果，模型可据此重试）。`FunctionTool` 的 handler 是同步闭包，
-//! 因此**不支持 `async fn`**（会在编译期报错）。
+//! （`Err` 转成错误结果，模型可据此重试）。`async fn` 生成的工具走
+//! `FunctionTool::new_async`：handler 返回装箱 future，由执行器 await，不阻塞线程。
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -270,14 +270,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let mut function = parse_macro_input!(item as ItemFn);
 
-    if function.sig.asyncness.is_some() {
-        return syn::Error::new(
-            function.sig.span(),
-            "`#[tool]` does not support `async fn`: the tool handler is a synchronous closure",
-        )
-        .to_compile_error()
-        .into();
-    }
+    let is_async = function.sig.asyncness.is_some();
     if !function.sig.generics.params.is_empty() {
         return syn::Error::new(
             function.sig.generics.span(),
@@ -421,6 +414,13 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         arguments.push(argument);
     }
 
+    // `async fn` 调用后要 `.await`；同步函数直接调用。
+    let call = if is_async {
+        quote!(#function_ident(#(#arguments),*).await)
+    } else {
+        quote!(#function_ident(#(#arguments),*))
+    };
+
     // 返回值：`String` / `&str` / `Result<String|&str, E>`。
     let body = match &function.sig.output {
         ReturnType::Default => {
@@ -435,7 +435,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
             if is_string(ty) || is_borrowed_str(ty) {
                 quote! {
                     ::std::result::Result::Ok(
-                        ::agentscope_core::tool::macros::text_result(#function_ident(#(#arguments),*)),
+                        ::agentscope_core::tool::macros::text_result(#call),
                     )
                 }
             } else if let Some(ok_type) = result_ok_type(ty) {
@@ -448,7 +448,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                     .into();
                 }
                 quote! {
-                    match #function_ident(#(#arguments),*) {
+                    match #call {
                         ::std::result::Result::Ok(value) => ::std::result::Result::Ok(
                             ::agentscope_core::tool::macros::text_result(value),
                         ),
@@ -490,11 +490,32 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         builders.extend(quote!(.concurrency_safe(false)));
     }
 
-    let expanded = quote! {
-        #function
-
-        #[allow(dead_code)]
-        #visibility fn #constructor_ident() -> ::agentscope_core::tool::FunctionTool {
+    let constructor = if is_async {
+        quote! {
+            ::agentscope_core::tool::FunctionTool::new_async(
+                #name,
+                #description,
+                ::agentscope_core::tool::macros::object_schema(::std::vec![#(#specs),*]),
+                ::std::boxed::Box::new(
+                    move |args: ::agentscope_core::message::JsonMap,
+                          _ctx: ::agentscope_core::tool::ToolExecutionContext|
+                          -> ::std::pin::Pin<::std::boxed::Box<
+                              dyn ::std::future::Future<
+                                  Output = ::agentscope_core::Result<
+                                      ::agentscope_core::message::ToolResultBlock,
+                                  >,
+                              > + ::std::marker::Send,
+                          >> {
+                        ::std::boxed::Box::pin(async move {
+                            #(#extracts)*
+                            #body
+                        })
+                    },
+                ),
+            )
+        }
+    } else {
+        quote! {
             ::agentscope_core::tool::FunctionTool::new(
                 #name,
                 #description,
@@ -508,7 +529,15 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                     },
                 ),
             )
-            #builders
+        }
+    };
+
+    let expanded = quote! {
+        #function
+
+        #[allow(dead_code)]
+        #visibility fn #constructor_ident() -> ::agentscope_core::tool::FunctionTool {
+            #constructor #builders
         }
     };
     expanded.into()

@@ -8,6 +8,10 @@ pub mod agent;
 pub mod filesystem;
 pub mod tool;
 
+/// `#[tool]` 属性宏：把普通（同步或 `async`）函数声明成 `FunctionTool`，生成的工具可直接
+/// 注册到 `Toolkit`（或经 `HarnessAgentBuilder::toolkit` 注入宿主工具集）。
+pub use agentscope_macros::tool;
+
 // The context compiler is written against the core error model; re-export it so the
 // `crate::Result` / `crate::Error` paths used across harness modules stay uniform.
 pub use agentscope_core::error::{Error, Result};

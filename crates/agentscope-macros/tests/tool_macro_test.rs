@@ -211,6 +211,69 @@ async fn result_functions_map_err_to_an_error_result() {
     );
 }
 
+/// 异步工具：`async fn` 生成的构造器走 `FunctionTool::new_async`。
+#[tool(description = "异步加一")]
+async fn bump(value: i64) -> String {
+    tokio::task::yield_now().await;
+    format!("{}", value + 1)
+}
+
+#[tool]
+async fn checked_divide(a: i64, b: i64) -> Result<String, String> {
+    tokio::task::yield_now().await;
+    if b == 0 {
+        Err("division by zero".to_string())
+    } else {
+        Ok(format!("{}", a / b))
+    }
+}
+
+#[tool]
+async fn shout_later(text: &str) -> String {
+    tokio::task::yield_now().await;
+    text.to_uppercase()
+}
+
+#[tokio::test]
+async fn async_functions_become_tools_that_await_their_handler() {
+    assert_eq!(bump_tool().description(), "异步加一");
+    assert_eq!(
+        bump_tool().schema().parameters["properties"]["value"]["type"],
+        json!("integer")
+    );
+    assert_eq!(call(&bump_tool(), json!({"value": 41})).await, "42");
+    assert_eq!(
+        call(&checked_divide_tool(), json!({"a": 8, "b": 2})).await,
+        "4"
+    );
+    assert_eq!(call(&shout_later_tool(), json!({"text": "hi"})).await, "HI");
+
+    let failure = checked_divide_tool()
+        .call(
+            args(json!({"a": 1, "b": 0})),
+            ToolExecutionContext::default(),
+        )
+        .await
+        .expect("Err is a tool error result");
+    assert_eq!(
+        failure.state,
+        agentscope_core::message::ToolResultState::Error
+    );
+    assert!(
+        text_of(&failure).contains("division by zero"),
+        "{failure:?}"
+    );
+
+    let missing = bump_tool()
+        .call(args(json!({})), ToolExecutionContext::default())
+        .await
+        .expect("a missing argument is a tool error, not a panic");
+    assert_eq!(
+        missing.state,
+        agentscope_core::message::ToolResultState::Error
+    );
+}
+
 fn text_of(result: &agentscope_core::message::ToolResultBlock) -> String {
     result
         .output
