@@ -461,9 +461,9 @@ impl PostgresAgentStateStore {
     /// `executeInWriteTransaction`, and a half-applied rewrite would leave the list and its
     /// `":_hash"` companion row out of sync forever.
     fn save_list_sync(&self, slot: &str, key: &str, values: &[Value]) -> PgResult<()> {
-        if values.is_empty() {
-            return Ok(());
-        }
+        // An empty list still flows through the shrink path below so that clearing a list
+        // deletes the stored items instead of being a silent no-op (full-replacement contract,
+        // mirrors Java #4425).
         let hash_key = format!("{key}{HASH_KEY_SUFFIX}");
         let current_hash = list_hash::compute_hash(values);
         let stored_hash = self.get_sync(slot, &hash_key, SINGLE_STATE_INDEX)?;
@@ -1516,13 +1516,18 @@ mod tests {
         );
     }
 
-    // Java: PostgresAgentStateStoreTest#saveListEmptyDoesNothing
+    // Java: PostgresAgentStateStoreTest#saveListEmptyDeletesExistingItemsAndPersistsClearedState
     #[tokio::test]
-    async fn save_list_empty_is_noop() {
+    async fn save_list_empty_clears_existing_items() {
         let c = client();
         let s = store(&c);
+        s.save_list(None, "s1", "items", &[json!(1), json!(2)])
+            .await;
+        assert_eq!(c.session_row_count(), 3);
         s.save_list(None, "s1", "items", &[]).await;
-        assert_eq!(c.session_row_count(), 0);
+        assert!(s.get_list(None, "s1", "items").await.is_empty());
+        // Only the cleared-list hash companion row remains.
+        assert_eq!(c.session_row_count(), 1);
     }
 
     // Java: PostgresAgentStateStore#executeInWriteTransaction (see also

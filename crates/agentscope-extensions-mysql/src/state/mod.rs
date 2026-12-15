@@ -656,12 +656,9 @@ impl AgentStateStore for MysqlAgentStateStore {
         if require_slot_id(user_id, session_id).is_err() {
             return;
         }
-        // Java: `if (values.isEmpty()) return;` (MysqlAgentStateStore.java:571-573).
-        // Without this guard an empty write reaches the backend with `from_index =
-        // list_len(...)`, which trims every existing item — silently wiping the list.
-        if values.is_empty() {
-            return;
-        }
+        // An empty list still flows through the shrink path below so that clearing a list
+        // deletes the stored items instead of being a silent no-op (full-replacement contract,
+        // mirrors Java #4425).
         let _ = self.save_list_impl(user_id, session_id, key, values);
     }
 
@@ -952,18 +949,14 @@ mod tests {
         assert_eq!(s.get_list(Some("u"), "sess", "msgs").await, vec![json!(9)]);
     }
 
-    // Java: MysqlAgentStateStore#saveList — `values.isEmpty()` returns early, so an
-    // empty write is a no-op rather than a clear.
+    // Full-replacement contract: an empty list clears the stored items (mirrors Java #4425).
     #[tokio::test]
-    async fn save_list_empty_is_a_no_op() {
+    async fn save_list_empty_clears_existing_items() {
         let s = store();
         s.save_list(Some("u"), "sess", "msgs", &[json!(1), json!(2)])
             .await;
         s.save_list(Some("u"), "sess", "msgs", &[]).await;
-        assert_eq!(
-            s.get_list(Some("u"), "sess", "msgs").await,
-            vec![json!(1), json!(2)]
-        );
+        assert!(s.get_list(Some("u"), "sess", "msgs").await.is_empty());
     }
 
     #[tokio::test]
