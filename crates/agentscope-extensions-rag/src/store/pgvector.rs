@@ -19,8 +19,12 @@
 //!   list per document, `$6::jsonb` for the payload.
 //! * Search orders by the pgvector distance operator (`<=>`, `<->`, `<#>`) exactly like
 //!   Java and converts the distance back into a similarity score.
-//! * `delete(docId)` deletes by the **`doc_id` column** (not the primary key), i.e. all
-//!   chunks of a document, and reports whether any row was removed.
+//! * `delete(id)` deletes one stored chunk by its primary key (`id` column); `deleteByDocId`
+//!   deletes by the **`doc_id` column**, i.e. all chunks of one source document. Both report
+//!   whether any row was removed (Java #3793).
+//! * `delete(id)` / `deleteByDocId(docId)` reject a blank id with `InvalidArgument`, matching
+//!   Java's `IllegalArgumentException("Document ID cannot be null or empty")` / `("Doc ID
+//!   cannot be null or empty")`.
 //!
 //! Deliberate differences:
 //!
@@ -544,7 +548,15 @@ pub fn search_sql(schema: &str, table: &str, distance_type: PgVectorDistanceType
 }
 
 /// Delete statement from Java `deleteDocumentFromPostgres` (by `doc_id`, not the primary key).
-pub fn delete_sql(schema: &str, table: &str) -> String {
+/// `DELETE` one stored chunk by its primary key (`id` column), mirroring Java
+/// `PgVectorStore#delete` / `deleteRowsFromPostgres(COL_ID, id)`.
+pub fn delete_by_id_sql(schema: &str, table: &str) -> String {
+    format!("DELETE FROM {schema}.{table} WHERE {COL_ID} = $1")
+}
+
+/// `DELETE` every chunk of one source document (`doc_id` column), mirroring Java
+/// `PgVectorStore#deleteByDocId` / `deleteRowsFromPostgres(COL_DOC_ID, docId)`.
+pub fn delete_by_doc_id_sql(schema: &str, table: &str) -> String {
     format!("DELETE FROM {schema}.{table} WHERE {COL_DOC_ID} = $1")
 }
 
@@ -1074,13 +1086,35 @@ impl VdbStore for PgVectorStore {
                 "Document ID cannot be null or empty".to_string(),
             ));
         }
+        self.delete_where(
+            delete_by_id_sql(self.config.schema(), self.config.table_name()),
+            id,
+        )
+        .await
+    }
+
+    async fn delete_by_doc_id(&self, doc_id: &str) -> Result<bool> {
+        if doc_id.trim().is_empty() {
+            return Err(RagError::InvalidArgument(
+                "Doc ID cannot be null or empty".to_string(),
+            ));
+        }
+        self.delete_where(
+            delete_by_doc_id_sql(self.config.schema(), self.config.table_name()),
+            doc_id,
+        )
+        .await
+    }
+}
+
+impl PgVectorStore {
+    /// Executes a `DELETE ... WHERE <column> = $1` statement and reports whether any row was
+    /// removed, mirroring Java `PgVectorStore#deleteRowsFromPostgres`.
+    async fn delete_where(&self, sql: String, value: &str) -> Result<bool> {
         self.ensure_open()?;
         let deleted = self
             .executor
-            .execute_update(
-                &delete_sql(self.config.schema(), self.config.table_name()),
-                vec![PgParam::Text(id.to_string())],
-            )
+            .execute_update(&sql, vec![PgParam::Text(value.to_string())])
             .await
             .map_err(|error| {
                 RagError::VectorStore(format!(
@@ -1390,7 +1424,11 @@ mod tests {
         assert!(upsert.contains("payload = EXCLUDED.payload"));
 
         assert_eq!(
-            delete_sql("public", "embeddings"),
+            delete_by_id_sql("public", "embeddings"),
+            "DELETE FROM public.embeddings WHERE id = $1"
+        );
+        assert_eq!(
+            delete_by_doc_id_sql("public", "embeddings"),
             "DELETE FROM public.embeddings WHERE doc_id = $1"
         );
     }
@@ -1639,18 +1677,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_targets_the_doc_id_column() {
+    async fn delete_targets_the_id_column_and_only_touches_one_chunk() {
         let executor = FakeExecutor::with_table_count(1);
-        executor.set_affected(2);
+        executor.set_affected(1);
         let store = PgVectorStore::new(config(), executor.clone());
-        assert!(store.delete("doc-1").await.unwrap());
+        assert!(store.delete("chunk-1").await.unwrap());
 
         let updates = executor.updates();
-        assert_eq!(updates[0].0, delete_sql("public", "embeddings"));
+        assert_eq!(updates[0].0, delete_by_id_sql("public", "embeddings"));
+        assert_eq!(updates[0].1, vec![PgParam::Text("chunk-1".into())]);
+
+        executor.set_affected(0);
+        assert!(!store.delete("chunk-2").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_targets_the_doc_id_column() {
+        let executor = FakeExecutor::with_table_count(1);
+        executor.set_affected(3);
+        let store = PgVectorStore::new(config(), executor.clone());
+        assert!(store.delete_by_doc_id("doc-1").await.unwrap());
+
+        let updates = executor.updates();
+        assert_eq!(updates[0].0, delete_by_doc_id_sql("public", "embeddings"));
         assert_eq!(updates[0].1, vec![PgParam::Text("doc-1".into())]);
 
         executor.set_affected(0);
-        assert!(!store.delete("doc-2").await.unwrap());
+        assert!(!store.delete_by_doc_id("doc-2").await.unwrap());
     }
 
     #[tokio::test]
@@ -1661,6 +1714,8 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Document ID cannot be null or empty"));
+        let error = store.delete_by_doc_id("  ").await.unwrap_err();
+        assert!(error.to_string().contains("Doc ID cannot be null or empty"));
         assert!(executor.updates().is_empty());
     }
 

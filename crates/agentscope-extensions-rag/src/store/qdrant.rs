@@ -17,6 +17,10 @@
 //!   `vector_name`, `score_threshold` is applied server-side exactly like Java.
 //! * `deleteAsync` → `POST /collections/{name}/points/delete?wait=true`, returning
 //!   `true` only when `result.status == "completed"` (Java's `UpdateStatus.Completed`).
+//! * `retrieveAsync` → `POST /collections/{name}/points` with `ids` (payload/vector
+//!   disabled); `countAsync` → `POST /collections/{name}/points/count` with `exact: true`.
+//!   `delete(id)` looks the point up first and `delete_by_doc_id` counts the `doc_id`
+//!   filter first, because Qdrant's delete only reports the operation status.
 //! * Payload keys are identical (`content`, `doc_id`, `chunk_id`, `payload`), so data written
 //!   by either implementation can be read by the other.
 //!
@@ -373,6 +377,35 @@ pub fn parse_delete_response(body: &str) -> bool {
         .and_then(Value::as_str)
         .map(|status| status.eq_ignore_ascii_case("completed"))
         .unwrap_or(false)
+}
+
+/// Extracts `result.count` from a Qdrant count response; malformed bodies count as zero.
+pub fn parse_count_response(body: &str) -> u64 {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return 0;
+    };
+    value
+        .get("result")
+        .and_then(|result| result.get("count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// Whether a Qdrant retrieve response listed at least one point.
+pub fn parse_retrieve_response(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value
+        .get("result")
+        .and_then(Value::as_array)
+        .map(|points| !points.is_empty())
+        .unwrap_or(false)
+}
+
+/// Payload filter matching the chunks of one source document (Java `matchKeyword`).
+fn doc_id_filter(doc_id: &str) -> Value {
+    json!({"must": [{"key": "doc_id", "match": {"value": doc_id}}]})
 }
 
 /// Converts [`DocumentMetadata`] into the Qdrant payload map used by Java.
@@ -793,12 +826,59 @@ impl VdbStore for QdrantStore {
             ));
         }
         self.ensure_open()?;
-        let id = validate_point_id(id)?;
+        // Qdrant point ids are UUIDs (see `add`); an id that is not a UUID cannot name a
+        // stored point, so it is reported as absent rather than as an error.
+        let point_id = match validate_point_id(id) {
+            Ok(point_id) => point_id,
+            Err(_) => return Ok(false),
+        };
+        let retrieve = self
+            .execute(
+                HttpMethod::Post,
+                self.points_url(""),
+                Some(json!({
+                    "ids": [point_id.clone()],
+                    "with_payload": false,
+                    "with_vector": false,
+                })),
+            )
+            .await?;
+        if !parse_retrieve_response(&retrieve.body) {
+            return Ok(false);
+        }
         let response = self
             .execute(
                 HttpMethod::Post,
                 self.points_url("/delete?wait=true"),
-                Some(json!({ "points": [id] })),
+                Some(json!({ "points": [point_id] })),
+            )
+            .await?;
+        Ok(parse_delete_response(&response.body))
+    }
+
+    async fn delete_by_doc_id(&self, doc_id: &str) -> Result<bool> {
+        if doc_id.trim().is_empty() {
+            return Err(RagError::InvalidArgument(
+                "Doc ID cannot be null or empty".to_string(),
+            ));
+        }
+        self.ensure_open()?;
+        let filter = doc_id_filter(doc_id);
+        let count = self
+            .execute(
+                HttpMethod::Post,
+                self.points_url("/count"),
+                Some(json!({ "filter": filter.clone(), "exact": true })),
+            )
+            .await?;
+        if parse_count_response(&count.body) == 0 {
+            return Ok(false);
+        }
+        let response = self
+            .execute(
+                HttpMethod::Post,
+                self.points_url("/delete?wait=true"),
+                Some(json!({ "filter": filter })),
             )
             .await?;
         Ok(parse_delete_response(&response.body))
@@ -1316,27 +1396,35 @@ mod tests {
 
     #[tokio::test]
     async fn delete_reports_completion() {
-        let transport = MockTransport::new(vec![HttpResponse::new(
-            200,
-            "{\"result\":{\"operation_id\":7,\"status\":\"completed\"}}",
-        )]);
+        let transport = MockTransport::new(vec![
+            HttpResponse::new(200, json!({"result": [{"id": DOC_ID}]}).to_string()),
+            HttpResponse::new(
+                200,
+                "{\"result\":{\"operation_id\":7,\"status\":\"completed\"}}",
+            ),
+        ]);
         let store = QdrantStore::new(config(), transport.clone()).unwrap();
         assert!(store.delete(DOC_ID).await.unwrap());
 
         let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
         assert_eq!(
             requests[0].url,
+            "http://localhost:6333/collections/knowledge/points"
+        );
+        assert_eq!(
+            requests[1].url,
             "http://localhost:6333/collections/knowledge/points/delete?wait=true"
         );
-        assert_eq!(transport.body_of(0), json!({"points": [DOC_ID]}));
+        assert_eq!(transport.body_of(1), json!({"points": [DOC_ID]}));
     }
 
     #[tokio::test]
     async fn delete_returns_false_for_acknowledged_updates() {
-        let transport = MockTransport::new(vec![HttpResponse::new(
-            200,
-            "{\"result\":{\"status\":\"acknowledged\"}}",
-        )]);
+        let transport = MockTransport::new(vec![
+            HttpResponse::new(200, json!({"result": [{"id": DOC_ID}]}).to_string()),
+            HttpResponse::new(200, "{\"result\":{\"status\":\"acknowledged\"}}"),
+        ]);
         let store = QdrantStore::new(config(), transport.clone()).unwrap();
         assert!(!store.delete(DOC_ID).await.unwrap());
     }
@@ -1349,7 +1437,97 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Document ID cannot be null or empty"));
-        assert!(store.delete("42").await.is_err());
+        assert!(transport.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_returns_false_for_a_non_uuid_id() {
+        let transport = MockTransport::new(vec![]);
+        let store = QdrantStore::new(config(), transport.clone()).unwrap();
+        // Qdrant point ids are UUIDs; a non-UUID id cannot name a stored point.
+        assert!(!store.delete("42").await.unwrap());
+        assert!(transport.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_returns_false_when_the_point_does_not_exist() {
+        let transport = MockTransport::new(vec![HttpResponse::new(200, "{\"result\":[]}")]);
+        let store = QdrantStore::new(config(), transport.clone()).unwrap();
+        assert!(!store.delete(DOC_ID).await.unwrap());
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, HttpMethod::Post);
+        assert_eq!(
+            requests[0].url,
+            "http://localhost:6333/collections/knowledge/points"
+        );
+        assert_eq!(
+            transport.body_of(0),
+            json!({"ids": [DOC_ID], "with_payload": false, "with_vector": false})
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_returns_false_when_no_point_matches() {
+        let transport = MockTransport::new(vec![HttpResponse::new(
+            200,
+            "{\"result\":{\"count\":0},\"status\":\"ok\"}",
+        )]);
+        let store = QdrantStore::new(config(), transport.clone()).unwrap();
+        assert!(!store.delete_by_doc_id("doc-1").await.unwrap());
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, HttpMethod::Post);
+        assert_eq!(
+            requests[0].url,
+            "http://localhost:6333/collections/knowledge/points/count"
+        );
+        assert_eq!(
+            transport.body_of(0),
+            json!({
+                "filter": {"must": [{"key": "doc_id", "match": {"value": "doc-1"}}]},
+                "exact": true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_deletes_all_chunks_of_the_document() {
+        let transport = MockTransport::new(vec![
+            HttpResponse::new(200, "{\"result\":{\"count\":2},\"status\":\"ok\"}"),
+            HttpResponse::new(
+                200,
+                "{\"result\":{\"operation_id\":9,\"status\":\"completed\"}}",
+            ),
+        ]);
+        let store = QdrantStore::new(config(), transport.clone()).unwrap();
+        assert!(store.delete_by_doc_id("doc-1").await.unwrap());
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, HttpMethod::Post);
+        assert_eq!(
+            requests[1].url,
+            "http://localhost:6333/collections/knowledge/points/delete?wait=true"
+        );
+        assert_eq!(
+            transport.body_of(1),
+            json!({"filter": {"must": [{"key": "doc_id", "match": {"value": "doc-1"}}]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_rejects_a_blank_doc_id() {
+        let transport = MockTransport::new(vec![]);
+        let store = QdrantStore::new(config(), transport.clone()).unwrap();
+        let error = store.delete_by_doc_id("   ").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: Doc ID cannot be null or empty"
+        );
+        assert!(matches!(error, RagError::InvalidArgument(_)));
         assert!(transport.requests().is_empty());
     }
 

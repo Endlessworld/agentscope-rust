@@ -23,8 +23,11 @@
 //!   `SearchQuery::vector_name` overrides `annsField` (Java always uses the single vector
 //!   field); `score_threshold` is applied client-side after `normalizeScore`, exactly like
 //!   Java (`L2` → `1 / (1 + distance)`).
-//! * `delete(DeleteReq)` → `POST /v2/vectordb/entities/delete` with the same `doc_id in ["…"]`
-//!   filter, returning `deleteCount > 0`.
+//! * `delete(id)` looks the chunk up by its primary key (`POST /v2/vectordb/entities/query`,
+//!   `id in ["…"]`, strong consistency) and deletes it only when present (`POST
+//!   /v2/vectordb/entities/delete`, same filter); `deleteByDocId(docId)` deletes every chunk
+//!   of a source document with the `doc_id in ["…"]` filter and reads `deleteCount > 0`
+//!   (#3793).
 //! * Auth: Java `ConnectConfig.token(token)` or `username:password` → `Authorization: Bearer
 //!   <token>`; `token` wins when both are set, like Java.
 //!
@@ -89,7 +92,9 @@ pub const INSERT_PATH: &str = "/v2/vectordb/entities/insert";
 pub const UPSERT_PATH: &str = "/v2/vectordb/entities/upsert";
 /// REST v2 path used by `search`.
 pub const SEARCH_PATH: &str = "/v2/vectordb/entities/search";
-/// REST v2 path used by `delete`.
+/// REST v2 path used by the chunk-existence lookup before a primary-key delete.
+pub const QUERY_PATH: &str = "/v2/vectordb/entities/query";
+/// REST v2 path used by `delete` / `deleteByDocId`.
 pub const DELETE_PATH: &str = "/v2/vectordb/entities/delete";
 /// REST v2 path used by `listDatabases`.
 pub const LIST_DATABASES_PATH: &str = "/v2/vectordb/databases/list";
@@ -408,9 +413,14 @@ pub fn escape_filter_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// `doc_id in ["<id>"]` filter used by delete (Java `DeleteReq.filter`).
+/// `doc_id in ["<id>"]` filter used by `deleteByDocId` (Java `DeleteReq.filter`).
 pub fn delete_filter(doc_id: &str) -> String {
     format!("{FIELD_DOC_ID} in [\"{}\"]", escape_filter_string(doc_id))
+}
+
+/// `id in ["<id>"]` filter selecting one stored chunk by its primary key (#3793).
+pub fn chunk_filter(id: &str) -> String {
+    format!("{FIELD_ID} in [\"{}\"]", escape_filter_string(id))
 }
 
 /// Request body of `POST /v2/vectordb/collections/has`.
@@ -567,12 +577,34 @@ pub fn search_body(
     })
 }
 
-/// Request body of `POST /v2/vectordb/entities/delete` (Java `DeleteReq`).
+/// Request body of `POST /v2/vectordb/entities/delete` (`doc_id in ["…"]`, Java
+/// `DeleteReq.filter` used by `deleteByDocId`).
 pub fn delete_body(database: &str, collection: &str, doc_id: &str) -> Value {
     json!({
         "dbName": database,
         "collectionName": collection,
         "filter": delete_filter(doc_id)
+    })
+}
+
+/// Request body of a primary-key `DELETE` (`id in ["<id>"]`), deleting one chunk (#3793).
+pub fn delete_by_id_body(database: &str, collection: &str, id: &str) -> Value {
+    json!({
+        "dbName": database,
+        "collectionName": collection,
+        "filter": chunk_filter(id)
+    })
+}
+
+/// Request body of `POST /v2/vectordb/entities/query` that looks one chunk up by its primary
+/// key before deleting it (Java `deleteChunkFromMilvus`).
+pub fn query_by_id_body(database: &str, collection: &str, id: &str) -> Value {
+    json!({
+        "dbName": database,
+        "collectionName": collection,
+        "filter": chunk_filter(id),
+        "outputFields": [FIELD_ID],
+        "consistencyLevel": "Strong"
     })
 }
 
@@ -1018,10 +1050,37 @@ impl VdbStore for MilvusStore {
             ));
         }
         self.ensure_open()?;
-        let body = delete_body(
+        // A primary-key delete reports the number of keys requested, not the entities that
+        // existed, so the chunk is looked up first (Java `deleteChunkFromMilvus`, #3793).
+        let query = query_by_id_body(
             self.config.database_name(),
             self.config.collection_name(),
             id,
+        );
+        let existing = self.request(QUERY_PATH, query).await?;
+        if !existing.as_array().is_some_and(|rows| !rows.is_empty()) {
+            return Ok(false);
+        }
+        let body = delete_by_id_body(
+            self.config.database_name(),
+            self.config.collection_name(),
+            id,
+        );
+        let _ = self.request(DELETE_PATH, body).await?;
+        Ok(true)
+    }
+
+    async fn delete_by_doc_id(&self, doc_id: &str) -> Result<bool> {
+        if doc_id.trim().is_empty() {
+            return Err(RagError::InvalidArgument(
+                "Doc ID cannot be null or empty".to_string(),
+            ));
+        }
+        self.ensure_open()?;
+        let body = delete_body(
+            self.config.database_name(),
+            self.config.collection_name(),
+            doc_id,
         );
         let data = self.request(DELETE_PATH, body).await?;
         // An asynchronous delete may report no count at all: HTTP 200 + code 0 is acceptance.
@@ -1574,10 +1633,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_uses_the_doc_id_filter() {
+    async fn delete_by_doc_id_uses_the_doc_id_filter() {
         let transport = MockTransport::new(vec![ok(json!({ "deleteCount": 2 }))]);
         let store = MilvusStore::new(config(), transport.clone()).unwrap();
-        assert!(store.delete("doc-1").await.unwrap());
+        assert!(store.delete_by_doc_id("doc-1").await.unwrap());
 
         assert_eq!(
             transport.requests()[0].url,
@@ -1587,22 +1646,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_reports_false_for_a_zero_count() {
+    async fn delete_by_doc_id_reports_false_for_a_zero_count() {
         let transport = MockTransport::new(vec![ok(json!({ "deleteCount": 0 }))]);
         let store = MilvusStore::new(config(), transport.clone()).unwrap();
-        assert!(!store.delete("doc-1").await.unwrap());
+        assert!(!store.delete_by_doc_id("doc-1").await.unwrap());
     }
 
     #[tokio::test]
-    async fn delete_treats_a_missing_count_as_accepted() {
+    async fn delete_by_doc_id_treats_a_missing_count_as_accepted() {
         let transport = MockTransport::new(vec![ok(json!({}))]);
         let store = MilvusStore::new(config(), transport.clone()).unwrap();
-        assert!(store.delete("doc-1").await.unwrap());
+        assert!(store.delete_by_doc_id("doc-1").await.unwrap());
     }
 
-    #[test]
-    fn delete_filter_escapes_quotes_and_backslashes() {
-        assert_eq!(delete_filter(r#"a"b\c"#), r#"doc_id in ["a\"b\\c"]"#);
+    #[tokio::test]
+    async fn delete_looks_the_chunk_up_by_primary_key_before_deleting() {
+        let transport = MockTransport::new(vec![
+            ok(json!([{ "id": "chunk-1" }])),
+            ok(json!({ "deleteCount": 1 })),
+        ]);
+        let store = MilvusStore::new(config(), transport.clone()).unwrap();
+        assert!(store.delete("chunk-1").await.unwrap());
+
+        let requests = transport.requests();
+        assert_eq!(
+            requests[0].url,
+            "http://localhost:19530/v2/vectordb/entities/query"
+        );
+        assert_eq!(transport.body_of(0)["filter"], "id in [\"chunk-1\"]");
+        assert_eq!(transport.body_of(0)["consistencyLevel"], "Strong");
+        assert_eq!(
+            requests[1].url,
+            "http://localhost:19530/v2/vectordb/entities/delete"
+        );
+        assert_eq!(transport.body_of(1)["filter"], "id in [\"chunk-1\"]");
+    }
+
+    #[tokio::test]
+    async fn delete_returns_false_without_a_delete_when_the_chunk_is_absent() {
+        let transport = MockTransport::new(vec![ok(json!([]))]);
+        let store = MilvusStore::new(config(), transport.clone()).unwrap();
+        assert!(!store.delete("missing").await.unwrap());
+        assert_eq!(transport.requests().len(), 1);
     }
 
     #[tokio::test]
@@ -1614,7 +1699,18 @@ mod tests {
             error.to_string(),
             "invalid argument: Document ID cannot be null or empty"
         );
+        let error = store.delete_by_doc_id("   ").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: Doc ID cannot be null or empty"
+        );
         assert!(transport.requests().is_empty());
+    }
+
+    #[test]
+    fn delete_filter_escapes_quotes_and_backslashes() {
+        assert_eq!(delete_filter(r#"a"b\c"#), r#"doc_id in ["a\"b\\c"]"#);
+        assert_eq!(chunk_filter(r#"a"b\c"#), r#"id in ["a\"b\\c"]"#);
     }
 
     #[tokio::test]

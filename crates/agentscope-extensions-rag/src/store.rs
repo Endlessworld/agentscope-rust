@@ -76,12 +76,30 @@ pub trait VdbStore: Send + Sync {
     /// Searches for similar documents, sorted by descending similarity.
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Document>>;
 
-    /// Deletes a document by id. Returns whether a document was removed.
+    /// Deletes a single stored chunk by its id.
     ///
-    /// Default implementation mirrors Java: deletion is optional.
+    /// `id` is the chunk's own [`Document::id`], the key it was stored under by
+    /// [`add`](Self::add). Other chunks of the same source document are not affected; use
+    /// [`delete_by_doc_id`](Self::delete_by_doc_id) to delete a whole document.
+    ///
+    /// Returns whether a chunk with this id existed and was removed. The default implementation
+    /// mirrors Java `VDBStoreBase#delete`: deletion is optional.
     async fn delete(&self, _id: &str) -> Result<bool> {
         Err(RagError::Unsupported(
             "delete is not supported by this vector store".to_string(),
+        ))
+    }
+
+    /// Deletes every chunk of one source document.
+    ///
+    /// Removes all stored chunks whose [`DocumentMetadata::doc_id`] equals `doc_id`, i.e. all
+    /// chunks a reader produced from the same source document.
+    ///
+    /// Returns whether at least one chunk was removed. The default implementation mirrors Java
+    /// `VDBStoreBase#deleteByDocId`: unsupported unless a store overrides it.
+    async fn delete_by_doc_id(&self, _doc_id: &str) -> Result<bool> {
+        Err(RagError::Unsupported(
+            "deleteByDocId is not supported by this vector store".to_string(),
         ))
     }
 }
@@ -254,12 +272,30 @@ impl VdbStore for InMemoryStore {
     }
 
     async fn delete(&self, id: &str) -> Result<bool> {
+        // A blank id cannot name a stored chunk; mirror Java `InMemoryStore#delete`.
+        if id.trim().is_empty() {
+            return Err(RagError::InvalidArgument(
+                "Document ID cannot be null or empty".to_string(),
+            ));
+        }
         Ok(self
             .documents
             .write()
             .expect("store lock poisoned")
             .remove(id)
             .is_some())
+    }
+
+    async fn delete_by_doc_id(&self, doc_id: &str) -> Result<bool> {
+        if doc_id.trim().is_empty() {
+            return Err(RagError::InvalidArgument(
+                "Doc ID cannot be null or empty".to_string(),
+            ));
+        }
+        let mut documents = self.documents.write().expect("store lock poisoned");
+        let before = documents.len();
+        documents.retain(|_, document| document.metadata.doc_id != doc_id);
+        Ok(documents.len() != before)
     }
 }
 
@@ -376,5 +412,71 @@ mod tests {
             .clone();
         assert!(store.delete(&id).await.unwrap());
         assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_removes_every_chunk_of_the_document_only() {
+        let store = InMemoryStore::new(2).unwrap();
+        let mut first = Document::with_id("c1", DocumentMetadata::text("a", "doc-a", "0"));
+        first.set_embedding(vec![1.0, 0.0]);
+        let mut second = Document::with_id("c2", DocumentMetadata::text("b", "doc-a", "1"));
+        second.set_embedding(vec![0.0, 1.0]);
+        let mut other = Document::with_id("c3", DocumentMetadata::text("c", "doc-b", "0"));
+        other.set_embedding(vec![1.0, 0.0]);
+        store.add(vec![first, second, other]).await.unwrap();
+
+        // Deleting one chunk leaves the other chunk of the same document in place.
+        assert!(store.delete("c1").await.unwrap());
+        assert!(!store.delete("c1").await.unwrap());
+        assert_eq!(store.len(), 2);
+
+        // `delete_by_doc_id` removes every remaining chunk of doc-a and reports whether it
+        // removed anything.
+        assert!(store.delete_by_doc_id("doc-a").await.unwrap());
+        assert_eq!(store.len(), 1);
+        assert!(!store.delete_by_doc_id("doc-a").await.unwrap());
+        assert_eq!(store.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_blank_ids() {
+        let store = InMemoryStore::new(2).unwrap();
+        match store.delete("  ").await {
+            Err(RagError::InvalidArgument(message)) => {
+                assert_eq!(message, "Document ID cannot be null or empty")
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        match store.delete_by_doc_id("  ").await {
+            Err(RagError::InvalidArgument(message)) => {
+                assert_eq!(message, "Doc ID cannot be null or empty")
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    struct MinimalStore;
+
+    #[async_trait]
+    impl VdbStore for MinimalStore {
+        async fn add(&self, _documents: Vec<Document>) -> Result<()> {
+            Ok(())
+        }
+        async fn search(&self, _query: &SearchQuery) -> Result<Vec<Document>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_delete_methods_are_unsupported() {
+        let store = MinimalStore;
+        assert!(matches!(
+            store.delete("chunk").await,
+            Err(RagError::Unsupported(_))
+        ));
+        // The default `delete_by_doc_id` mirrors Java's unsupported default (#3793).
+        let error = store.delete_by_doc_id("doc").await.unwrap_err();
+        assert!(matches!(error, RagError::Unsupported(_)));
+        assert!(error.to_string().contains("deleteByDocId"));
     }
 }

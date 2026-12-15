@@ -24,6 +24,11 @@
 //! * `client.delete(DeleteRequest)` → `DELETE /{index}/_doc/{id}`, returning `true` only for
 //!   `"result": "deleted"` (Java compares `result().name()` with `Deleted`), so
 //!   `not_found` maps to `false`.
+//! * `deleteByDocId` → `POST /{index}/_refresh` followed by
+//!   `POST /{index}/_delete_by_query?refresh=true` with a `term` query on `doc_id`; the
+//!   response's `deleted` count > 0 is the result. Failures are wrapped as
+//!   `VectorStore("Failed to delete document from Elasticsearch: …")` like Java's
+//!   `VectorStoreException`.
 //! * Auth: Java sets basic credentials only when **both** `username` and `password` are
 //!   non-null; the Rust port sends `Authorization: Basic …` under the same condition.
 //!
@@ -527,6 +532,63 @@ pub fn parse_delete_response(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a `POST /{index}/_delete_by_query` response deleted at least one document.
+pub fn parse_delete_by_query_response(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value
+        .get("deleted")
+        .and_then(Value::as_u64)
+        .map(|deleted| deleted > 0)
+        .unwrap_or(false)
+}
+
+/// Summarizes a partial failure reported by a `_delete_by_query` response.
+///
+/// Elasticsearch answers HTTP 200 even when the query timed out or some shards
+/// failed; `None` means the response reports no failure.
+fn delete_by_query_failure(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    let timed_out = value
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let failures = value
+        .get("failures")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !timed_out && failures.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if timed_out {
+        parts.push("timed_out=true".to_string());
+    }
+    if !failures.is_empty() {
+        let reason = failures
+            .iter()
+            .find_map(|failure| {
+                failure
+                    .get("cause")
+                    .and_then(|cause| cause.get("reason"))
+                    .and_then(Value::as_str)
+                    .or_else(|| failure.get("reason").and_then(Value::as_str))
+            })
+            .unwrap_or("unknown cause");
+        parts.push(format!("{} failure(s): {reason}", failures.len()));
+    }
+    Some(format!("delete_by_query reported {}", parts.join("; ")))
+}
+
+/// Wraps a failure of `delete_by_doc_id` with the Java `VectorStoreException` message.
+fn delete_doc_error(error: RagError) -> RagError {
+    RagError::VectorStore(format!(
+        "Failed to delete document from Elasticsearch: {error}"
+    ))
+}
+
 /// Elasticsearch vector store over the ES REST API.
 pub struct ElasticsearchStore {
     config: ElasticsearchConfig,
@@ -695,6 +757,14 @@ impl ElasticsearchStore {
         format!("{}/_doc/{}", self.index_url(), escape_path_segment(id))
     }
 
+    fn refresh_url(&self) -> String {
+        format!("{}/_refresh", self.index_url())
+    }
+
+    fn delete_by_query_url(&self) -> String {
+        format!("{}/_delete_by_query?refresh=true", self.index_url())
+    }
+
     async fn execute(
         &self,
         method: HttpMethod,
@@ -777,6 +847,49 @@ impl VdbStore for ElasticsearchStore {
             return Err(map_http_error(response.status_code, &response.body));
         }
         Ok(parse_delete_response(&response.body))
+    }
+
+    async fn delete_by_doc_id(&self, doc_id: &str) -> Result<bool> {
+        if doc_id.trim().is_empty() {
+            return Err(RagError::InvalidArgument(
+                "Doc ID cannot be null or empty".to_string(),
+            ));
+        }
+        self.ensure_open()?;
+        // Delete-by-query only sees searchable documents, so refresh first (Java calls
+        // `indices().refresh`): chunks added moments earlier would otherwise survive.
+        let refresh = self
+            .execute(HttpMethod::Post, self.refresh_url(), None, None)
+            .await
+            .map_err(delete_doc_error)?;
+        if !refresh.is_success() {
+            return Err(delete_doc_error(map_http_error(
+                refresh.status_code,
+                &refresh.body,
+            )));
+        }
+        let body = serde_json::to_string(&json!({
+            "query": {"term": {FIELD_DOC_ID: doc_id}}
+        }))?;
+        let response = self
+            .execute(
+                HttpMethod::Post,
+                self.delete_by_query_url(),
+                Some(body),
+                Some("application/json"),
+            )
+            .await
+            .map_err(delete_doc_error)?;
+        if !response.is_success() {
+            return Err(delete_doc_error(map_http_error(
+                response.status_code,
+                &response.body,
+            )));
+        }
+        if let Some(failure) = delete_by_query_failure(&response.body) {
+            return Err(delete_doc_error(RagError::VectorStore(failure)));
+        }
+        Ok(parse_delete_by_query_response(&response.body))
     }
 }
 
@@ -1307,6 +1420,107 @@ mod tests {
         assert!(transport.requests().is_empty());
     }
 
+    #[tokio::test]
+    async fn delete_by_doc_id_refreshes_and_reports_the_deleted_count() {
+        let transport = MockTransport::new(vec![
+            HttpResponse::new(200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#),
+            HttpResponse::new(
+                200,
+                r#"{"took":5,"timed_out":false,"total":2,"deleted":2,"failures":[]}"#,
+            ),
+        ]);
+        let store = ElasticsearchStore::new(config(), transport.clone()).unwrap();
+        assert!(store.delete_by_doc_id("doc-1").await.unwrap());
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, HttpMethod::Post);
+        assert_eq!(requests[0].url, "http://localhost:9200/knowledge/_refresh");
+        assert_eq!(requests[1].method, HttpMethod::Post);
+        assert_eq!(
+            requests[1].url,
+            "http://localhost:9200/knowledge/_delete_by_query?refresh=true"
+        );
+        assert_eq!(requests[1].header("Content-Type"), Some("application/json"));
+        assert_eq!(
+            transport.body_of(1),
+            json!({"query": {"term": {"doc_id": "doc-1"}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_returns_false_for_zero_deleted() {
+        let transport = MockTransport::new(vec![
+            HttpResponse::new(200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#),
+            HttpResponse::new(
+                200,
+                r#"{"took":1,"timed_out":false,"total":0,"deleted":0,"failures":[]}"#,
+            ),
+        ]);
+        let store = ElasticsearchStore::new(config(), transport.clone()).unwrap();
+        assert!(!store.delete_by_doc_id("doc-1").await.unwrap());
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_errors_when_the_query_times_out() {
+        let transport = MockTransport::new(vec![
+            HttpResponse::new(200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#),
+            HttpResponse::new(
+                200,
+                r#"{"took":5,"timed_out":true,"total":2,"deleted":1,"failures":[]}"#,
+            ),
+        ]);
+        let store = ElasticsearchStore::new(config(), transport.clone()).unwrap();
+        let error = store.delete_by_doc_id("doc-1").await.unwrap_err();
+        assert!(matches!(error, RagError::VectorStore(_)));
+        assert!(error.to_string().contains("timed_out=true"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_errors_when_failures_are_reported() {
+        let transport = MockTransport::new(vec![
+            HttpResponse::new(200, r#"{"_shards":{"total":1,"successful":1,"failed":0}}"#),
+            HttpResponse::new(
+                200,
+                r#"{"took":5,"timed_out":false,"total":2,"deleted":1,"failures":[{"cause":{"type":"version_conflict_engine_exception","reason":"version conflict"}}]}"#,
+            ),
+        ]);
+        let store = ElasticsearchStore::new(config(), transport.clone()).unwrap();
+        let error = store.delete_by_doc_id("doc-1").await.unwrap_err();
+        assert!(matches!(error, RagError::VectorStore(_)));
+        let message = error.to_string();
+        assert!(
+            message.contains("1 failure(s): version conflict"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_rejects_a_blank_doc_id() {
+        let transport = MockTransport::new(vec![]);
+        let store = ElasticsearchStore::new(config(), transport.clone()).unwrap();
+        let error = store.delete_by_doc_id("  ").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: Doc ID cannot be null or empty"
+        );
+        assert!(matches!(error, RagError::InvalidArgument(_)));
+        assert!(transport.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_by_doc_id_wraps_failures_like_java() {
+        let transport = MockTransport::new(vec![HttpResponse::new(500, r#"{"error":"boom"}"#)]);
+        let store = ElasticsearchStore::new(config(), transport.clone()).unwrap();
+        let error = store.delete_by_doc_id("doc-1").await.unwrap_err();
+        assert!(matches!(error, RagError::VectorStore(_)));
+        assert!(error
+            .to_string()
+            .starts_with("vector store error: Failed to delete document from Elasticsearch: "));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
     #[test]
     fn path_segments_are_percent_encoded() {
         assert_eq!(escape_path_segment("a/b c"), "a%2Fb%20c");
@@ -1328,6 +1542,15 @@ mod tests {
         assert!(!parse_delete_response(r#"{"result":"not_found"}"#));
         assert!(!parse_delete_response(r#"{"result":"updated"}"#));
         assert!(!parse_delete_response("not json"));
+    }
+
+    #[test]
+    fn delete_by_query_response_requires_a_positive_deleted_count() {
+        assert!(parse_delete_by_query_response(r#"{"deleted":2}"#));
+        assert!(!parse_delete_by_query_response(r#"{"deleted":0}"#));
+        assert!(!parse_delete_by_query_response(r#"{"deleted":null}"#));
+        assert!(!parse_delete_by_query_response(r#"{}"#));
+        assert!(!parse_delete_by_query_response("not json"));
     }
 
     #[tokio::test]
