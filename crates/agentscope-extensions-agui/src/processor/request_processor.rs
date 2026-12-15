@@ -1,8 +1,7 @@
 //! Core AG-UI request processor, mirroring `AguiRequestProcessor`.
 //!
 //! Encapsulates the request-level logic shared by HTTP transports: agent id resolution from four
-//! sources, follow-up-message extraction for server-side-memory threads, and interrupt resume
-//! coordination.
+//! sources, pass-through of the request messages, and interrupt resume coordination.
 //!
 //! **Design note (stream shape).** Java returns `Flux<AguiEvent>`; Rust returns a future that
 //! resolves to the same ordered event vector the adapter produces. The processor therefore owns
@@ -18,7 +17,7 @@ use crate::adapter::{
 };
 use crate::error::AguiError;
 use crate::event::AguiEvent;
-use crate::model::{AguiMessage, RunAgentInput};
+use crate::model::RunAgentInput;
 use crate::processor::resolver::AgentResolver;
 use crate::processor::resume_coordinator::AguiResumeCoordinator;
 use crate::runtime::{AguiRuntimeContextRequest, SharedRuntimeContextResolver};
@@ -209,14 +208,10 @@ impl AguiRequestProcessor {
             }
         };
 
-        // When the thread already has server-side memory, only the follow-up messages after the
-        // last assistant turn are appended; otherwise the frontend transcript is authoritative.
-        let effective_input = if self.agent_resolver.has_memory(&runtime_context) {
-            extract_latest_user_message(input)
-        } else {
-            input.clone()
-        };
-
+        // The request messages pass through unchanged, even when the thread already has
+        // server-side memory: trimming a resent transcript is lossy (Java #4523). Duplicate
+        // history is handled at the adapter entry (`dedup_input`, the Rust counterpart of the
+        // Java `InputMessageDeduplicationMiddleware`).
         let effective_runtime_context = self
             .resume_coordinator
             .add_resume_interrupts(input, runtime_context.clone());
@@ -226,7 +221,7 @@ impl AguiRequestProcessor {
             .create(agent.clone(), self.config.clone());
         let mut events = Vec::new();
         let mut run_error_seen = false;
-        let mut run = adapter.run_with_context(&effective_input, Some(effective_runtime_context));
+        let mut run = adapter.run_with_context(input, Some(effective_runtime_context));
         while let Some(event) = futures::StreamExt::next(run.events_mut()).await {
             if matches!(event, AguiEvent::RunError { .. }) {
                 run_error_seen = true;
@@ -279,47 +274,6 @@ pub fn resolve_agent_id(
         .default_agent_id()
         .map(str::to_string)
         .unwrap_or_else(|| DEFAULT_AGENT_ID.to_string())
-}
-
-/// Extracts the messages that arrived after the last assistant turn.
-///
-/// CopilotKit (and similar clients) always send the full transcript, including HITL tool results
-/// that follow the last assistant message. When the transcript has no assistant message yet the
-/// input is returned unchanged; when it ends on an assistant turn (regenerate/continue flows) the
-/// last user message before that turn is returned so the agent has a prompt to regenerate from.
-pub fn extract_latest_user_message(input: &RunAgentInput) -> RunAgentInput {
-    if input.messages.is_empty() {
-        return input.clone();
-    }
-
-    let Some(last_assistant_idx) = input
-        .messages
-        .iter()
-        .rposition(|message| message.role.eq_ignore_ascii_case("assistant"))
-    else {
-        return input.clone();
-    };
-
-    let mut after: Vec<AguiMessage> = if last_assistant_idx + 1 < input.messages.len() {
-        input.messages[last_assistant_idx + 1..].to_vec()
-    } else {
-        Vec::new()
-    };
-
-    if after.is_empty() {
-        if let Some(message) = input.messages[..last_assistant_idx]
-            .iter()
-            .rev()
-            .find(|message| message.role.eq_ignore_ascii_case("user"))
-        {
-            after = vec![message.clone()];
-        }
-    }
-
-    RunAgentInput {
-        messages: after,
-        ..input.clone()
-    }
 }
 
 /// Builds the AG-UI error lifecycle for an unresolvable agent.
@@ -443,7 +397,7 @@ mod tests {
     use super::*;
     use crate::adapter::AguiAgentAdapter;
     use crate::adapter::AguiStreamableAgent;
-    use crate::model::{AguiContext, AguiResume, AguiTool};
+    use crate::model::{AguiContext, AguiMessage, AguiResume, AguiTool};
     use crate::registry::AguiAgentRegistry;
     use crate::runtime::AguiTransport;
     use agentscope_core::{Agent, AgentEvent, Msg, StreamOptions, Toolkit};
@@ -454,6 +408,8 @@ mod tests {
         id: String,
         toolkit: Toolkit,
         script: Vec<AgentEvent>,
+        /// Messages handed to the agent by every run, for pass-through assertions.
+        received: Mutex<Vec<Vec<Msg>>>,
     }
 
     impl StubAgent {
@@ -462,6 +418,7 @@ mod tests {
                 id: id.to_string(),
                 toolkit: Toolkit::new(),
                 script,
+                received: Mutex::new(Vec::new()),
             }
         }
     }
@@ -488,9 +445,10 @@ mod tests {
     impl AguiStreamableAgent for StubAgent {
         fn stream_events(
             &self,
-            _messages: Vec<Msg>,
+            messages: Vec<Msg>,
             _options: StreamOptions,
         ) -> futures::stream::BoxStream<'static, agentscope_core::Result<AgentEvent>> {
+            self.received.lock().unwrap().push(messages);
             Box::pin(futures::stream::iter(
                 self.script.clone().into_iter().map(Ok),
             ))
@@ -590,61 +548,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn follow_up_extraction_keeps_messages_after_the_last_assistant_turn() {
-        let mut input = RunAgentInput::of("t", "r");
-        input.messages = vec![
-            AguiMessage::user_message("1", "first"),
-            AguiMessage::new(
-                "2",
-                "assistant",
-                Some(crate::model::MessageContent::Text("done".into())),
-                Vec::new(),
-                None,
-            ),
-            AguiMessage::new(
-                "3",
-                "tool",
-                Some(crate::model::MessageContent::Text("result".into())),
-                Vec::new(),
-                Some("c1".into()),
-            ),
-        ];
-        let extracted = extract_latest_user_message(&input);
-        assert_eq!(extracted.messages.len(), 1);
-        assert_eq!(extracted.messages[0].id, "3");
-        // The rest of the input is carried over untouched.
-        assert_eq!(extracted.thread_id, "t");
-        assert_eq!(extracted.run_id, "r");
-    }
-
-    #[test]
-    fn follow_up_extraction_regenerates_from_the_last_user_turn() {
-        let mut input = RunAgentInput::of("t", "r");
-        input.messages = vec![
-            AguiMessage::user_message("1", "question"),
-            AguiMessage::new(
-                "2",
-                "assistant",
-                Some(crate::model::MessageContent::Text("answer".into())),
-                Vec::new(),
-                None,
-            ),
-        ];
-        let extracted = extract_latest_user_message(&input);
-        assert_eq!(extracted.messages.len(), 1);
-        assert_eq!(extracted.messages[0].id, "1");
-    }
-
-    #[test]
-    fn follow_up_extraction_is_identity_without_an_assistant_turn() {
-        let mut input = RunAgentInput::of("t", "r");
-        input.messages = vec![AguiMessage::user_message("1", "only user")];
-        assert_eq!(extract_latest_user_message(&input), input);
-        let empty = RunAgentInput::of("t", "r");
-        assert_eq!(extract_latest_user_message(&empty), empty);
-    }
-
     #[tokio::test]
     async fn a_request_runs_the_resolved_agent() {
         let mut resolver = TestResolver::default();
@@ -683,7 +586,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_side_memory_reduces_the_input_to_follow_up_messages() {
+    async fn server_side_memory_keeps_the_resent_full_transcript() {
         let mut resolver = TestResolver::default();
         resolver
             .memory_threads
@@ -691,7 +594,7 @@ mod tests {
             .unwrap()
             .push("t".to_string());
         let agent = Arc::new(StubAgent::new("default", vec![start_event()]));
-        resolver.registry.register("default", agent);
+        resolver.registry.register("default", agent.clone());
         let processor = processor(resolver, AguiAdapterConfig::default_config());
         let mut input = RunAgentInput::of("t", "r");
         input.messages = vec![
@@ -713,6 +616,14 @@ mod tests {
         ];
         let result = processor.process(&request(input)).await;
         assert!(!result.has_error());
+        // Java #4523: a resent transcript is no longer trimmed to the messages after the last
+        // assistant turn; all history reaches the agent (dedup happens at the adapter entry).
+        let received = agent.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].len(), 3);
+        assert_eq!(received[0][0].role(), agentscope_core::MsgRole::User);
+        assert_eq!(received[0][1].role(), agentscope_core::MsgRole::Assistant);
+        assert_eq!(received[0][2].role(), agentscope_core::MsgRole::Tool);
     }
 
     #[tokio::test]

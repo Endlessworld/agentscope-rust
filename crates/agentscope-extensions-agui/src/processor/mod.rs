@@ -2,7 +2,7 @@
 //!
 //! * [`resolver`] - `AgentResolver` (id/thread/user -> agent, plus memory probing).
 //! * [`resume_coordinator`] - `AguiResumeCoordinator` (resume contract + thread serialization).
-//! * [`request_processor`] - `AguiRequestProcessor` (agent-id resolution, follow-up extraction).
+//! * [`request_processor`] - `AguiRequestProcessor` (agent-id resolution, message pass-through).
 
 pub mod request_processor;
 pub mod resolver;
