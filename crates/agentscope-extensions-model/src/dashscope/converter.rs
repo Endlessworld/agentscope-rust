@@ -43,18 +43,40 @@ fn set_cache_control_on_content(message: &mut DashScopeMessage) {
     let marker = ephemeral_cache_control();
     match message.content.as_mut() {
         Some(DashScopeContent::Text(text)) => {
+            // An empty string has no cacheable content: do not turn it into a marked part.
+            if text.is_empty() {
+                return;
+            }
             let mut part = DashScopeContentPart::text(text.clone());
             part.cache_control = Some(marker);
             message.content = Some(DashScopeContent::Parts(vec![part]));
         }
         Some(DashScopeContent::Parts(parts)) => {
-            if let Some(last) = parts.last_mut() {
-                if last.cache_control.is_none() {
-                    last.cache_control = Some(marker);
-                }
+            let Some(part) = parts.iter_mut().rev().find(|part| part_is_cacheable(part)) else {
+                return;
+            };
+            if part.cache_control.is_none() {
+                part.cache_control = Some(marker);
             }
         }
         None => {}
+    }
+}
+
+/// A content part can carry `cache_control` unless it is an empty text part.
+fn part_is_cacheable(part: &DashScopeContentPart) -> bool {
+    match &part.text {
+        Some(text) => !text.is_empty(),
+        None => true,
+    }
+}
+
+/// Whether a converted message carries anything a cache marker could attach to.
+fn has_cacheable_content(message: &DashScopeMessage) -> bool {
+    match &message.content {
+        Some(DashScopeContent::Text(text)) => !text.is_empty(),
+        Some(DashScopeContent::Parts(parts)) => parts.iter().rev().any(part_is_cacheable),
+        None => false,
     }
 }
 
@@ -72,7 +94,7 @@ fn has_cache_marker(message: &DashScopeMessage) -> bool {
 ///
 /// Mirrors `DashScopeChatFormatter#applyAutomaticCacheControl`.
 pub fn apply_automatic_cache_control(messages: &mut [DashScopeMessage], options: &GenerateOptions) {
-    apply_automatic_cache_control_excluding(messages, options, &[]);
+    apply_automatic_cache_control_excluding(messages, options, &[], &[]);
 }
 
 /// Same as [`apply_automatic_cache_control`], but `skip[i] == true` marks a
@@ -80,15 +102,20 @@ pub fn apply_automatic_cache_control(messages: &mut [DashScopeMessage], options:
 /// directives injected for document blocks). Java keeps the injected messages out
 /// of automatic placement with a parallel directive list, so the remaining
 /// boundaries stay aligned.
+///
+/// `directives[i]` is the message-level `_cache_control` directive (mirrors Java
+/// `applyAutomaticCacheControl(messages, directives, options)`, #4555).
 pub fn apply_automatic_cache_control_excluding(
     messages: &mut [DashScopeMessage],
     options: &GenerateOptions,
     skip: &[bool],
+    directives: &[Option<bool>],
 ) {
     if messages.is_empty() || options.cache_control != Some(true) {
         return;
     }
     let skipped = |index: usize| skip.get(index).copied().unwrap_or(false);
+    let directive = |index: usize| directives.get(index).copied().flatten();
     let mut marker_count = messages
         .iter()
         .enumerate()
@@ -97,14 +124,38 @@ pub fn apply_automatic_cache_control_excluding(
     if marker_count > MAX_CACHE_MARKERS {
         return;
     }
-    // Candidate indices: the final message, then each system message, in order.
+    // Walk backwards from the tail: system messages, injected messages, messages with no
+    // cacheable content and messages explicitly marked `_cache_control = false` (e.g. harness
+    // trailing projections) are skipped; an explicit `true` stops the walk because the
+    // breakpoint already sits there; otherwise the last durable message is marked so the
+    // cached prefix stays reusable across turns (#4555).
     let mut candidates: Vec<usize> = Vec::new();
-    let last = messages.len() - 1;
-    if !skipped(last) {
-        candidates.push(last);
+    for index in (0..messages.len()).rev() {
+        if skipped(index) {
+            continue;
+        }
+        let message = &messages[index];
+        if message.role.as_deref() == Some("system") {
+            continue;
+        }
+        if !has_cacheable_content(message) {
+            continue;
+        }
+        match directive(index) {
+            Some(true) => break,
+            Some(false) => continue,
+            None => {
+                candidates.push(index);
+                break;
+            }
+        }
     }
     for (i, m) in messages.iter().enumerate() {
-        if !skipped(i) && m.role.as_deref() == Some("system") {
+        if !skipped(i)
+            && m.role.as_deref() == Some("system")
+            && directive(i).is_none()
+            && has_cacheable_content(m)
+        {
             candidates.push(i);
         }
     }
@@ -112,7 +163,7 @@ pub fn apply_automatic_cache_control_excluding(
         if marker_count >= MAX_CACHE_MARKERS {
             break;
         }
-        if has_cache_marker(&messages[index]) {
+        if has_cache_marker(&messages[index]) || directive(index).is_some() {
             continue;
         }
         set_cache_control_on_content(&mut messages[index]);
@@ -649,16 +700,22 @@ pub fn to_dashscope_messages(
 
 /// Same as [`to_dashscope_messages`], additionally reporting which output entries
 /// were injected `fileid://` directives (so automatic cache placement can skip
-/// them and keep the directive list aligned).
+/// them and keep the directive list aligned) and the message-level `_cache_control`
+/// directive aligned with every output entry (#4555).
 fn to_dashscope_messages_flagged(
     messages: Vec<Msg>,
     force_multimodal: bool,
-) -> Result<(Vec<DashScopeMessage>, Vec<bool>)> {
+) -> Result<(Vec<DashScopeMessage>, Vec<bool>, Vec<Option<bool>>)> {
+    // DashScope carries one `tool_call_id` per tool message, so a tool-role
+    // message holding results of parallel tool calls is fanned out first; the
+    // canonical history keeps its single multi-result message.
+    let messages = crate::common::expand_tool_results(&messages).into_owned();
     if force_multimodal {
         reject_document_urls_on_multimodal_endpoint(&messages)?;
     }
     let mut out: Vec<DashScopeMessage> = Vec::new();
     let mut injected: Vec<bool> = Vec::new();
+    let mut directives: Vec<Option<bool>> = Vec::new();
     // `tool_use id -> tool name`, so a tool result that lost its `name` (an older
     // history, an externally injected message) is completed from the assistant turn
     // that issued the call instead of being sent as a nameless `tool` message.
@@ -686,6 +743,8 @@ fn to_dashscope_messages_flagged(
         }
         let documents = document_messages(&msg)?;
         injected.extend(std::iter::repeat(true).take(documents.len()));
+        // Injected `fileid://` directives are framework messages: never auto-cached.
+        directives.extend(std::iter::repeat(Some(false)).take(documents.len()));
         out.extend(documents);
         let explicit = metadata_cache_directive(&msg) == Some(true);
         let mut converted =
@@ -701,9 +760,10 @@ fn to_dashscope_messages_flagged(
         }
         out.push(converted);
         injected.push(false);
+        directives.push(metadata_cache_directive(&msg));
     }
     validate_document_url_limit(&out)?;
-    Ok((out, injected))
+    Ok((out, injected, directives))
 }
 
 /// Rejects URL documents on the multimodal endpoint: `doc_url` parts are only
@@ -759,8 +819,9 @@ pub fn to_dashscope_messages_with_options(
     force_multimodal: bool,
     options: &GenerateOptions,
 ) -> Result<Vec<DashScopeMessage>> {
-    let (mut converted, injected) = to_dashscope_messages_flagged(messages, force_multimodal)?;
-    apply_automatic_cache_control_excluding(&mut converted, options, &injected);
+    let (mut converted, injected, directives) =
+        to_dashscope_messages_flagged(messages, force_multimodal)?;
+    apply_automatic_cache_control_excluding(&mut converted, options, &injected, &directives);
     Ok(converted)
 }
 
@@ -1087,15 +1148,40 @@ pub fn merge_multimodal_conversation(
     }
 }
 
-/// Applies the cache directive carried by the last message of a merged group
-/// (mirrors `DashScopeMultiAgentFormatter#applyMergedCacheControlMetadata`).
-fn apply_merged_cache_directive(messages: &[Msg], merged: &mut DashScopeMessage) {
+/// Applies the cache directive carried by the last non-thinking message of a merged group and
+/// returns the group's directive (mirrors
+/// `DashScopeMultiAgentFormatter#applyMergedCacheControlMetadata`).
+///
+/// A merged output has a single content boundary, so the last explicit directive wins; a
+/// group that is nothing but thinking blocks reports `Some(false)` (nothing to cache).
+fn apply_merged_cache_directive(messages: &[Msg], merged: &mut DashScopeMessage) -> Option<bool> {
+    let mut saw_non_thinking = false;
     for msg in messages.iter().rev() {
-        if let Some(true) = metadata_cache_directive(msg) {
-            set_cache_control_on_content(merged);
-            return;
+        if is_thinking_only(&msg.content) {
+            continue;
+        }
+        saw_non_thinking = true;
+        let directive = metadata_cache_directive(msg);
+        if directive.is_some() {
+            if directive == Some(true) {
+                set_cache_control_on_content(merged);
+            }
+            return directive;
         }
     }
+    if saw_non_thinking {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// Whether a message carries nothing but thinking blocks (no cacheable content).
+fn is_thinking_only(content: &[ContentBlock]) -> bool {
+    !content.is_empty()
+        && content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Thinking(_)))
 }
 
 /// Converts messages with multi-agent support, mirroring
@@ -1112,6 +1198,7 @@ pub fn to_multi_agent_messages(
 ) -> Result<Vec<DashScopeMessage>> {
     let mut result: Vec<DashScopeMessage> = Vec::new();
     let mut injected: Vec<bool> = Vec::new();
+    let mut directives: Vec<Option<bool>> = Vec::new();
     let mut start = 0;
 
     // Java picks the merger from the endpoint type, not from media presence:
@@ -1139,6 +1226,7 @@ pub fn to_multi_agent_messages(
             }
             result.push(system);
             injected.push(false);
+            directives.push(metadata_cache_directive(first));
             start = 1;
         }
     }
@@ -1153,6 +1241,7 @@ pub fn to_multi_agent_messages(
                 for msg in &group {
                     let documents = document_messages(msg)?;
                     injected.extend(std::iter::repeat(true).take(documents.len()));
+                    directives.extend(std::iter::repeat(Some(false)).take(documents.len()));
                     result.extend(documents);
                 }
                 let mut merged = if multimodal {
@@ -1167,20 +1256,23 @@ pub fn to_multi_agent_messages(
                         },
                     )
                 };
-                apply_merged_cache_directive(&group, &mut merged);
+                let merged_directive = apply_merged_cache_directive(&group, &mut merged);
                 result.push(merged);
                 injected.push(false);
+                directives.push(merged_directive);
                 is_first_agent_group = false;
             }
             GroupType::ToolSequence => {
-                let (mut converted, flags) = to_dashscope_messages_flagged(group, multimodal)?;
+                let (mut converted, flags, group_directives) =
+                    to_dashscope_messages_flagged(group, multimodal)?;
                 result.append(&mut converted);
                 injected.extend(flags);
+                directives.extend(group_directives);
             }
         }
     }
 
-    apply_automatic_cache_control_excluding(&mut result, options, &injected);
+    apply_automatic_cache_control_excluding(&mut result, options, &injected, &directives);
     validate_document_url_limit(&result)?;
     Ok(result)
 }
@@ -1325,6 +1417,88 @@ mod tests {
             msgs[0].content.as_ref().and_then(|c| c.as_text()),
             Some("sunny")
         );
+    }
+
+    #[test]
+    fn two_tool_results_in_one_message_become_two_tool_messages() {
+        // Parallel tool calls leave one `MsgRole::Tool` message carrying several
+        // `ToolResultBlock`s. DashScope accepts a single `tool_call_id` per tool
+        // message, so both results must be fanned out instead of dropping all
+        // but the first.
+        let msg = Msg::tool_blocks(vec![
+            agentscope_core::ToolResultBlock::new(
+                "call_1",
+                "get_weather",
+                vec![ContentBlock::Text(TextBlock::new("sunny"))],
+            ),
+            agentscope_core::ToolResultBlock::new(
+                "call_2",
+                "get_weather",
+                vec![ContentBlock::Text(TextBlock::new("rainy"))],
+            ),
+        ]);
+        let msgs = convert(vec![msg.clone()], false);
+        assert_eq!(msgs.len(), 2, "both parallel results must reach the wire");
+        assert_eq!(msgs[0].role.as_deref(), Some("tool"));
+        assert_eq!(msgs[0].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(msgs[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            msgs[0].content.as_ref().and_then(|c| c.as_text()),
+            Some("sunny")
+        );
+        assert_eq!(msgs[1].role.as_deref(), Some("tool"));
+        assert_eq!(msgs[1].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(msgs[1].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            msgs[1].content.as_ref().and_then(|c| c.as_text()),
+            Some("rainy")
+        );
+        // The multimodal path fans out the same way.
+        let multimodal = convert(vec![msg.clone()], true);
+        assert_eq!(multimodal.len(), 2);
+        assert_eq!(multimodal[0].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(multimodal[1].tool_call_id.as_deref(), Some("call_2"));
+        // The canonical history keeps its single multi-result message.
+        assert_eq!(msg.content.len(), 2);
+    }
+
+    #[test]
+    fn an_explicit_cache_directive_stays_on_the_last_split_tool_result() {
+        let msg = Msg::builder()
+            .role(MsgRole::Tool)
+            .content(vec![
+                ContentBlock::ToolResult(agentscope_core::ToolResultBlock::new(
+                    "call_1",
+                    "get_weather",
+                    vec![ContentBlock::Text(TextBlock::new("sunny"))],
+                )),
+                ContentBlock::ToolResult(agentscope_core::ToolResultBlock::new(
+                    "call_2",
+                    "get_weather",
+                    vec![ContentBlock::Text(TextBlock::new("rainy"))],
+                )),
+            ])
+            .metadata_entry("_cache_control", serde_json::json!(true))
+            .build();
+        let value = serde_json::to_value(convert(vec![msg], false)).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 2);
+        assert_eq!(
+            value[0]["content"],
+            serde_json::json!("sunny"),
+            "earlier parallel results must stay unmarked: {value}"
+        );
+        assert_eq!(
+            value[1]["content"][0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"}),
+            "the cache boundary stays on the last result: {value}"
+        );
+    }
+
+    #[test]
+    fn a_single_tool_result_message_is_not_split() {
+        let msgs = convert(vec![Msg::tool("call_1", "get_weather", "sunny")], false);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].tool_call_id.as_deref(), Some("call_1"));
     }
 
     #[test]
@@ -1657,6 +1831,35 @@ mod tests {
         assert_eq!(
             value[1]["content"][0]["cache_control"]["type"],
             serde_json::json!("ephemeral")
+        );
+    }
+
+    #[test]
+    fn automatic_cache_control_skips_a_false_projection_and_lands_on_durable_history() {
+        // The harness marks transient tail projections `_cache_control = false`; the
+        // automatic breakpoint must land on the durable message before them (#4555).
+        let projection = Msg::builder()
+            .role(MsgRole::User)
+            .content(vec![ContentBlock::Text(TextBlock::new(
+                "runtime projection",
+            ))])
+            .metadata_entry("_cache_control", serde_json::json!(false))
+            .build();
+        let options = GenerateOptions {
+            cache_control: Some(true),
+            ..Default::default()
+        };
+        let converted = convert_with_options(vec![user("hello"), projection], false, &options);
+        let value = serde_json::to_value(&converted).unwrap();
+        assert_eq!(
+            value[0]["content"][0]["cache_control"]["type"],
+            serde_json::json!("ephemeral"),
+            "the durable message must carry the breakpoint: {value}"
+        );
+        assert_eq!(
+            value[1]["content"],
+            serde_json::json!("runtime projection"),
+            "the trailing projection must stay unmarked: {value}"
         );
     }
 

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use async_openai::config::OpenAIConfig;
+use async_openai::config::{Config as _, OpenAIConfig};
 use async_openai::error::OpenAIError;
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls, ChatCompletionNamedToolChoice,
@@ -56,6 +56,8 @@ use crate::common::error::{ErrorKind, ModelError};
 use crate::common::{diagnostics, resolve_capabilities_with, usage, ModelMap};
 
 pub mod compat;
+pub mod reasoning_replay;
+pub mod schema_flatten;
 
 /// Connection-establishment timeout for the underlying HTTP client.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -295,6 +297,37 @@ impl OpenAiChatModel {
             .unwrap_or_else(|| self.model_name.clone())
     }
 
+    /// Effective endpoint fingerprint: the merged per-call base URL (else the
+    /// client's configured base), normalized and hashed, plus the optional
+    /// custom endpoint path. Mirrors Java
+    /// `OpenAIReasoningReplayPolicy#endpointFingerprint(GenerateOptions)`.
+    fn endpoint_fingerprint(&self, effective_options: &GenerateOptions) -> Option<String> {
+        let base_url = effective_options
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| self.client.config().api_base());
+        reasoning_replay::endpoint_fingerprint(
+            Some(base_url),
+            effective_options.endpoint_path.as_deref(),
+        )
+    }
+
+    /// Provenance metadata stamped onto every response chunk of this model
+    /// (`_model_provider` / `_model_name` / `_model_endpoint`), mirroring Java
+    /// `ChatModelBase#attachProvenance`.
+    fn response_provenance(&self, options: &GenerateOptions) -> JsonMap {
+        let effective = GenerateOptions::merge_options(options, &self.default_options);
+        let model_name = self.effective_model_name(&effective);
+        let endpoint = self.endpoint_fingerprint(&effective);
+        reasoning_replay::provenance_metadata(
+            Some(reasoning_replay::PROVIDER_OPENAI),
+            Some(model_name.as_str()),
+            endpoint.as_deref(),
+        )
+    }
+
     /// Builds the serialized Chat Completions body for one call.
     ///
     /// Creation-time options ([`Self::with_default_options`], populated from
@@ -303,7 +336,7 @@ impl OpenAiChatModel {
     /// from [`Model::stream`] so the merge can be asserted without a network.
     pub fn prepare_body(
         &self,
-        messages: Vec<Msg>,
+        mut messages: Vec<Msg>,
         tools: Vec<ToolSchema>,
         options: GenerateOptions,
     ) -> (serde_json::Value, bool) {
@@ -318,6 +351,19 @@ impl OpenAiChatModel {
             }
         }
         let model_name = self.effective_model_name(&options);
+        let target_endpoint = self.endpoint_fingerprint(&options);
+        // Request-local isolation for model/endpoint-bound reasoning replay
+        // metadata (Java `OpenAIReasoningReplayPolicy#applyOutboundPolicy`):
+        // foreign, legacy (untagged) and reset-covered assistant turns lose
+        // `reasoning_details` / `thought_signature`, while the portable
+        // `reasoning_content` text, content blocks and tool calls survive. The
+        // owned `Msg` copies are mutated in place; persisted history is never
+        // touched (content blocks are copy-on-write `Arc`s).
+        reasoning_replay::gate_request_messages(
+            &mut messages,
+            &model_name,
+            target_endpoint.as_deref(),
+        );
         // Vendor-specific body params (e.g. `enable_thinking`) must reach the
         // wire: `CreateChatCompletionRequest` has no extension field, so the
         // typed request is serialized to a JSON object and the extra params
@@ -431,86 +477,180 @@ impl OpenAiChatModel {
                 return futures::stream::once(async move { Err(Error::Model(message)) }).boxed();
             }
         }
+        let provenance = self.response_provenance(&options);
         let (body, streaming) = self.prepare_body(messages, tools, options);
+        let can_repair = reasoning_replay::has_model_bound_reasoning(&body);
+        let repaired_body = reasoning_replay::without_model_bound_reasoning(&body);
+        let mut repaired_metadata = provenance.clone();
+        repaired_metadata.insert(
+            reasoning_replay::REASONING_REPLAY_RESET.to_string(),
+            serde_json::Value::Bool(true),
+        );
+        let primary = request_once(client.clone(), body, streaming);
+        let repaired = move || request_once(client, repaired_body, streaming);
+        repair_stream_on_reasoning_rejection(
+            primary,
+            can_repair,
+            repaired,
+            provenance,
+            repaired_metadata,
+        )
+    }
+}
 
-        // Non-streaming path. `GenerateOptions::stream == Some(false)` is what
-        // OpenAI-compatible backends that do not speak SSE expect (e.g. the
-        // Trinity-RFT adapter in Java calls `.stream(false)`); sending
-        // `stream: true` there is a protocol mismatch. The whole completion
-        // arrives as a single JSON object, so it is mapped to one
-        // `ChatResponse` and wrapped in a one-element stream to keep the trait
-        // shape unchanged.
-        //
-        // `create_byot` is used instead of `create` so the response can be
-        // decoded into [`OpenAiCompletionResponse`], which (like the streaming
-        // chunk type) preserves the non-standard `reasoning_content` field that
-        // `CreateChatCompletionResponse` would silently drop.
-        if !streaming {
-            let response = futures::stream::once(async move {
-                let completion = client
-                    .chat()
-                    .create_byot::<_, OpenAiCompletionResponse>(body)
-                    .await
-                    .map_err(map_openai_error)?;
-                completion_to_response(completion)
-            });
-            return Box::pin(response);
-        }
-
-        // create_stream_byot lets us deserialize each SSE chunk into a custom
-        // type that also captures `reasoning_content`, so thinking deltas can be
-        // streamed incrementally instead of being swallowed by the default
-        // `CreateChatCompletionStreamResponse` (which has no reasoning field).
-        let setup = futures::stream::once(async move {
-            client
+/// Runs one chat-completions attempt against the provider and maps the wire
+/// payload onto [`agentscope_core::model::ChatResponse`].
+///
+/// Extracted from `request_stream` so the one-shot reasoning-replay repair
+/// retry can re-issue the same call with a sanitized body (Java
+/// `OpenAIChatModel#executeRequest`).
+fn request_once(
+    client: Client<OpenAIConfig>,
+    body: serde_json::Value,
+    streaming: bool,
+) -> BoxStream<'static, Result<agentscope_core::model::ChatResponse>> {
+    // Non-streaming path. `GenerateOptions::stream == Some(false)` is what
+    // OpenAI-compatible backends that do not speak SSE expect (e.g. the
+    // Trinity-RFT adapter in Java calls `.stream(false)`); sending
+    // `stream: true` there is a protocol mismatch. The whole completion
+    // arrives as a single JSON object, so it is mapped to one
+    // `ChatResponse` and wrapped in a one-element stream to keep the trait
+    // shape unchanged.
+    //
+    // `create_byot` is used instead of `create` so the response can be
+    // decoded into [`OpenAiCompletionResponse`], which (like the streaming
+    // chunk type) preserves the non-standard `reasoning_content` field that
+    // `CreateChatCompletionResponse` would silently drop.
+    if !streaming {
+        let response = futures::stream::once(async move {
+            let completion = client
                 .chat()
-                .create_stream_byot::<_, OpenAiStreamChunk>(body)
+                .create_byot::<_, OpenAiCompletionResponse>(body)
                 .await
-                .map_err(map_openai_error)
+                .map_err(map_openai_error)?;
+            completion_to_response(completion)
         });
-        let chunks = setup
-            .map_ok(|s| s.map(|item| item.map_err(map_openai_error)))
-            .try_flatten()
-            .boxed();
+        return response.boxed();
+    }
 
-        // Yield one incremental `ChatResponse` per SSE chunk: text/thinking
-        // deltas are emitted immediately (token-by-token), while tool-call
-        // fragments are accumulated and flushed as a single block when the
-        // stream ends. This preserves true streaming for consumers that render
-        // `TextBlockDelta`/`ThinkingBlockDelta` events as they arrive.
-        let stream = futures::stream::unfold((chunks, StreamIncrementer::default()), |state| {
-            let (mut chunks, mut acc) = state;
-            async move {
-                loop {
-                    match chunks.next().await {
-                        Some(Ok(chunk)) => {
-                            // An in-band failure frame ends the call with a retryable
-                            // error instead of being accumulated.
-                            if let Some(err) = chunk_failure(&chunk) {
-                                return Some((Err(err), (chunks, acc)));
-                            }
-                            if let Some(resp) = acc.accumulate(&chunk) {
-                                return Some((Ok(resp), (chunks, acc)));
-                            }
-                            // No incremental content in this chunk; keep polling.
+    // create_stream_byot lets us deserialize each SSE chunk into a custom
+    // type that also captures `reasoning_content`, so thinking deltas can be
+    // streamed incrementally instead of being swallowed by the default
+    // `CreateChatCompletionStreamResponse` (which has no reasoning field).
+    let setup = futures::stream::once(async move {
+        client
+            .chat()
+            .create_stream_byot::<_, OpenAiStreamChunk>(body)
+            .await
+            .map_err(map_openai_error)
+    });
+    let chunks = setup
+        .map_ok(|s| s.map(|item| item.map_err(map_openai_error)))
+        .try_flatten()
+        .boxed();
+
+    // Yield one incremental `ChatResponse` per SSE chunk: text/thinking
+    // deltas are emitted immediately (token-by-token), while tool-call
+    // fragments are accumulated and flushed as a single block when the
+    // stream ends. This preserves true streaming for consumers that render
+    // `TextBlockDelta`/`ThinkingBlockDelta` events as they arrive.
+    let stream = futures::stream::unfold((chunks, StreamIncrementer::default()), |state| {
+        let (mut chunks, mut acc) = state;
+        async move {
+            loop {
+                match chunks.next().await {
+                    Some(Ok(chunk)) => {
+                        // An in-band failure frame ends the call with a retryable
+                        // error instead of being accumulated.
+                        if let Some(err) = chunk_failure(&chunk) {
+                            return Some((Err(err), (chunks, acc)));
                         }
-                        Some(Err(e)) => return Some((Err(e), (chunks, acc))),
-                        None => {
-                            let final_resp = acc.into_final();
-                            match final_resp {
-                                Some(resp) => {
-                                    return Some((resp, (chunks, StreamIncrementer::default())))
-                                }
-                                None => return None,
+                        if let Some(resp) = acc.accumulate(&chunk) {
+                            return Some((Ok(resp), (chunks, acc)));
+                        }
+                        // No incremental content in this chunk; keep polling.
+                    }
+                    Some(Err(e)) => return Some((Err(e), (chunks, acc))),
+                    None => {
+                        let final_resp = acc.into_final();
+                        match final_resp {
+                            Some(resp) => {
+                                return Some((resp, (chunks, StreamIncrementer::default())))
                             }
+                            None => return None,
                         }
                     }
                 }
             }
-        });
+        }
+    });
+    Box::pin(stream)
+}
 
-        Box::pin(stream)
-    }
+/// Stamps model provenance onto each response and, when the request carries
+/// model-bound reasoning metadata, retries **once** on a reasoning-replay HTTP
+/// 400 rejection that arrives before any response content was emitted.
+///
+/// Mirrors Java `OpenAIChatModel#doStream0`: the repaired request is a
+/// request-local copy with `reasoning_details` / `thought_signature` stripped
+/// (message text and `reasoning_content` are preserved), and every response of
+/// the repaired attempt is additionally stamped with
+/// `_reasoning_replay_reset = true` so later turns proactively strip
+/// model-bound metadata before it. Any other error — including unrelated HTTP
+/// 400s and errors after output started — propagates unchanged without a retry.
+fn repair_stream_on_reasoning_rejection(
+    primary: BoxStream<'static, Result<agentscope_core::model::ChatResponse>>,
+    can_repair: bool,
+    make_repair: impl FnOnce() -> BoxStream<'static, Result<agentscope_core::model::ChatResponse>>
+        + Send
+        + 'static,
+    provenance: JsonMap,
+    repaired_metadata: JsonMap,
+) -> BoxStream<'static, Result<agentscope_core::model::ChatResponse>> {
+    Box::pin(async_stream::stream! {
+        let mut emitted = false;
+        let mut make_repair = Some(make_repair);
+        let mut repaired: Option<BoxStream<'static, Result<agentscope_core::model::ChatResponse>>> =
+            None;
+        let mut primary = primary;
+        while let Some(item) = primary.next().await {
+            match item {
+                Ok(mut response) => {
+                    if !response.content.is_empty() {
+                        emitted = true;
+                    }
+                    reasoning_replay::attach_metadata(&mut response, &provenance);
+                    yield Ok(response);
+                }
+                Err(error) => {
+                    if can_repair
+                        && !emitted
+                        && reasoning_replay::is_reasoning_replay_rejection(&error)
+                    {
+                        tracing::warn!(
+                            error = %error,
+                            "model rejected replayed reasoning metadata before first output; \
+                             retrying once without model-bound reasoning metadata"
+                        );
+                        if let Some(make) = make_repair.take() {
+                            repaired = Some(make());
+                        }
+                    } else {
+                        yield Err(error);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(mut repaired) = repaired {
+            while let Some(item) = repaired.next().await {
+                yield item.map(|mut response| {
+                    reasoning_replay::attach_metadata(&mut response, &repaired_metadata);
+                    response
+                });
+            }
+        }
+    })
 }
 
 #[async_trait::async_trait]
@@ -1116,7 +1256,12 @@ fn to_request_messages(messages: Vec<Msg>, reasoning_passback: bool) -> RequestM
     let mut reasoning_details = Vec::new();
     let mut cache_directives = Vec::new();
     let mut tool_signatures = Vec::new();
-    for msg in messages {
+    // OpenAI carries one `tool_call_id` per tool message: a tool-role message
+    // holding the results of parallel tool calls is fanned out first, keeping a
+    // `_cache_control` directive on the last copy only. The canonical history
+    // keeps its single multi-result message.
+    let expanded = crate::common::expand_tool_results(&messages);
+    for msg in expanded.iter() {
         let cache_directive = metadata_cache_directive(&msg);
         match msg.role {
             MsgRole::System => {
@@ -1412,9 +1557,33 @@ fn apply_cache_control(
         );
         return;
     }
-    let mut candidates = vec![messages.len() - 1];
-    for (index, message) in messages.iter().enumerate() {
+    // Walk backwards from the tail: system messages, messages with no cacheable content and
+    // messages explicitly marked `_cache_control = false` (e.g. the harness's trailing
+    // projections) are skipped, and an explicit `true` stops the walk because the breakpoint
+    // already sits there. Otherwise the last durable message is marked so the cached prefix
+    // stays reusable across turns (#4555).
+    let mut candidates: Vec<usize> = Vec::new();
+    for index in (0..messages.len()).rev() {
+        let message = &messages[index];
         if message.get("role").and_then(|role| role.as_str()) == Some("system") {
+            continue;
+        }
+        if !has_cacheable_content(message) {
+            continue;
+        }
+        match directives.get(index).copied().flatten() {
+            Some(true) => break,
+            Some(false) => continue,
+            None => {
+                candidates.push(index);
+                break;
+            }
+        }
+    }
+    for (index, message) in messages.iter().enumerate() {
+        if message.get("role").and_then(|role| role.as_str()) == Some("system")
+            && has_cacheable_content(message)
+        {
             candidates.push(index);
         }
     }
@@ -1425,13 +1594,11 @@ fn apply_cache_control(
         if directives.get(index).copied().flatten().is_some() {
             continue;
         }
-        if let Some(message) = messages.get_mut(index) {
-            if message_has_cache_marker(message) {
-                continue;
-            }
-            set_cache_control_on_content(message);
-            marker_count += 1;
+        if message_has_cache_marker(&messages[index]) {
+            continue;
         }
+        set_cache_control_on_content(&mut messages[index]);
+        marker_count += 1;
     }
 }
 
@@ -1446,6 +1613,10 @@ fn set_cache_control_on_content(message: &mut serde_json::Value) {
     };
     match object.get_mut("content") {
         Some(serde_json::Value::String(text)) => {
+            // An empty string has no cacheable content: do not turn it into a marked part.
+            if text.is_empty() {
+                return;
+            }
             let mut part = serde_json::json!({ "type": "text", "text": text.clone() });
             if let Some(part_object) = part.as_object_mut() {
                 part_object.insert(CACHE_CONTROL_FIELD.to_string(), ephemeral_cache_control());
@@ -1453,16 +1624,34 @@ fn set_cache_control_on_content(message: &mut serde_json::Value) {
             *object.get_mut("content").expect("content") = serde_json::Value::Array(vec![part]);
         }
         Some(serde_json::Value::Array(parts)) => {
-            if let Some(part) = parts.last_mut() {
-                if !has_cache_marker(part) {
-                    if let Some(part_object) = part.as_object_mut() {
-                        part_object
-                            .insert(CACHE_CONTROL_FIELD.to_string(), ephemeral_cache_control());
-                    }
+            let Some(part) = parts.iter_mut().rev().find(|part| part_is_cacheable(part)) else {
+                return;
+            };
+            if !has_cache_marker(part) {
+                if let Some(part_object) = part.as_object_mut() {
+                    part_object.insert(CACHE_CONTROL_FIELD.to_string(), ephemeral_cache_control());
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// A content part can carry `cache_control` unless it is an empty text part.
+fn part_is_cacheable(part: &serde_json::Value) -> bool {
+    match part.get("text") {
+        None => true,
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Whether a serialized message carries anything a cache marker could attach to.
+fn has_cacheable_content(message: &serde_json::Value) -> bool {
+    match message.get("content") {
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(serde_json::Value::Array(parts)) => parts.iter().rev().any(part_is_cacheable),
+        _ => false,
     }
 }
 
@@ -1503,7 +1692,11 @@ fn to_request_tools(tools: Vec<ToolSchema>) -> Option<Vec<ChatCompletionTools>> 
                 let parameters = if t.parameters.is_empty() {
                     None
                 } else {
-                    Some(serde_json::Value::Object(t.parameters))
+                    // Inline local `$ref`/`$defs` before sending: many OpenAI-compatible
+                    // endpoints reject or misread shared-type definition blocks (#4728).
+                    Some(schema_flatten::flatten(&serde_json::Value::Object(
+                        t.parameters,
+                    )))
                 };
                 let description = if t.description.is_empty() {
                     None
@@ -2962,6 +3155,47 @@ mod tests {
     }
 
     #[test]
+    fn two_tool_results_in_one_message_become_two_tool_messages() {
+        // A parallel tool batch arrives as one `MsgRole::Tool` message holding
+        // several `ToolResultBlock`s; every `tool_call_id` must reach the wire
+        // and the cache boundary stays on the last split result only.
+        let tool = Msg::builder()
+            .role(MsgRole::Tool)
+            .content(vec![
+                ContentBlock::ToolResult(ToolResultBlock::new(
+                    "call_1",
+                    "get_weather",
+                    vec![ContentBlock::Text(TextBlock::new("sunny"))],
+                )),
+                ContentBlock::ToolResult(ToolResultBlock::new(
+                    "call_2",
+                    "get_weather",
+                    vec![ContentBlock::Text(TextBlock::new("rainy"))],
+                )),
+            ])
+            .metadata_entry("_cache_control", serde_json::json!(true))
+            .build();
+        let RequestMessages {
+            messages,
+            cache_directives,
+            ..
+        } = to_request_messages(vec![tool], false);
+        let ids = messages
+            .iter()
+            .map(|message| match message {
+                ChatCompletionRequestMessage::Tool(tool) => tool.tool_call_id.clone(),
+                other => panic!("expected a tool message, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["call_1".to_string(), "call_2".to_string()]);
+        assert_eq!(cache_directives, vec![Some(false), Some(true)]);
+        // A single-result tool message is passed through untouched.
+        let single = to_request_messages(vec![Msg::tool("call_1", "get_weather", "sunny")], false);
+        assert_eq!(single.messages.len(), 1);
+        assert_eq!(single.cache_directives, vec![None]);
+    }
+
+    #[test]
     fn reasoning_passback_stays_aligned_when_tool_message_fans_out() {
         let assistant = Msg::builder()
             .role(MsgRole::Assistant)
@@ -3058,6 +3292,34 @@ mod tests {
     #[test]
     fn empty_tools_yield_none() {
         assert!(to_request_tools(vec![]).is_none());
+    }
+
+    #[test]
+    fn tool_parameters_inline_local_refs_before_sending() {
+        // Shared-type definition blocks are inlined (and dropped) so compatible endpoints
+        // receive a self-contained schema (#4728).
+        let parameters = serde_json::json!({
+            "type": "object",
+            "properties": { "city": { "$ref": "#/$defs/City" } },
+            "$defs": { "City": { "type": "string", "description": "city name" } }
+        });
+        let schema = ToolSchema::new("get_weather", "weather")
+            .parameters(parameters.as_object().expect("parameters object").clone());
+        let tools = to_request_tools(vec![schema]).expect("tool list");
+        let value = serde_json::to_value(&tools[0]).expect("tool json");
+        assert_eq!(
+            value["function"]["parameters"]["properties"]["city"]["type"],
+            serde_json::json!("string"),
+            "{value}"
+        );
+        assert_eq!(
+            value["function"]["parameters"]["properties"]["city"]["description"],
+            serde_json::json!("city name")
+        );
+        assert!(
+            value["function"]["parameters"].get("$defs").is_none(),
+            "definition blocks must be dropped: {value}"
+        );
     }
 
     #[test]
@@ -3608,14 +3870,24 @@ mod tests {
             serde_json::json!("sig-1")
         );
 
-        let ctx = ModelCreationContext::new("openai", "gateway-chat").api_key("sk-test");
+        let base_url = "https://gateway.invalid/v1";
+        let ctx = ModelCreationContext::new("openai", "gateway-chat")
+            .api_key("sk-test")
+            .base_url(base_url);
         let model = OpenAiChatModel::from_context(&ctx).expect("model");
+        // Model-bound reasoning metadata is only replayed back to the same
+        // model + endpoint (provenance stamped on the response).
         let assistant = Msg::builder()
             .role(MsgRole::Assistant)
             .content(vec![
                 ContentBlock::Thinking(thinking),
                 ContentBlock::ToolUse(tool),
             ])
+            .metadata(reasoning_replay::provenance_metadata(
+                Some(reasoning_replay::PROVIDER_OPENAI),
+                Some("gateway-chat"),
+                reasoning_replay::endpoint_fingerprint(Some(base_url), None).as_deref(),
+            ))
             .build();
         let (body, _) = model.prepare_body(
             vec![Msg::user("hi"), assistant],
@@ -3656,11 +3928,19 @@ mod tests {
             other => panic!("expected Thinking, got {other:?}"),
         };
 
-        let ctx = ModelCreationContext::new("openai", "gateway-chat").api_key("sk-test");
+        let base_url = "https://gateway.invalid/v1";
+        let ctx = ModelCreationContext::new("openai", "gateway-chat")
+            .api_key("sk-test")
+            .base_url(base_url);
         let model = OpenAiChatModel::from_context(&ctx).expect("model");
         let assistant = Msg::builder()
             .role(MsgRole::Assistant)
             .content(vec![ContentBlock::Thinking(thinking.clone())])
+            .metadata(reasoning_replay::provenance_metadata(
+                Some(reasoning_replay::PROVIDER_OPENAI),
+                Some("gateway-chat"),
+                reasoning_replay::endpoint_fingerprint(Some(base_url), None).as_deref(),
+            ))
             .build();
         let (body, _) = model.prepare_body(
             vec![Msg::user("hi"), assistant],
@@ -3681,6 +3961,511 @@ mod tests {
             thinking.metadata.as_ref().unwrap()[ThinkingBlock::METADATA_REASONING_DETAILS][1]
                 ["index"],
             serde_json::json!(1)
+        );
+    }
+
+    fn assistant_with_provenance(model: &str, base_url: &str, details: serde_json::Value) -> Msg {
+        let mut thinking = ThinkingBlock::new("step 1 thinking");
+        thinking.metadata.get_or_insert_with(JsonMap::new).insert(
+            ThinkingBlock::METADATA_REASONING_DETAILS.to_string(),
+            details,
+        );
+        let mut tool = ToolUseBlock::new("call_1", "lookup", JsonMap::new());
+        tool.input.insert("q".to_string(), serde_json::json!("a"));
+        tool.metadata.insert(
+            ToolUseBlock::METADATA_THOUGHT_SIGNATURE.to_string(),
+            serde_json::json!("sig-minimax"),
+        );
+        Msg::builder()
+            .role(MsgRole::Assistant)
+            .content(vec![
+                ContentBlock::Thinking(thinking),
+                ContentBlock::Text(TextBlock::new("minimax answer")),
+                ContentBlock::ToolUse(tool),
+            ])
+            .metadata(reasoning_replay::provenance_metadata(
+                Some(reasoning_replay::PROVIDER_OPENAI),
+                Some(model),
+                reasoning_replay::endpoint_fingerprint(Some(base_url), None).as_deref(),
+            ))
+            .build()
+    }
+
+    fn gateway_model(model: &str, base_url: &str) -> OpenAiChatModel {
+        OpenAiChatModel::new(
+            model,
+            Some("test-key".to_string()),
+            Some(base_url.to_string()),
+        )
+        .expect("model")
+        .with_reasoning_passback(true)
+    }
+
+    fn text_chat_response(text: &str) -> agentscope_core::model::ChatResponse {
+        agentscope_core::model::ChatResponse::new(
+            "resp",
+            vec![ContentBlock::Text(TextBlock::new(text))],
+            ChatUsage::default(),
+            None,
+            Some("stop".to_string()),
+        )
+    }
+
+    #[test]
+    fn cross_model_reasoning_metadata_is_isolated_per_model_endpoint_and_provenance() {
+        let base_url = "https://gateway.example/v1";
+        let details = serde_json::json!([{
+            "id": "reasoning-text-1",
+            "type": "reasoning.text",
+            "format": "MiniMax-response-v1",
+            "index": 0,
+            "text": "step 1 thinking"
+        }]);
+        let history = assistant_with_provenance("MiniMax-M3", base_url, details);
+        let persisted = history.clone();
+
+        // 1. Cross-model replay on the same gateway: model-bound metadata is
+        // stripped while portable reasoning_content / content / tool_calls stay.
+        let kimi = gateway_model("kimi-k2.8-preview", base_url);
+        let (body, _) = kimi.prepare_body(
+            vec![Msg::user("start"), history.clone(), Msg::user("follow up")],
+            vec![],
+            GenerateOptions::default(),
+        );
+        let assistant = &body["messages"][1];
+        assert!(
+            assistant.get("reasoning_details").is_none(),
+            "foreign reasoning_details must be stripped: {body}"
+        );
+        assert!(assistant["tool_calls"][0]["function"]
+            .get("thought_signature")
+            .is_none());
+        assert_eq!(
+            assistant["reasoning_content"],
+            serde_json::json!("step 1 thinking")
+        );
+        assert_eq!(assistant["content"], serde_json::json!("minimax answer"));
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["name"],
+            serde_json::json!("lookup")
+        );
+        // The persisted message was not mutated by the request-local gating.
+        assert_eq!(history, persisted);
+
+        // 2. Same model + same endpoint (trailing-slash variation): preserved,
+        // without the streaming index.
+        let same = gateway_model("MiniMax-M3", "https://gateway.example/v1/");
+        let (body, _) = same.prepare_body(
+            vec![Msg::user("start"), history.clone(), Msg::user("continue")],
+            vec![],
+            GenerateOptions::default(),
+        );
+        let assistant = &body["messages"][1];
+        assert_eq!(
+            assistant["reasoning_details"][0]["type"],
+            serde_json::json!("reasoning.text")
+        );
+        assert!(assistant["reasoning_details"][0].get("index").is_none());
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["thought_signature"],
+            serde_json::json!("sig-minimax")
+        );
+
+        // 3. Same model name on a different endpoint: stripped.
+        let moved = gateway_model("MiniMax-M3", "https://gateway-b.example/v1");
+        let (body, _) = moved.prepare_body(
+            vec![Msg::user("start"), history, Msg::user("switch host")],
+            vec![],
+            GenerateOptions::default(),
+        );
+        let assistant = &body["messages"][1];
+        assert!(assistant.get("reasoning_details").is_none());
+        assert!(assistant["tool_calls"][0]["function"]
+            .get("thought_signature")
+            .is_none());
+        assert_eq!(
+            assistant["reasoning_content"],
+            serde_json::json!("step 1 thinking")
+        );
+    }
+
+    #[test]
+    fn legacy_untagged_history_and_invalid_reasoning_detail_types_are_not_replayed() {
+        let base_url = "https://gateway.example/v1";
+        let kimi = gateway_model("kimi-k2.8-preview", base_url);
+
+        let mut thinking = ThinkingBlock::new("legacy thinking");
+        thinking.metadata.get_or_insert_with(JsonMap::new).insert(
+            ThinkingBlock::METADATA_REASONING_DETAILS.to_string(),
+            serde_json::json!([{
+                "id": "reasoning-text-1",
+                "type": "reasoning.text",
+                "text": "legacy thinking"
+            }]),
+        );
+        let mut tool = ToolUseBlock::new("call_legacy", "lookup", JsonMap::new());
+        tool.metadata.insert(
+            ToolUseBlock::METADATA_THOUGHT_SIGNATURE.to_string(),
+            serde_json::json!("sig-legacy"),
+        );
+        let legacy = Msg::builder()
+            .role(MsgRole::Assistant)
+            .content(vec![
+                ContentBlock::Thinking(thinking),
+                ContentBlock::Text(TextBlock::new("legacy reply")),
+                ContentBlock::ToolUse(tool),
+            ])
+            .build();
+        assert!(!reasoning_replay::has_provenance(&legacy));
+        let (body, _) = kimi.prepare_body(
+            vec![Msg::user("hi"), legacy],
+            vec![],
+            GenerateOptions::default(),
+        );
+        let assistant = &body["messages"][1];
+        assert!(assistant.get("reasoning_details").is_none());
+        assert!(assistant["tool_calls"][0]["function"]
+            .get("thought_signature")
+            .is_none());
+        assert_eq!(
+            assistant["reasoning_content"],
+            serde_json::json!("legacy thinking")
+        );
+        assert_eq!(assistant["content"], serde_json::json!("legacy reply"));
+
+        // Same model/endpoint carrying a malformed detail type is stripped too.
+        let bad_type = assistant_with_provenance(
+            "kimi-k2.8-preview",
+            base_url,
+            serde_json::json!([{
+                "id": "rs_bad",
+                "type": "text",
+                "text": "bad type thinking"
+            }]),
+        );
+        let (body, _) = kimi.prepare_body(
+            vec![Msg::user("hi"), bad_type],
+            vec![],
+            GenerateOptions::default(),
+        );
+        let assistant = &body["messages"][1];
+        assert!(assistant.get("reasoning_details").is_none());
+        assert!(assistant["tool_calls"][0]["function"]
+            .get("thought_signature")
+            .is_none());
+        assert_eq!(
+            assistant["reasoning_content"],
+            serde_json::json!("step 1 thinking")
+        );
+    }
+
+    #[test]
+    fn reset_marker_strips_model_bound_reasoning_before_the_boundary() {
+        let base_url = "https://gateway.example/v1";
+        let kimi = gateway_model("kimi-k2.8-preview", base_url);
+        let prior = assistant_with_provenance(
+            "kimi-k2.8-preview",
+            base_url,
+            serde_json::json!([{
+                "id": "rs_1",
+                "type": "reasoning.text",
+                "text": "step 1 thinking"
+            }]),
+        );
+        let mut repaired = assistant_with_provenance(
+            "kimi-k2.8-preview",
+            base_url,
+            serde_json::json!([{
+                "id": "rs_2",
+                "type": "reasoning.text",
+                "index": 0,
+                "text": "repaired thought"
+            }]),
+        );
+        // Distinct call ids: signatures are injected per call id across the body, so a shared
+        // id would (in this synthetic test only) leak the repaired turn's signature onto the
+        // earlier turn.
+        for block in repaired.content_mut().iter_mut() {
+            if let ContentBlock::ToolUse(tool) = block {
+                tool.id = "call_2".to_string();
+            }
+        }
+        repaired.metadata.insert(
+            reasoning_replay::REASONING_REPLAY_RESET.to_string(),
+            serde_json::json!(true),
+        );
+        let (body, _) = kimi.prepare_body(
+            vec![
+                Msg::user("q1"),
+                prior,
+                Msg::user("q2"),
+                repaired,
+                Msg::user("q3"),
+            ],
+            vec![],
+            GenerateOptions::default(),
+        );
+        let before_reset = &body["messages"][1];
+        assert!(before_reset.get("reasoning_details").is_none());
+        assert!(before_reset["tool_calls"][0]["function"]
+            .get("thought_signature")
+            .is_none());
+        assert_eq!(
+            before_reset["reasoning_content"],
+            serde_json::json!("step 1 thinking")
+        );
+        let after_reset = &body["messages"][3];
+        assert_eq!(
+            after_reset["reasoning_details"][0]["id"],
+            serde_json::json!("rs_2")
+        );
+        assert!(after_reset["reasoning_details"][0].get("index").is_none());
+    }
+
+    #[test]
+    fn response_provenance_records_provider_model_and_endpoint() {
+        let base_url = "https://gateway.invalid/v1";
+        let model = OpenAiChatModel::new(
+            "MiniMax-M3",
+            Some("test-key".to_string()),
+            Some(base_url.to_string()),
+        )
+        .expect("model");
+        let provenance = model.response_provenance(&GenerateOptions::default());
+        assert_eq!(
+            provenance[reasoning_replay::MODEL_PROVIDER],
+            serde_json::json!("openai")
+        );
+        assert_eq!(
+            provenance[reasoning_replay::MODEL_NAME],
+            serde_json::json!("MiniMax-M3")
+        );
+        assert_eq!(
+            provenance[reasoning_replay::MODEL_ENDPOINT],
+            serde_json::json!(reasoning_replay::endpoint_fingerprint(Some(base_url), None).unwrap())
+        );
+        // A per-call model override changes the stamped model name.
+        let override_options = GenerateOptions {
+            model_name: Some("kimi-k2.8-preview".to_string()),
+            ..Default::default()
+        };
+        let provenance = model.response_provenance(&override_options);
+        assert_eq!(
+            provenance[reasoning_replay::MODEL_NAME],
+            serde_json::json!("kimi-k2.8-preview")
+        );
+        // A custom endpoint path participates in the endpoint fingerprint.
+        let path_options = GenerateOptions {
+            endpoint_path: Some("/custom/chat".to_string()),
+            ..Default::default()
+        };
+        let provenance = model.response_provenance(&path_options);
+        assert_eq!(
+            provenance[reasoning_replay::MODEL_ENDPOINT],
+            serde_json::json!(reasoning_replay::endpoint_fingerprint(
+                Some(base_url),
+                Some("/custom/chat")
+            )
+            .unwrap())
+        );
+    }
+
+    #[test]
+    fn reasoning_replay_rejection_retries_once_with_reset_marker() {
+        use futures::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let provenance = reasoning_replay::provenance_metadata(
+            Some(reasoning_replay::PROVIDER_OPENAI),
+            Some("kimi-k2.8-preview"),
+            reasoning_replay::endpoint_fingerprint(Some("https://gateway.example/v1"), None)
+                .as_deref(),
+        );
+        let mut repaired_metadata = provenance.clone();
+        repaired_metadata.insert(
+            reasoning_replay::REASONING_REPLAY_RESET.to_string(),
+            serde_json::json!(true),
+        );
+        let rejection = Error::http_status(
+            400,
+            "[openai] the reasoning_details at position 1 entry 0 has an invalid type \
+             (kind=invalid_request_error)",
+        );
+        let repair_calls = Arc::new(AtomicUsize::new(0));
+        let calls = repair_calls.clone();
+        let primary: BoxStream<'static, Result<agentscope_core::model::ChatResponse>> =
+            futures::stream::iter(vec![Err(rejection)]).boxed();
+        let stream = repair_stream_on_reasoning_rejection(
+            primary,
+            true,
+            move || -> BoxStream<'static, Result<agentscope_core::model::ChatResponse>> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                futures::stream::once(async { Ok(text_chat_response("repaired answer")) }).boxed()
+            },
+            provenance,
+            repaired_metadata,
+        );
+        let items: Vec<_> = futures::executor::block_on(stream.collect::<Vec<_>>());
+        assert_eq!(
+            repair_calls.load(Ordering::SeqCst),
+            1,
+            "the repair retry happens exactly once"
+        );
+        assert_eq!(items.len(), 1);
+        let response = items[0].as_ref().expect("repaired response");
+        assert_eq!(response.content.len(), 1);
+        assert_eq!(
+            response.metadata[reasoning_replay::MODEL_PROVIDER],
+            serde_json::json!("openai")
+        );
+        assert_eq!(
+            response.metadata[reasoning_replay::MODEL_NAME],
+            serde_json::json!("kimi-k2.8-preview")
+        );
+        assert_eq!(
+            response.metadata[reasoning_replay::REASONING_REPLAY_RESET],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn unrelated_or_post_output_errors_are_not_repaired() {
+        use futures::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let provenance = reasoning_replay::provenance_metadata(
+            Some(reasoning_replay::PROVIDER_OPENAI),
+            Some("kimi-k2.8-preview"),
+            None,
+        );
+        let repaired_metadata = provenance.clone();
+        let repair_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Unrelated HTTP 400 is forwarded untouched and never retried.
+        let calls = repair_calls.clone();
+        let primary: BoxStream<'static, Result<agentscope_core::model::ChatResponse>> =
+            futures::stream::iter(vec![Err(Error::http_status(
+                400,
+                "max_tokens must be positive",
+            ))])
+            .boxed();
+        let stream = repair_stream_on_reasoning_rejection(
+            primary,
+            true,
+            move || -> BoxStream<'static, Result<agentscope_core::model::ChatResponse>> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                futures::stream::empty::<Result<agentscope_core::model::ChatResponse>>().boxed()
+            },
+            provenance.clone(),
+            repaired_metadata.clone(),
+        );
+        let items: Vec<_> = futures::executor::block_on(stream.collect::<Vec<_>>());
+        assert_eq!(repair_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(items.len(), 1);
+        let error = items[0].as_ref().expect_err("400 propagates");
+        assert_eq!(error.http_status_code(), Some(400));
+
+        // 2. A reasoning 400 after output was already emitted is not repaired.
+        let calls = repair_calls.clone();
+        let primary: BoxStream<'static, Result<agentscope_core::model::ChatResponse>> =
+            futures::stream::iter(vec![
+                Ok(text_chat_response("partial output")),
+                Err(Error::http_status(400, "reasoning_details rejected")),
+            ])
+            .boxed();
+        let stream = repair_stream_on_reasoning_rejection(
+            primary,
+            true,
+            move || -> BoxStream<'static, Result<agentscope_core::model::ChatResponse>> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                futures::stream::empty::<Result<agentscope_core::model::ChatResponse>>().boxed()
+            },
+            provenance.clone(),
+            repaired_metadata.clone(),
+        );
+        let items: Vec<_> = futures::executor::block_on(stream.collect::<Vec<_>>());
+        assert_eq!(repair_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(items.len(), 2);
+        let first = items[0].as_ref().expect("first chunk");
+        assert_eq!(
+            first.metadata[reasoning_replay::MODEL_PROVIDER],
+            serde_json::json!("openai")
+        );
+        assert!(first
+            .metadata
+            .get(reasoning_replay::REASONING_REPLAY_RESET)
+            .is_none());
+        assert!(items[1].is_err());
+
+        // 3. Without model-bound metadata in the request no retry is attempted.
+        let calls = repair_calls.clone();
+        let primary: BoxStream<'static, Result<agentscope_core::model::ChatResponse>> =
+            futures::stream::iter(vec![Err(Error::http_status(
+                400,
+                "reasoning_details rejected",
+            ))])
+            .boxed();
+        let stream = repair_stream_on_reasoning_rejection(
+            primary,
+            false,
+            move || -> BoxStream<'static, Result<agentscope_core::model::ChatResponse>> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                futures::stream::empty::<Result<agentscope_core::model::ChatResponse>>().boxed()
+            },
+            provenance,
+            repaired_metadata,
+        );
+        let items: Vec<_> = futures::executor::block_on(stream.collect::<Vec<_>>());
+        assert_eq!(repair_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_err());
+    }
+
+    #[test]
+    fn repair_retry_body_only_strips_model_bound_reasoning() {
+        let base_url = "https://gateway.example/v1";
+        let kimi = gateway_model("kimi-k2.8-preview", base_url);
+        let history = assistant_with_provenance(
+            "kimi-k2.8-preview",
+            base_url,
+            serde_json::json!([{
+                "id": "rs_1",
+                "type": "reasoning.text",
+                "text": "prior thought"
+            }]),
+        );
+        let (body, _) = kimi.prepare_body(
+            vec![Msg::user("q1"), history, Msg::user("q2")],
+            vec![],
+            GenerateOptions::default(),
+        );
+        assert!(reasoning_replay::has_model_bound_reasoning(&body));
+
+        let repaired = reasoning_replay::without_model_bound_reasoning(&body);
+        assert!(!reasoning_replay::has_model_bound_reasoning(&repaired));
+        let assistant = &repaired["messages"][1];
+        assert!(assistant.get("reasoning_details").is_none());
+        assert!(assistant["tool_calls"][0]["function"]
+            .get("thought_signature")
+            .is_none());
+        assert_eq!(
+            assistant["reasoning_content"],
+            serde_json::json!("step 1 thinking")
+        );
+        assert_eq!(assistant["content"], serde_json::json!("minimax answer"));
+        // Everything outside the model-bound reasoning metadata is identical.
+        assert_eq!(repaired["model"], body["model"]);
+        assert_eq!(repaired["messages"][0], body["messages"][0]);
+        assert_eq!(repaired["messages"][2], body["messages"][2]);
+        assert_eq!(
+            assistant["tool_calls"][0]["id"],
+            body["messages"][1]["tool_calls"][0]["id"]
+        );
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["arguments"],
+            body["messages"][1]["tool_calls"][0]["function"]["arguments"]
         );
     }
 
@@ -4124,6 +4909,55 @@ mod tests {
             wire[1]["content"],
             serde_json::json!("hello"),
             "an unmarked middle message keeps its plain string content: {body:?}"
+        );
+    }
+
+    #[test]
+    fn automatic_cache_control_skips_a_false_projection_and_lands_on_durable_history() {
+        // The harness marks transient tail projections `_cache_control = false`; the
+        // automatic breakpoint must land on the durable message before them (#4555).
+        let projection = Msg::builder()
+            .role(MsgRole::User)
+            .text_content("runtime projection")
+            .metadata_entry(
+                agentscope_core::metadata_keys::CACHE_CONTROL,
+                serde_json::json!(false),
+            )
+            .build();
+        let options = GenerateOptions {
+            cache_control: Some(true),
+            ..Default::default()
+        };
+        let (body, _) = cache_capable_model().prepare_body(
+            vec![Msg::system("be helpful"), Msg::user("hello"), projection],
+            vec![],
+            options,
+        );
+        let wire = body["messages"].as_array().expect("messages");
+        assert_eq!(
+            wire[1]["content"][0]["cache_control"]["type"], "ephemeral",
+            "the durable message must carry the breakpoint: {body:?}"
+        );
+        assert_eq!(
+            wire[2]["content"],
+            serde_json::json!("runtime projection"),
+            "the trailing projection must stay unmarked: {body:?}"
+        );
+    }
+
+    #[test]
+    fn automatic_cache_control_skips_an_empty_text_message() {
+        let empty = Msg::builder().role(MsgRole::User).text_content("").build();
+        let options = GenerateOptions {
+            cache_control: Some(true),
+            ..Default::default()
+        };
+        let (body, _) =
+            cache_capable_model().prepare_body(vec![Msg::user("hello"), empty], vec![], options);
+        let wire = body["messages"].as_array().expect("messages");
+        assert_eq!(
+            wire[0]["content"][0]["cache_control"]["type"], "ephemeral",
+            "a message with no cacheable content is skipped: {body:?}"
         );
     }
 

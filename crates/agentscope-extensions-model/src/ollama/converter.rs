@@ -554,6 +554,35 @@ mod tests {
     }
 
     #[test]
+    fn two_tool_results_in_one_message_become_two_tool_messages() {
+        // Parallel tool calls arrive as one `MsgRole::Tool` message with several
+        // `ToolResultBlock`s; every result must reach the wire.
+        let msg = Msg::tool_blocks(vec![
+            agentscope_core::ToolResultBlock::new(
+                "call-1",
+                "get_weather",
+                vec![ContentBlock::Text(agentscope_core::TextBlock::new("sunny"))],
+            ),
+            agentscope_core::ToolResultBlock::new(
+                "call-2",
+                "get_weather",
+                vec![ContentBlock::Text(agentscope_core::TextBlock::new("rainy"))],
+            ),
+        ]);
+        let out = to_ollama_messages(vec![msg]).unwrap();
+        assert_eq!(out.len(), 2, "both parallel results must reach the wire");
+        assert_eq!(out[0].role.as_deref(), Some("tool"));
+        assert_eq!(out[0].tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(out[0].content.as_deref(), Some("sunny"));
+        assert_eq!(out[1].role.as_deref(), Some("tool"));
+        assert_eq!(out[1].tool_call_id.as_deref(), Some("call-2"));
+        assert_eq!(out[1].content.as_deref(), Some("rainy"));
+        // A single-result tool message still becomes exactly one tool message.
+        let single = to_ollama_messages(vec![Msg::tool("call-1", "search", "42")]).unwrap();
+        assert_eq!(single.len(), 1);
+    }
+
+    #[test]
     fn base64_image_is_inlined_but_remote_errors_by_default() {
         let base64_msg = Msg::user_blocks(vec![ContentBlock::Image(ImageBlock::new(
             Source::Base64(Base64Source::new("image/png", "QUJD")),
