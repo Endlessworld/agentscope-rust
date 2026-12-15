@@ -62,8 +62,9 @@ impl ToolExecutor {
         let tool = toolkit
             .get_tool_with(&call.name, view)
             .ok_or_else(|| tool_not_found(&call.name))?;
-        // 2. External short-circuit (suspended semantics).
-        if tool.is_external() {
+        // 2. External short-circuit (suspended semantics): intrinsically external tools and
+        //    names routed externally by the toolkit (`Toolkit::route_externally`).
+        if tool.is_external() || toolkit.is_routed_externally(&call.name) {
             return Err(Error::Tool(format!(
                 "Tool '{}' is external and cannot be executed by the framework",
                 call.name

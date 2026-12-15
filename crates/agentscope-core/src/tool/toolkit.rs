@@ -24,6 +24,8 @@ pub struct Toolkit {
     mcp_client_names: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Tool name → sub-agent entry point (Java `RegisteredToolFunction.subAgent`).
     sub_agent_names: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Names routed to the external-tool path by [`Toolkit::route_externally`].
+    external_names: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl Default for Toolkit {
@@ -36,6 +38,7 @@ impl Default for Toolkit {
             presets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_client_names: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sub_agent_names: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            external_names: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 }
@@ -89,6 +92,7 @@ impl Toolkit {
         let presets = self.presets.lock().unwrap().clone();
         let mcp_client_names = self.mcp_client_names.lock().unwrap().clone();
         let sub_agent_names = self.sub_agent_names.lock().unwrap().clone();
+        let external_names = self.external_names.lock().unwrap().clone();
         let copied = Toolkit {
             tools: Arc::new(std::sync::Mutex::new(tools)),
             groups: self.groups.copy(),
@@ -97,6 +101,7 @@ impl Toolkit {
             presets: Arc::new(std::sync::Mutex::new(presets)),
             mcp_client_names: Arc::new(std::sync::Mutex::new(mcp_client_names)),
             sub_agent_names: Arc::new(std::sync::Mutex::new(sub_agent_names)),
+            external_names: Arc::new(std::sync::Mutex::new(external_names)),
         };
         let rebinds: Vec<(String, Arc<dyn Tool>)> = copied
             .tools
@@ -186,26 +191,44 @@ impl Toolkit {
         out
     }
 
-    /// Whether a tool is registered as external.
+    /// Routes calls to this registered tool name through the external-tool path.
+    ///
+    /// Mirrors Java `Toolkit.routeExternally`: the policy follows the name across
+    /// registration refreshes and is inherited by [`Toolkit::copy`], while the registered
+    /// tool still supplies its schema, permissions and registration metadata.
+    pub fn route_externally(&self, name: &str) -> Result<()> {
+        if self.get_tool(name).is_none() {
+            return Err(crate::error::Error::Tool(format!("Unknown tool: {name}")));
+        }
+        self.external_names.lock().unwrap().insert(name.to_string());
+        Ok(())
+    }
+
+    /// Whether `name` was routed externally by [`Toolkit::route_externally`].
+    pub(crate) fn is_routed_externally(&self, name: &str) -> bool {
+        self.external_names.lock().unwrap().contains(name)
+    }
+
+    /// Whether a tool is intrinsically external or routed externally by this toolkit.
     pub fn is_external_tool(&self, name: &str) -> bool {
         self.tools
             .lock()
             .unwrap()
             .get(name)
-            .map(|t| t.is_external())
+            .map(|t| t.is_external() || self.is_routed_externally(name))
             .unwrap_or(false)
     }
 
     /// Whether `name` resolves to an external tool under a per-call
     /// [`ToolRequestConfig`]. Externally injected (schema-only) tools are recognised here in
-    /// addition to backend-registered external tools.
+    /// addition to backend-registered external tools and names routed externally.
     pub fn is_external_tool_with(
         &self,
         name: &str,
         config: Option<&super::tool_request_config::ToolRequestConfig>,
     ) -> bool {
         self.get_tool_with(name, config)
-            .map(|t| t.is_external())
+            .map(|t| t.is_external() || self.is_routed_externally(name))
             .unwrap_or(false)
     }
 
@@ -744,5 +767,72 @@ mod tests {
             error.to_string().contains("Tool not found"),
             "the rejection must not leak the tool's existence; got: {error}"
         );
+    }
+
+    fn echo_function_tool() -> Arc<dyn Tool> {
+        Arc::new(crate::tool::FunctionTool::new(
+            "echo",
+            "echo",
+            serde_json::json!({"type": "object"}),
+            Box::new(|_, _| Ok(ToolResultBlock::text("ok"))),
+        ))
+    }
+
+    #[tokio::test]
+    async fn routing_a_tool_externally_marks_it_external() {
+        let toolkit = Toolkit::new();
+        toolkit.register_tool(echo_function_tool());
+        assert!(!toolkit.is_external_tool("echo"));
+        assert!(!toolkit.is_external_tool_with("echo", None));
+
+        toolkit.route_externally("echo").expect("known tool routes");
+
+        assert!(toolkit.is_external_tool("echo"));
+        assert!(toolkit.is_external_tool_with("echo", None));
+        let call = ToolUseBlock::new("c1", "echo", crate::message::JsonMap::new());
+        let error = toolkit
+            .call_tool(&call, ToolExecutionContext::default())
+            .await
+            .expect_err("the executor must short-circuit an externally routed tool");
+        assert!(
+            error
+                .to_string()
+                .contains("is external and cannot be executed"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn routing_an_unknown_tool_externally_is_rejected() {
+        let toolkit = Toolkit::new();
+        let error = toolkit
+            .route_externally("ghost")
+            .expect_err("an unknown name cannot be routed");
+        assert!(
+            error.to_string().contains("Unknown tool: ghost"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn external_routing_survives_a_copy_and_a_registration_refresh() {
+        let toolkit = Toolkit::new();
+        toolkit.register_tool(echo_function_tool());
+        toolkit.route_externally("echo").expect("known tool routes");
+
+        let copied = toolkit.copy();
+        assert!(copied.is_external_tool("echo"));
+
+        // The policy follows the name, not the instance registered under it.
+        toolkit.register_tool(echo_function_tool());
+        assert!(toolkit.is_external_tool("echo"));
+    }
+
+    #[test]
+    fn schema_only_tools_stay_external_without_routing() {
+        let toolkit = Toolkit::new();
+        toolkit.register_schema(ToolSchema::new("provided", "host-provided"));
+        assert!(toolkit.is_external_tool("provided"));
+        assert!(toolkit.is_external_tool_with("provided", None));
     }
 }

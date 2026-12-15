@@ -44,6 +44,7 @@ pub mod intent;
 pub mod previews;
 pub mod queued_executor;
 pub mod resident;
+pub mod resolver;
 pub mod worker;
 
 pub use brain::{Brain, BrainView, StubBrain, StubReply};
@@ -56,6 +57,7 @@ pub use previews::{
 };
 pub use queued_executor::QueuedExecutor;
 pub use resident::{EdgeRunner, ResidentOptions, ResidentRunner};
+pub use resolver::HandsToolResolver;
 pub use worker::{StepReport, Worker, HANDS_SIGNAL_KEY};
 
 /// The durable result type, re-exported so a brain or a hands implementation needs one import.
