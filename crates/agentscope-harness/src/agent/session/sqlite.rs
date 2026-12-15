@@ -130,28 +130,43 @@ impl AtomicJournalStorage for SqliteJournalStorage {
         let prefix = prefix.to_string();
         tokio::task::spawn_blocking(move || {
             let connection = open_connection(&database)?;
-            let mut statement = connection
-                .prepare(
-                    "SELECT path FROM session_objects WHERE substr(path, 1, length(?1)) = ?1\n                 ORDER BY path",
-                )
-                .map_err(|error| journal_error(format!(
-                    "Journal discovery failed: {}: {error}",
-                    database.display()
-                )))?;
-            let rows = statement
-                .query_map(rusqlite::params![prefix], |row| row.get::<_, String>(0))
-                .map_err(|error| journal_error(format!(
-                    "Journal discovery failed: {}: {error}",
-                    database.display()
-                )))?;
+            // A directory prefix ending in `/` can walk the primary-key index as a range scan
+            // (`path >= prefix AND path < upper`, upper = prefix with the trailing `/` replaced
+            // by `0`) instead of `substr(path, 1, length(?)) = ?`, which scans every key in the
+            // database (#4603). The trick is only valid for byte-ordered comparison, i.e. a
+            // UTF-8 database; other encodings (or non-directory / NUL prefixes) keep the
+            // literal `substr` query.
+            let indexed_prefix = prefix.ends_with('/')
+                && !prefix.contains('\0')
+                && connection_encoding_is_utf8(&connection)?;
             let mut paths = Vec::new();
-            for row in rows {
-                paths.push(row.map_err(|error| {
-                    journal_error(format!(
-                        "Journal discovery failed: {}: {error}",
-                        database.display()
-                    ))
-                })?);
+            if indexed_prefix {
+                let mut upper = prefix.clone();
+                upper.pop();
+                upper.push('0');
+                let mut statement = connection
+                    .prepare(
+                        "SELECT path FROM session_objects WHERE path >= ?1 AND path < ?2\n                     ORDER BY path",
+                    )
+                    .map_err(|error| discovery_error(&database, error))?;
+                let rows = statement
+                    .query_map(rusqlite::params![prefix, upper], |row| row.get::<_, String>(0))
+                    .map_err(|error| discovery_error(&database, error))?;
+                for row in rows {
+                    paths.push(row.map_err(|error| discovery_error(&database, error))?);
+                }
+            } else {
+                let mut statement = connection
+                    .prepare(
+                        "SELECT path FROM session_objects WHERE substr(path, 1, length(?1)) = ?1\n                     ORDER BY path",
+                    )
+                    .map_err(|error| discovery_error(&database, error))?;
+                let rows = statement
+                    .query_map(rusqlite::params![prefix], |row| row.get::<_, String>(0))
+                    .map_err(|error| discovery_error(&database, error))?;
+                for row in rows {
+                    paths.push(row.map_err(|error| discovery_error(&database, error))?);
+                }
             }
             Ok(paths)
         })
@@ -183,6 +198,23 @@ impl AtomicJournalStorage for SqliteJournalStorage {
         .await
         .map_err(|error| journal_error(format!("Journal delete task failed: {error}")))?
     }
+}
+
+/// Formats a `list_paths` query failure the same way for both query shapes.
+fn discovery_error(database: &Path, error: rusqlite::Error) -> crate::Error {
+    journal_error(format!(
+        "Journal discovery failed: {}: {error}",
+        database.display()
+    ))
+}
+
+/// Whether `connection`'s database encoding is UTF-8 (the only encoding for which the
+/// prefix upper-bound range scan matches `substr` semantics).
+fn connection_encoding_is_utf8(connection: &Connection) -> crate::Result<bool> {
+    let encoding: String = connection
+        .query_row("PRAGMA encoding", [], |row| row.get(0))
+        .map_err(|error| journal_error(format!("Journal open failed: {error}")))?;
+    Ok(encoding.eq_ignore_ascii_case("UTF-8"))
 }
 
 /// Opens a connection with the journal pragmas and schema applied.
@@ -340,6 +372,66 @@ mod tests {
         );
         assert_eq!(storage.list_paths("").await.unwrap().len(), 4);
         assert!(storage.list_paths("missing/").await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_paths_uses_prefix_range_for_directory_prefix() {
+        let dir = temp_dir("list_range");
+        let storage = SqliteJournalStorage::new(&dir);
+        for path in ["s1/b", "s1/a", "s10/a", "s1x/a", "s2/a", "s0/z"] {
+            storage.compare_and_set(path, 0, b"x").await.unwrap();
+        }
+        // The `/` upper bound replaces the trailing slash with `0`: `s10/` and `s1x` must not
+        // fall inside the `s1/` range.
+        assert_eq!(
+            storage.list_paths("s1/").await.unwrap(),
+            vec!["s1/a".to_string(), "s1/b".to_string()]
+        );
+        assert_eq!(
+            storage.list_paths("s10/").await.unwrap(),
+            vec!["s10/a".to_string()]
+        );
+        // Non-directory prefixes keep the literal `substr` semantics.
+        assert_eq!(
+            storage.list_paths("s1").await.unwrap(),
+            vec![
+                "s1/a".to_string(),
+                "s1/b".to_string(),
+                "s10/a".to_string(),
+                "s1x/a".to_string()
+            ]
+        );
+        assert_eq!(
+            storage.list_paths("s1\0").await.unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_paths_preserves_unicode_ordering_and_isolates_directories() {
+        let dir = temp_dir("list_unicode");
+        let storage = SqliteJournalStorage::new(&dir);
+        for path in ["😀/a", "😀/b", "😀x/a", "é/a", "e/a", "s1/head"] {
+            storage.compare_and_set(path, 0, b"x").await.unwrap();
+        }
+        assert_eq!(
+            storage.list_paths("😀/").await.unwrap(),
+            vec!["😀/a".to_string(), "😀/b".to_string()]
+        );
+        assert_eq!(
+            storage.list_paths("é/").await.unwrap(),
+            vec!["é/a".to_string()]
+        );
+        assert_eq!(
+            storage.list_paths("e/").await.unwrap(),
+            vec!["e/a".to_string()]
+        );
+        assert_eq!(
+            storage.list_paths("s1/").await.unwrap(),
+            vec!["s1/head".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
