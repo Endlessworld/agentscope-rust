@@ -86,18 +86,50 @@ impl ToolCall {
     }
 }
 
+/// One part of a chat message whose `content` uses the array form of the OpenAI
+/// Chat Completions API.
+///
+/// Mirrors `io.agentscope.core.chat.completions.model.ChatContentPart`.
+///
+/// ```json
+/// {"type": "text", "text": "What is in this image?"}
+/// {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
+/// {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatContentPart {
+    /// A text part.
+    Text(String),
+    /// An image referenced by an `http` or `https` URL.
+    RemoteImage(String),
+    /// An image embedded as a base64 `data:` URL.
+    InlineImage {
+        /// Media type declared by the data URL, such as `image/png`.
+        media_type: String,
+        /// Base64-encoded image bytes.
+        data: String,
+    },
+}
+
 /// Chat message representation for the Chat Completions API.
 ///
 /// Mirrors `io.agentscope.core.chat.completions.model.ChatMessage`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+///
+/// `content` accepts either a plain string or an array of content parts; for an
+/// array, `content` holds the text parts joined by `\n` and `content_parts`
+/// keeps every part in request order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct ChatMessage {
     /// Message role: `user`, `assistant`, `system` or `tool`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    /// Plain-text content.
+    /// Plain-text content (text parts joined by `\n` for array content).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Parts of an array content; `None` when the content was a string.
+    #[serde(skip)]
+    pub content_parts: Option<Vec<ChatContentPart>>,
     /// Tool calls made by the assistant (assistant role only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -107,6 +139,139 @@ pub struct ChatMessage {
     /// Name of the tool (tool role only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ChatMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        struct RawChatMessage {
+            #[serde(default)]
+            role: Option<String>,
+            #[serde(default)]
+            content: Option<Value>,
+            #[serde(default)]
+            tool_calls: Option<Vec<ToolCall>>,
+            #[serde(default)]
+            tool_call_id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+        }
+
+        let raw = RawChatMessage::deserialize(deserializer)?;
+        let (content, content_parts) = match raw.content {
+            None => (None, None),
+            Some(Value::String(text)) => (Some(text), None),
+            Some(Value::Array(raw_parts)) => {
+                let parts = raw_parts
+                    .into_iter()
+                    .map(parse_content_part)
+                    .collect::<Result<Vec<ChatContentPart>, String>>()
+                    .map_err(|msg| <D::Error as serde::de::Error>::custom(msg))?;
+                let text = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        ChatContentPart::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (Some(text), Some(parts))
+            }
+            Some(_) => {
+                return Err(<D::Error as serde::de::Error>::custom(
+                    "content must be a string or an array of content parts",
+                ))
+            }
+        };
+        Ok(Self {
+            role: raw.role,
+            content,
+            content_parts,
+            tool_calls: raw.tool_calls,
+            tool_call_id: raw.tool_call_id,
+            name: raw.name,
+        })
+    }
+}
+
+/// Parses one element of an array `content` into a [`ChatContentPart`].
+///
+/// Mirrors `ChatMessage#parseContentPart` in Java; unsupported part types and
+/// URL shapes fail deserialization instead of being dropped.
+fn parse_content_part(raw_part: Value) -> Result<ChatContentPart, String> {
+    let Value::Object(part) = raw_part else {
+        return Err("content part must be a JSON object".to_string());
+    };
+    match part.get("type") {
+        Some(Value::String(part_type)) if part_type == "text" => match part.get("text") {
+            Some(Value::String(text)) => Ok(ChatContentPart::Text(text.clone())),
+            _ => Err("text content part requires a string 'text' field".to_string()),
+        },
+        Some(Value::String(part_type)) if part_type == "image_url" => {
+            parse_image_url(part.get("image_url"))
+        }
+        other => {
+            let label = match other {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Null) | None => "null".to_string(),
+                Some(value) => value.to_string(),
+            };
+            Err(format!(
+                "Unsupported content part type '{}'. Supported types: text, image_url",
+                label
+            ))
+        }
+    }
+}
+
+/// Accepts only http(s) URLs and base64 data URLs. Local paths and `file:` URLs
+/// must not reach a core `URLSource`: several model formatters read them from
+/// the server's file system.
+fn parse_image_url(raw_image_url: Option<&Value>) -> Result<ChatContentPart, String> {
+    let url = raw_image_url
+        .and_then(Value::as_object)
+        .and_then(|image_url| image_url.get("url"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            "image_url content part requires an 'image_url' object with a string 'url' field"
+                .to_string()
+        })?;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Ok(ChatContentPart::RemoteImage(url.to_string()));
+    }
+    if let Some((media_type, data)) = parse_base64_data_url(url) {
+        return Ok(ChatContentPart::InlineImage {
+            media_type: media_type.to_string(),
+            data: data.to_string(),
+        });
+    }
+    Err(
+        "image_url.url must be an http(s) URL or a base64 data URL (data:<media-type>;base64,<data>)"
+            .to_string(),
+    )
+}
+
+/// Splits `data:<media-type>;base64,<data>`, matching the Java regex
+/// `^data:([^;,]+);base64,(.+)$`.
+fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (media_type, rest) = rest.split_once(';')?;
+    if media_type.is_empty() || media_type.contains(',') {
+        return None;
+    }
+    let data = rest.strip_prefix("base64,")?;
+    if data.is_empty()
+        || data
+            .chars()
+            .any(|c| matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    Some((media_type, data))
 }
 
 impl ChatMessage {
@@ -138,6 +303,7 @@ impl ChatMessage {
         Self {
             role: Some("tool".to_string()),
             content: Some(content.into()),
+            content_parts: None,
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),
             tool_calls: None,
@@ -583,5 +749,113 @@ mod tests {
                 .as_deref(),
             Some("f")
         );
+    }
+
+    #[test]
+    fn string_content_still_deserializes_without_parts() {
+        let msg: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","content":"Hello"}"#).unwrap();
+        assert_eq!(msg.content.as_deref(), Some("Hello"));
+        assert!(msg.content_parts.is_none());
+    }
+
+    #[test]
+    fn content_part_array_is_parsed_and_text_parts_are_joined() {
+        let raw = r#"{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "first"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png", "detail": "low"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                {"type": "text", "text": "second"}
+            ]
+        }"#;
+        let msg: ChatMessage = serde_json::from_str(raw).unwrap();
+        assert_eq!(msg.content.as_deref(), Some("first\nsecond"));
+        assert_eq!(
+            msg.content_parts,
+            Some(vec![
+                ChatContentPart::Text("first".to_string()),
+                ChatContentPart::RemoteImage("https://example.com/cat.png".to_string()),
+                ChatContentPart::InlineImage {
+                    media_type: "image/png".to_string(),
+                    data: "iVBORw0KGgo=".to_string(),
+                },
+                ChatContentPart::Text("second".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn content_parts_are_not_serialized() {
+        let msg: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","content":[{"type":"text","text":"first"}]}"#)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_string(&msg).unwrap(),
+            r#"{"role":"user","content":"first"}"#
+        );
+    }
+
+    #[test]
+    fn empty_content_array_joins_to_empty_text() {
+        let msg: ChatMessage = serde_json::from_str(r#"{"role":"user","content":[]}"#).unwrap();
+        assert_eq!(msg.content.as_deref(), Some(""));
+        assert_eq!(msg.content_parts, Some(Vec::new()));
+    }
+
+    #[test]
+    fn unsupported_content_shapes_fail_deserialization() {
+        let cases = [
+            (
+                r#"[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]"#,
+                "Unsupported content part type 'input_audio'",
+            ),
+            (
+                r#"[{"type":"file","file":{"file_id":"f"}}]"#,
+                "Unsupported content part type 'file'",
+            ),
+            (
+                r#"[{"type":"refusal","refusal":"no"}]"#,
+                "Unsupported content part type 'refusal'",
+            ),
+            (r#"[{"type":"text"}]"#, "requires a string 'text' field"),
+            (
+                r#"[{"type":"image_url","image_url":"https://example.com/cat.png"}]"#,
+                "requires an 'image_url' object",
+            ),
+            (
+                r#"[{"type":"image_url","image_url":{"detail":"low"}}]"#,
+                "requires an 'image_url' object",
+            ),
+            (
+                r#"[{"type":"image_url","image_url":{"url":"/etc/hosts"}}]"#,
+                "must be an http(s) URL or a base64 data URL",
+            ),
+            (
+                r#"[{"type":"image_url","image_url":{"url":"file:///etc/hosts"}}]"#,
+                "must be an http(s) URL or a base64 data URL",
+            ),
+            (
+                r#"[{"type":"image_url","image_url":{"url":"data:image/svg+xml,%3Csvg%3E"}}]"#,
+                "must be an http(s) URL or a base64 data URL",
+            ),
+            (
+                r#"[{"type":"image_url","image_url":{"url":"data:image/png;base64,"}}]"#,
+                "must be an http(s) URL or a base64 data URL",
+            ),
+            (r#"["hello"]"#, "content part must be a JSON object"),
+            ("42", "content must be a string or an array"),
+        ];
+        for (content, expected) in cases {
+            let raw = format!(r#"{{"role":"user","content":{}}}"#, content);
+            let err = serde_json::from_str::<ChatMessage>(&raw).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "content {} produced unexpected error: {}",
+                content,
+                err
+            );
+        }
     }
 }

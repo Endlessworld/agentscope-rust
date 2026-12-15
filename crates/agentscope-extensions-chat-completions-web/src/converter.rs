@@ -2,23 +2,38 @@
 //! types, mirroring `io.agentscope.core.chat.completions.converter`.
 
 use agentscope_core::message::{
-    ContentBlock, Msg, MsgRole, TextBlock, ToolResultBlock, ToolUseBlock,
+    Base64Source, ContentBlock, ImageBlock, Msg, MsgRole, Source, TextBlock, ToolResultBlock,
+    ToolUseBlock, URLSource,
 };
 use agentscope_core::model::ToolSchema;
 use serde_json::Map;
 
-use super::model::{ChatMessage, OpenAITool};
+use super::model::{ChatContentPart, ChatMessage, OpenAITool};
 
 /// Converts [`ChatMessage`] DTOs to core [`Msg`] objects.
 ///
 /// Mirrors `io.agentscope.core.chat.completions.converter.ChatMessageConverter`.
+///
+/// Remote image URL security: by default remote HTTP(S) image URLs are rejected
+/// to prevent server-side request forgery (SSRF); enable them explicitly with
+/// [`ChatMessageConverter::with_allow_remote_image_urls`]. Inline base64 data
+/// URLs are always accepted.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ChatMessageConverter;
+pub struct ChatMessageConverter {
+    allow_remote_image_urls: bool,
+}
 
 impl ChatMessageConverter {
-    /// Creates a new converter.
+    /// Creates a new converter with default security settings (remote image
+    /// URLs disabled).
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Sets whether remote `http(s)` image URLs are accepted. Disabled by default.
+    pub fn with_allow_remote_image_urls(mut self, allow: bool) -> Self {
+        self.allow_remote_image_urls = allow;
+        self
     }
 
     /// Converts a list of chat messages, skipping `None` entries.
@@ -45,7 +60,7 @@ impl ChatMessageConverter {
         let role = convert_role(&role_str)?;
 
         if role == MsgRole::Tool {
-            return Ok(self.convert_tool_result_message(chat_msg));
+            return self.convert_tool_result_message(chat_msg);
         }
 
         if role == MsgRole::Assistant
@@ -54,16 +69,25 @@ impl ChatMessageConverter {
                 .as_ref()
                 .is_some_and(|calls| !calls.is_empty())
         {
-            return Ok(self.convert_assistant_with_tool_calls(chat_msg));
+            return self.convert_assistant_with_tool_calls(chat_msg);
+        }
+
+        if let Some(parts) = chat_msg.content_parts.as_deref() {
+            return Ok(Msg::builder()
+                .role(role)
+                .content(self.to_content_blocks(parts)?)
+                .build());
         }
 
         let content = chat_msg.content.clone().unwrap_or_default();
         Ok(Msg::builder().role(role).text_content(content).build())
     }
 
-    fn convert_assistant_with_tool_calls(&self, chat_msg: &ChatMessage) -> Msg {
+    fn convert_assistant_with_tool_calls(&self, chat_msg: &ChatMessage) -> Result<Msg, String> {
         let mut blocks: Vec<ContentBlock> = Vec::new();
-        if let Some(content) = chat_msg.content.as_deref() {
+        if let Some(parts) = chat_msg.content_parts.as_deref() {
+            blocks.extend(self.to_content_blocks(parts)?);
+        } else if let Some(content) = chat_msg.content.as_deref() {
             if !content.is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock::new(content)));
             }
@@ -84,25 +108,53 @@ impl ChatMessageConverter {
                 blocks.push(ContentBlock::ToolUse(builder.build()));
             }
         }
-        Msg::builder()
+        Ok(Msg::builder()
             .role(MsgRole::Assistant)
             .content(blocks)
-            .build()
+            .build())
     }
 
-    fn convert_tool_result_message(&self, chat_msg: &ChatMessage) -> Msg {
+    fn convert_tool_result_message(&self, chat_msg: &ChatMessage) -> Result<Msg, String> {
         let tool_call_id = chat_msg.tool_call_id.clone().unwrap_or_default();
         let name = chat_msg.name.clone().unwrap_or_default();
         let content = chat_msg.content.clone().unwrap_or_default();
-        let result = ToolResultBlock::new(
-            &tool_call_id,
-            &name,
-            vec![ContentBlock::Text(TextBlock::new(content))],
-        );
-        Msg::builder()
+        let output = match chat_msg.content_parts.as_deref() {
+            Some(parts) => self.to_content_blocks(parts)?,
+            None => vec![ContentBlock::Text(TextBlock::new(content))],
+        };
+        let result = ToolResultBlock::new(&tool_call_id, &name, output);
+        Ok(Msg::builder()
             .role(MsgRole::Tool)
             .content(vec![ContentBlock::ToolResult(result)])
-            .build()
+            .build())
+    }
+
+    /// Converts array content parts to content blocks, keeping their order.
+    fn to_content_blocks(&self, parts: &[ChatContentPart]) -> Result<Vec<ContentBlock>, String> {
+        parts
+            .iter()
+            .map(|part| self.to_content_block(part))
+            .collect()
+    }
+
+    fn to_content_block(&self, part: &ChatContentPart) -> Result<ContentBlock, String> {
+        match part {
+            ChatContentPart::Text(text) => Ok(ContentBlock::Text(TextBlock::new(text))),
+            ChatContentPart::RemoteImage(url) => {
+                if !self.allow_remote_image_urls {
+                    return Err(
+                        "Remote image URLs are disabled by default to prevent SSRF. Enable allowRemoteImageUrls explicitly or use inline base64 data URLs."
+                            .to_string(),
+                    );
+                }
+                Ok(ContentBlock::Image(ImageBlock::new(Source::Url(
+                    URLSource::new(url),
+                ))))
+            }
+            ChatContentPart::InlineImage { media_type, data } => Ok(ContentBlock::Image(
+                ImageBlock::new(Source::Base64(Base64Source::new(media_type, data))),
+            )),
+        }
     }
 }
 
@@ -327,5 +379,128 @@ mod tests {
         })]);
         assert_eq!(schemas.len(), 1);
         assert_eq!(schemas[0].description, "");
+    }
+
+    fn message_from_json(value: serde_json::Value) -> ChatMessage {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn user_message_accepts_text_and_inline_image_parts() {
+        let converter = ChatMessageConverter::new();
+        let chat = message_from_json(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]
+        }));
+        let msg = converter.convert_message(&chat).unwrap();
+        assert_eq!(msg.role(), MsgRole::User);
+        assert_eq!(msg.content().len(), 2);
+        assert_eq!(
+            msg.content()[0],
+            ContentBlock::Text(TextBlock::new("What is this?"))
+        );
+        let ContentBlock::Image(image) = &msg.content()[1] else {
+            panic!("expected an image block");
+        };
+        assert_eq!(
+            image.source,
+            Source::Base64(Base64Source::new("image/png", "iVBORw0KGgo="))
+        );
+    }
+
+    #[test]
+    fn remote_image_urls_are_rejected_by_default() {
+        let converter = ChatMessageConverter::new();
+        let chat = message_from_json(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is in this image?"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
+            ]
+        }));
+        let err = converter.convert_message(&chat).unwrap_err();
+        assert!(err.contains("Remote image URLs are disabled by default"));
+        assert!(err.contains("SSRF"));
+        assert!(err.contains("allowRemoteImageUrls"));
+    }
+
+    #[test]
+    fn remote_image_urls_become_url_sources_when_enabled() {
+        let converter = ChatMessageConverter::new().with_allow_remote_image_urls(true);
+        let chat = message_from_json(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare these images"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}}
+            ]
+        }));
+        let msg = converter.convert_message(&chat).unwrap();
+        assert_eq!(msg.content().len(), 3);
+        assert_eq!(
+            msg.content()[0],
+            ContentBlock::Text(TextBlock::new("Compare these images"))
+        );
+        let ContentBlock::Image(remote) = &msg.content()[1] else {
+            panic!("expected a remote image block");
+        };
+        assert_eq!(
+            remote.source,
+            Source::Url(URLSource::new("https://example.com/cat.png"))
+        );
+        let ContentBlock::Image(inline) = &msg.content()[2] else {
+            panic!("expected an inline image block");
+        };
+        assert_eq!(
+            inline.source,
+            Source::Base64(Base64Source::new("image/jpeg", "/9j/4AAQ"))
+        );
+    }
+
+    #[test]
+    fn assistant_with_tool_calls_keeps_content_parts() {
+        let converter = ChatMessageConverter::new();
+        let chat = message_from_json(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Let me check"}],
+            "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Beijing\"}"}
+            }]
+        }));
+        let msg = converter.convert_message(&chat).unwrap();
+        assert_eq!(msg.content().len(), 2);
+        assert_eq!(
+            msg.content()[0],
+            ContentBlock::Text(TextBlock::new("Let me check"))
+        );
+        let tool_use = msg.tool_use_blocks().next().unwrap();
+        assert_eq!(tool_use.id, "call-1");
+        assert_eq!(tool_use.input["city"], json!("Beijing"));
+    }
+
+    #[test]
+    fn tool_result_content_parts_become_output_blocks() {
+        let converter = ChatMessageConverter::new();
+        let chat = message_from_json(json!({
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "name": "get_weather",
+            "content": [{"type": "text", "text": "Sunny"}, {"type": "text", "text": "25C"}]
+        }));
+        let msg = converter.convert_message(&chat).unwrap();
+        let result = msg.tool_result_blocks().next().unwrap();
+        assert_eq!(result.id.as_deref(), Some("call-1"));
+        assert_eq!(
+            result.output,
+            vec![
+                ContentBlock::Text(TextBlock::new("Sunny")),
+                ContentBlock::Text(TextBlock::new("25C")),
+            ]
+        );
     }
 }

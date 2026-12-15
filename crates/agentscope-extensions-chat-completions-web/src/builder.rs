@@ -108,6 +108,7 @@ impl ChatCompletionsResponseBuilder {
         ChatMessage {
             role: Some(role),
             content: Some(text_content),
+            content_parts: None,
             tool_calls,
             tool_call_id: None,
             name: None,

@@ -15,7 +15,7 @@ pub mod streaming;
 pub use builder::ChatCompletionsResponseBuilder;
 pub use converter::{ChatMessageConverter, OpenAIToolConverter};
 pub use model::{
-    ChatChoice, ChatCompletionsChunk, ChatCompletionsRequest, ChatCompletionsResponse, ChatMessage,
-    FunctionCall, OpenAITool, OpenAIToolFunction, ToolCall, Usage,
+    ChatChoice, ChatCompletionsChunk, ChatCompletionsRequest, ChatCompletionsResponse,
+    ChatContentPart, ChatMessage, FunctionCall, OpenAITool, OpenAIToolFunction, ToolCall, Usage,
 };
 pub use streaming::{AgentStreamEvent, AgentStreamEventType, ChatCompletionsStreamingAdapter};
