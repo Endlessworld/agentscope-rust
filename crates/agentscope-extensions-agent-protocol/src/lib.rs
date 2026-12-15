@@ -1389,6 +1389,10 @@ fn confirm_results_to_json(results: &[ConfirmResult]) -> Value {
 /// `RemoteTaskStatus` only recognize the pause through this word. The previous
 /// `TaskStatus::as_str()` output (`Pending`/`Running`/`Completed`/`Failed`/`Cancelled`) was never
 /// understood by the harness client, so `is_terminal_success()` could never become true.
+///
+/// `interrupted` is a Rust-only, non-terminal state (a stopped but resumable run; Java has no
+/// equivalent): clients treat any word other than the terminal ones as "keep waiting", which
+/// is exactly the resumable contract.
 fn map_status(record: &TaskRecord) -> &'static str {
     if record.awaiting_confirm {
         return AWAITING_CONFIRM_SENTINEL.trim_matches('_');
@@ -1399,6 +1403,7 @@ fn map_status(record: &TaskRecord) -> &'static str {
         TaskStatus::Completed => "success",
         TaskStatus::Failed => "error",
         TaskStatus::Cancelled => "cancelled",
+        TaskStatus::Interrupted => "interrupted",
     }
 }
 
@@ -2536,6 +2541,9 @@ mod tests {
             (TaskStatus::Completed, "success"),
             (TaskStatus::Failed, "error"),
             (TaskStatus::Cancelled, "cancelled"),
+            // Rust-only resumable stop; Java has no equivalent. Unknown-in-Java words are
+            // non-terminal for the client, which is exactly the resumable contract.
+            (TaskStatus::Interrupted, "interrupted"),
         ];
         for (status, expected) in table {
             let mut record = harness_record("t-1");
