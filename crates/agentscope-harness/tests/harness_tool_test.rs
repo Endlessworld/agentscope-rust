@@ -211,6 +211,100 @@ async fn edit_file_normalises_crlf_in_the_replacement() {
 }
 
 #[tokio::test]
+async fn edit_file_files_map_batches_edits_across_files() {
+    let dir = temp_dir("edit_files_map").await;
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(&dir));
+    fs.write(&ctx(), "/a.txt", "one two").await.unwrap();
+    fs.write(&ctx(), "/b.txt", "beta beta").await.unwrap();
+    let toolkit = Toolkit::new();
+    FilesystemTool::register(&toolkit, fs.clone());
+
+    let call = ToolUseBlock::new(
+        "1",
+        "edit_file",
+        serde_json::json!({ "files": {
+            "/a.txt": [
+                { "old_string": "one", "new_string": "ONE" },
+                { "old_string": "two", "new_string": "TWO" }
+            ],
+            "/b.txt": [
+                { "old_string": "beta", "new_string": "BETA", "replace_all": true }
+            ]
+        } })
+        .as_object()
+        .cloned()
+        .unwrap(),
+    );
+    let r = toolkit.call_tool(&call, Default::default()).await.unwrap();
+    let text = result_text(&r);
+    assert!(text.contains("Applied 3/3 operation(s)"), "got: {text}");
+    assert_eq!(
+        fs.read(&ctx(), "/a.txt", 0, 0).await.unwrap().content,
+        "ONE TWO"
+    );
+    assert_eq!(
+        fs.read(&ctx(), "/b.txt", 0, 0).await.unwrap().content,
+        "BETA BETA"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_files_map_applies_same_file_edits_in_order() {
+    let dir = temp_dir("edit_files_order").await;
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(&dir));
+    fs.write(&ctx(), "/a.txt", "alpha").await.unwrap();
+    let toolkit = Toolkit::new();
+    FilesystemTool::register(&toolkit, fs.clone());
+
+    let call = ToolUseBlock::new(
+        "1",
+        "edit_file",
+        serde_json::json!({ "files": { "/a.txt": [
+            { "old_string": "alpha", "new_string": "beta" },
+            { "old_string": "beta", "new_string": "gamma" }
+        ] } })
+        .as_object()
+        .cloned()
+        .unwrap(),
+    );
+    let r = toolkit.call_tool(&call, Default::default()).await.unwrap();
+    let text = result_text(&r);
+    assert!(text.contains("Applied 2/2 operation(s)"), "got: {text}");
+    assert_eq!(
+        fs.read(&ctx(), "/a.txt", 0, 0).await.unwrap().content,
+        "gamma"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_files_map_validation_errors() {
+    let dir = temp_dir("edit_files_invalid").await;
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(&dir));
+    let toolkit = Toolkit::new();
+    FilesystemTool::register(&toolkit, fs);
+
+    for (tag, args) in [
+        ("empty map", serde_json::json!({ "files": {} })),
+        (
+            "empty edits array",
+            serde_json::json!({ "files": { "/a.txt": [] } }),
+        ),
+        (
+            "missing new_string",
+            serde_json::json!({ "files": { "/a.txt": [{ "old_string": "x" }] } }),
+        ),
+    ] {
+        let call = ToolUseBlock::new("1", "edit_file", args.as_object().cloned().unwrap());
+        let err = match toolkit.call_tool(&call, Default::default()).await {
+            Ok(r) => panic!("{tag}: expected validation error, got {}", result_text(&r)),
+            Err(e) => e,
+        };
+        let msg = format!("{err:?}");
+        assert!(msg.contains("Parameter validation failed"), "{tag}: {msg}");
+    }
+}
+
+#[tokio::test]
 async fn shell_execute_tool() {
     let dir = temp_dir("shell_tool").await;
     let inner = Arc::new(LocalFilesystem::sandboxed(&dir));

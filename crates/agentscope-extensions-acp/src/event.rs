@@ -268,7 +268,9 @@ const PATH_ARG_KEYS: &[&str] = &[
 /// Two batch shapes matter because the built-in filesystem tools use them:
 /// - `read_file`: `{"filePath": ["/a.md", "/b.md"], "offset": 40}` - `filePath`
 ///   is a list, and `offset` (0-indexed) maps to a 1-based line
-/// - `write_file` / `edit_file`: `{"operations": [{"path": "/a.md", ...}]}`
+/// - `write_file` / legacy `edit_file`: `{"operations": [{"path": "/a.md", ...}]}`
+/// - `edit_file` (file-grouped): `{"files": {"/a.md": [...], "/b.md": [...]}}` -
+///   the map keys are the paths
 ///
 /// Anything else is still covered by the top-level [`PATH_ARG_KEYS`].
 pub(crate) fn locations_from(raw_input: &str) -> Vec<ToolCallLocation> {
@@ -302,6 +304,15 @@ pub(crate) fn locations_from(raw_input: &str) -> Vec<ToolCallLocation> {
             if let Some(path) = operation.get("path") {
                 push_paths(&mut locations, path, None);
             }
+        }
+    }
+    if let Some(files) = object.get("files").and_then(|v| v.as_object()) {
+        for path in files.keys() {
+            push_paths(
+                &mut locations,
+                &serde_json::Value::String(path.clone()),
+                None,
+            );
         }
     }
     // A batch may touch the same file twice (two edits); one chip is enough.
@@ -1593,6 +1604,17 @@ mod tests {
         // Two edits on one file still render a single chip.
         let dup = locations_from(r#"{"operations": [{"path": "/a.md"}, {"path": "/a.md"}]}"#);
         assert_eq!(dup.len(), 1);
+
+        // edit_file (file-grouped `files` map): the map keys are the paths.
+        let files = locations_from(
+            r#"{"files":{"/a.md":[{"old_string":"x","new_string":"y"}],"/b.md":[{"old_string":"u","new_string":"v"},{"old_string":"w","new_string":"z"}]}}"#,
+        );
+        let paths: Vec<String> = files
+            .iter()
+            .map(|l| l.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(paths, vec!["/a.md", "/b.md"]);
+        assert!(files.iter().all(|l| l.line.is_none()));
     }
 
     #[test]

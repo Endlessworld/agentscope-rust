@@ -168,40 +168,70 @@ pub struct EditOperation {
     pub replace_all: bool,
 }
 
-/// Edit-file parameters. Two shapes are accepted and normalised by
+/// A single edit inside one entry of the `files` map.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct FileEdit {
+    /// Text to find.
+    pub old_string: String,
+    /// Replacement text.
+    pub new_string: String,
+    /// Replace all occurrences (default: false).
+    #[serde(default)]
+    pub replace_all: Option<bool>,
+}
+
+/// Edit-file parameters. Three shapes are accepted and normalised by
 /// [`EditFileParams::into_operations`]:
 ///
-/// - batched (preferred): `{"operations": [{path, old_string, new_string, replace_all?}, ...]}`
-/// - flat single operation: `{path, old_string, new_string, replace_all?}`
+/// - file-grouped (advertised, preferred): `{"files": {path: [{old_string, new_string, replace_all?}, ...]}}`
+/// - legacy batched: `{"operations": [{path, old_string, new_string, replace_all?}, ...]}`
+/// - legacy flat single operation: `{path, old_string, new_string, replace_all?}`
 ///
-/// The flat form is kept because the tool description advertises top-level
-/// `path`/`old_string`/`new_string`; rejecting it only produced an unactionable
-/// `"path" is a required property` validation error.
+/// The legacy shapes are kept in the deserializer only (not advertised by the schema
+/// or description) so recorded tool calls and existing callers keep working.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct EditFileParams {
-    /// Batch of edit operations (preferred form).
+    /// File-grouped form (advertised, preferred): path → ordered edits.
+    #[serde(default)]
+    pub files: Option<std::collections::BTreeMap<String, Vec<FileEdit>>>,
+    /// Legacy batch of edit operations.
     #[serde(default)]
     pub operations: Vec<EditOperation>,
-    /// Flat single-operation form: target file path.
+    /// Legacy flat single-operation form: target file path.
     #[serde(default)]
     pub path: Option<String>,
-    /// Flat single-operation form: text to find.
+    /// Legacy flat single-operation form: text to find.
     #[serde(default)]
     pub old_string: Option<String>,
-    /// Flat single-operation form: replacement text.
+    /// Legacy flat single-operation form: replacement text.
     #[serde(default)]
     pub new_string: Option<String>,
-    /// Flat single-operation form: replace all occurrences.
+    /// Legacy flat single-operation form: replace all occurrences.
     #[serde(default)]
     pub replace_all: bool,
 }
 
 impl EditFileParams {
-    /// Normalises both accepted shapes into a list of operations.
+    /// Normalises the accepted shapes into a list of operations.
     ///
-    /// An empty result means neither shape supplied a usable operation; the
-    /// caller reports that explicitly instead of silently doing nothing.
+    /// `files` wins when present and non-empty; otherwise the legacy batch and flat
+    /// forms are honoured. An empty result means no usable operation was supplied;
+    /// the caller reports that explicitly instead of silently doing nothing.
     pub fn into_operations(self) -> Vec<EditOperation> {
+        if let Some(files) = self.files.filter(|files| !files.is_empty()) {
+            let mut operations = Vec::new();
+            for (path, edits) in files {
+                for edit in edits {
+                    operations.push(EditOperation {
+                        path: path.clone(),
+                        old_string: edit.old_string,
+                        new_string: edit.new_string,
+                        replace_all: edit.replace_all.unwrap_or(false),
+                    });
+                }
+            }
+            return operations;
+        }
         if !self.operations.is_empty() {
             return self.operations;
         }
@@ -284,43 +314,45 @@ impl FilesystemTool {
         Self {
             fs,
             name: "edit_file".into(),
-            description: r#"在单个或多个文件中执行精确字符串替换，支持批量编辑。
-                             调用格式（二选一，推荐批量）：
-                             1) 批量：{"operations":[{"path":"filePath1","old_string":"aaa","new_string":"bbb","replace_all":false}]}
-                             2) 单个：{"path":"filePath1","old_string":"aaa","new_string":"bbb"}
-                             参数：
-                             - path（必填）：目标文件路径。
-                             - old_string（必填）：要替换的原字符串（不得为空）。
-                             - new_string（必填）：替换后的新字符串。
-                             - replace_all（可选，默认 false）：为 true 时替换所有匹配项；否则 old_string 在文件中必须唯一，否则不执行任何替换。
-                             使用要求：
-                             - 所有替换均按精确字符串匹配（含换行与缩进）执行。
-                             - 单次调用建议不超过 10 个操作；new_string 很长时请拆成多次调用，避免单次参数过大。
-                             - 先想清楚需要修改哪些文件和内容，再一次性完成所有编辑。
-                             返回：成功时每个文件给出 ### <path> 与 n replacement(s)，末尾以 Applied X/Y operation(s) 汇总；失败时会标出是第几个操作。
+            description: r#"Apply exact string replacements to one or more files in a single call.
+                             The `files` argument maps each target file path to the ordered list of edits for that file. Put every file that needs changing into `files`; prefer one batched call over one call per file.
+                             Example (two files, three edits): {"files":{"/a.rs":[{"old_string":"foo","new_string":"bar"},{"old_string":"baz","new_string":"qux"}],"/b.rs":[{"old_string":"x","new_string":"y"}]}}
+                             Parameters:
+                             - files (required): map from file path to its ordered list of edits.
+                               - old_string (required): the exact text to replace (must not be empty).
+                               - new_string (required): the replacement text.
+                               - replace_all (optional, default false): when true, replace all occurrences; otherwise old_string must be unique in the file or no replacement is performed.
+                             Usage requirements:
+                             - All replacements are exact string matches (including newlines and indentation); edits are applied in order.
+                             - Prefer at most 10 edits per call; split long new_string values across multiple calls to avoid oversized arguments.
+                             - Think through which files and changes are needed first, then complete all edits in one go.
+                             Returns: on success, each edit reports its file path with n replacement(s), and the output ends with a summary of Applied X/Y operation(s); on failure, the failing operation index is identified.
              "#.into(),
             read_only: false,
+            // No top-level `required`: legacy `operations` / flat shapes stay accepted by
+            // the validator (normalised in `EditFileParams`) while the model-facing schema
+            // only advertises `files`.
             schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "operations": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "path": {"type": "string", "description": "File to edit is required"},
-                                "old_string": {"type": "string", "description": "Text to find"},
-                                "new_string": {"type": "string", "description": "Replacement text"},
-                                "replace_all": {"type": "boolean", "description": "Replace all occurrences (default: false)", "default": false}
-                            },
-                            "required": ["path", "old_string", "new_string"]
-                        },
-                        "description": "要编辑的文件操作列表，支持批量编辑多个文件"
-                    },
-                    "path": {"type": "string", "description": "单个编辑形式的目标文件路径（与 operations 二选一）"},
-                    "old_string": {"type": "string", "description": "单个编辑形式的原字符串"},
-                    "new_string": {"type": "string", "description": "单个编辑形式的替换文本"},
-                    "replace_all": {"type": "boolean", "description": "单个编辑形式：是否替换所有匹配项（默认 false）", "default": false}
+                    "files": {
+                        "type": "object",
+                        "minProperties": 1,
+                        "description": "Map from target file path to the ordered list of edits for that file. Put every file that needs changing in this map; all files are edited in one call.",
+                        "additionalProperties": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_string": {"type": "string", "description": "Exact text to find (must not be empty)"},
+                                    "new_string": {"type": "string", "description": "Replacement text"},
+                                    "replace_all": {"type": "boolean", "description": "Replace all occurrences (default: false)", "default": false}
+                                },
+                                "required": ["old_string", "new_string"]
+                            }
+                        }
+                    }
                 }
             }),
             compact: CompactConfig::from_env(),
@@ -541,8 +573,7 @@ impl Tool for FilesystemTool {
                 let operations = params.into_operations();
                 if operations.is_empty() {
                     return Ok(ToolResultBlock::text(
-                        "No operations provided: pass `operations: [{path, old_string, new_string}]` \
-                         or the flat `{path, old_string, new_string}` form.",
+                        "No operations provided: pass `files: {path: [{old_string, new_string}]}`.",
                     ));
                 }
                 let total = operations.len();
