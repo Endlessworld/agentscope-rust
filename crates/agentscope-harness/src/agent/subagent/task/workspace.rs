@@ -535,7 +535,9 @@ impl TaskRepository for WorkspaceTaskRepository {
                 }
             };
 
-            let terminal = match &outcome {
+            // `(status, result, error)` — `None` means "do not notify the parent" (an
+            // interrupted run is resumable and has nothing to deliver yet).
+            let terminal: Option<(TaskStatus, Option<String>, Option<String>)> = match &outcome {
                 // A cancellation is terminal for the parent too: without a notification the
                 // parent agent keeps waiting for a result that will never arrive (and a
                 // cancelled child was only discoverable by polling `task_output`).
@@ -558,12 +560,16 @@ impl TaskRepository for WorkspaceTaskRepository {
                             )),
                         )
                         .await;
-                        Some(None)
+                        None
                     } else {
-                        Some(Some(format!(
-                            "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
+                        Some((
+                            TaskStatus::Cancelled,
+                            Some(format!(
+                                "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
                          produced a result"
-                        )))
+                            )),
+                            None,
+                        ))
                     }
                 }
                 Ok(r) => {
@@ -578,7 +584,7 @@ impl TaskRepository for WorkspaceTaskRepository {
                         None,
                     )
                     .await;
-                    Some(Some(r.clone()))
+                    Some((TaskStatus::Completed, Some(r.clone()), None))
                 }
                 // A cancellation detected on the poll path (the remote endpoint reported
                 // `cancelled`, or the record was cancelled by another owner) is terminal for the
@@ -588,10 +594,14 @@ impl TaskRepository for WorkspaceTaskRepository {
                 // would report a `Failed` task whose error text is the internal sentinel.
                 Err(e) if e.as_str() == CANCELLED_SENTINEL => {
                     bg2.mark_cancelled();
-                    Some(Some(format!(
-                        "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
+                    Some((
+                        TaskStatus::Cancelled,
+                        Some(format!(
+                            "{CANCELLED_RESULT_PREFIX}the subagent task was cancelled before it \
                          produced a result"
-                    )))
+                        )),
+                        None,
+                    ))
                 }
                 // The turn was stopped (a session stop, a process hand-off interrupt) instead
                 // of failing: keep the work resumable rather than reporting a failure.
@@ -607,7 +617,7 @@ impl TaskRepository for WorkspaceTaskRepository {
                         Some(e.clone()),
                     )
                     .await;
-                    Some(None)
+                    None
                 }
                 Err(e) => {
                     update_record_status(
@@ -621,10 +631,10 @@ impl TaskRepository for WorkspaceTaskRepository {
                         Some(e.clone()),
                     )
                     .await;
-                    Some(None)
+                    Some((TaskStatus::Failed, None, Some(e.clone())))
                 }
             };
-            if let Some(result) = terminal {
+            if let Some((status, result, error)) = terminal {
                 fire_callback(
                     &task_ctx,
                     &cb,
@@ -632,7 +642,9 @@ impl TaskRepository for WorkspaceTaskRepository {
                         task_id: task_id.clone(),
                         sub_agent_id: sub_agent_id.clone(),
                         session_id: session_id.clone(),
+                        status,
                         result,
+                        error,
                         wake: wake_on_completion,
                     },
                 );
@@ -3236,6 +3248,61 @@ mod tests {
         assert_eq!(bg.get_task_status(), TaskStatus::Cancelled);
         let rec = read_records(fs.as_ref(), &ctx, &tasks_path("parent", "sess")).await;
         assert_eq!(rec["t-remote-cancel"].status, TaskStatus::Cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settled_callback_reports_the_persisted_status_and_error() {
+        let (dir, fs) = temp_fs("callback_status");
+        let ctx = RuntimeContext::default();
+        let repo = WorkspaceTaskRepository::new(fs.clone(), "parent");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        repo.set_completion_callback(Arc::new(move |done| {
+            seen2.lock().unwrap().push(done);
+        }));
+
+        let ok = repo
+            .put_task(
+                &ctx,
+                "t-ok",
+                "sub1",
+                "sess",
+                TaskRunSpec::local(|| Ok("done".to_string())),
+            )
+            .await;
+        assert!(wait_done(&ok, 5_000).await);
+        let failed = repo
+            .put_task(
+                &ctx,
+                "t-fail",
+                "sub2",
+                "sess",
+                TaskRunSpec::local(|| Err(std::io::Error::other("boom-secret").into())),
+            )
+            .await;
+        assert!(wait_done(&failed, 5_000).await);
+
+        let seen = seen.lock().unwrap();
+        let ok_done = seen
+            .iter()
+            .find(|done| done.task_id == "t-ok")
+            .expect("completed callback");
+        assert_eq!(ok_done.status, TaskStatus::Completed);
+        assert_eq!(ok_done.result.as_deref(), Some("done"));
+        assert_eq!(ok_done.error, None);
+
+        let fail_done = seen
+            .iter()
+            .find(|done| done.task_id == "t-fail")
+            .expect("failed callback");
+        assert_eq!(fail_done.status, TaskStatus::Failed);
+        assert_eq!(fail_done.result, None);
+        assert!(fail_done
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("boom-secret"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -136,6 +136,36 @@ fn delivery_reminder_formats_tasks() {
     assert!(msg.name.as_deref() == Some("system"));
 }
 
+#[test]
+fn delivery_reminder_never_embeds_the_raw_error_text() {
+    let failed = agentscope_harness::TaskDelivery {
+        task_id: "t-fail".to_string(),
+        agent_id: Some("coder".to_string()),
+        status: TaskStatus::Failed,
+        result: None,
+        error_message: Some("secret-token=/var/run/credentials".to_string()),
+        completed_at: 0,
+    };
+    let cancelled = agentscope_harness::TaskDelivery {
+        task_id: "t-cancel".to_string(),
+        agent_id: None,
+        status: TaskStatus::Cancelled,
+        result: None,
+        error_message: None,
+        completed_at: 0,
+    };
+    let msg = build_delivery_reminder(&[failed, cancelled]);
+    let text = msg.text_content();
+    assert!(text.contains("state=\"error\""), "{text}");
+    assert!(text.contains("execution failure"), "{text}");
+    assert!(
+        !text.contains("secret-token"),
+        "the reminder must not leak the raw error text: {text}"
+    );
+    assert!(text.contains("state=\"cancelled\""), "{text}");
+    assert!(text.contains("Task was cancelled before producing a result."));
+}
+
 // ---------------------------------------------------------------------------
 // SubagentsMiddleware end-to-end
 // ---------------------------------------------------------------------------

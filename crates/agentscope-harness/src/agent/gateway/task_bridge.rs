@@ -17,7 +17,7 @@ use crate::agent::subagent::DefaultAgentManager;
 
 use super::harness_gateway::{GatewayAgent, GatewayTurnContext, SubagentMaterializer};
 use crate::agent::subagent::task::{
-    TaskCompletion, TaskCompletionCallback, WorkspaceTaskRepository,
+    TaskCompletion, TaskCompletionCallback, TaskStatus, WorkspaceTaskRepository,
 };
 
 // ---------------------------------------------------------------------------
@@ -109,7 +109,9 @@ impl TaskCompletionBridge {
                 task_id,
                 sub_agent_id,
                 session_id,
+                status,
                 result,
+                error: _,
                 wake,
             } = done;
             let bus = bus.clone();
@@ -119,19 +121,41 @@ impl TaskCompletionBridge {
                 // Carrying the body here as well made the model read the same long result
                 // twice in one request. The hint itself is still what survives a process
                 // restart — the queue lives on the filesystem.
-                let hint = if result.is_some() {
-                    format!(
+                //
+                // The settled status decides the wording (#4102): a failed or cancelled run
+                // must not be announced as "has completed", and the raw error text never
+                // enters the conversation (it stays in the task record for `task_output`).
+                let hint = match status {
+                    TaskStatus::Completed => format!(
                         "<system-reminder>Background subagent task '{task_id}' has completed. \
                          Its result is delivered on the next step; call \
                          task_output(task_id='{task_id}') only if you need it now.\
                          </system-reminder>"
-                    )
-                } else {
-                    format!(
-                        "<system-reminder>Background subagent task '{task_id}' has failed. \
-                         Call task_output(task_id='{task_id}') to read the error.\
+                    ),
+                    TaskStatus::Failed => format!(
+                        "<system-reminder>Background subagent task '{task_id}' (agent={sub_agent_id}) \
+                         FAILED and produced no result. Error category: execution failure. This is an \
+                         execution failure, not a business conclusion; error details are omitted from \
+                         notifications because they may contain sensitive data. Use \
+                         task_output(task_id='{task_id}', block=false) or task_list() to retrieve the \
+                         full task record and error details.\
                          </system-reminder>"
-                    )
+                    ),
+                    TaskStatus::Cancelled => format!(
+                        "<system-reminder>Background subagent task '{task_id}' (agent={sub_agent_id}) \
+                         was CANCELLED and produced no result. Use \
+                         task_output(task_id='{task_id}', block=false) or task_list() if you need the \
+                         task record.\
+                         </system-reminder>"
+                    ),
+                    other => format!(
+                        "<system-reminder>Background subagent task '{task_id}' (agent={sub_agent_id}) \
+                         finished in non-terminal state {} — its terminal state could not be \
+                         persisted, so task queries may still report it as running. Do not start it \
+                         again.\n\nResult:\n\n{}\n\n</system-reminder>",
+                        other.as_str(),
+                        result.as_deref().unwrap_or("(no output)")
+                    ),
                 };
                 let payload = serde_json::json!({
                     "type": "hint",
@@ -334,7 +358,9 @@ mod tests {
             task_id: "task-42".to_string(),
             sub_agent_id: "sub-1".to_string(),
             session_id: "sess-99".to_string(),
+            status: TaskStatus::Completed,
             result: Some("result text".to_string()),
+            error: None,
             wake: None,
         });
 
@@ -376,20 +402,33 @@ mod tests {
             task_id: "task-42".to_string(),
             sub_agent_id: "sub-1".to_string(),
             session_id: "sess-99".to_string(),
+            status: TaskStatus::Completed,
             result: Some("result text".to_string()),
+            error: None,
             wake: None,
         });
         cb(TaskCompletion {
             task_id: "task-43".to_string(),
             sub_agent_id: "sub-1".to_string(),
             session_id: "sess-99".to_string(),
+            status: TaskStatus::Failed,
             result: None,
+            error: Some("secret-token=/var/run/credentials".to_string()),
+            wake: None,
+        });
+        cb(TaskCompletion {
+            task_id: "task-44".to_string(),
+            sub_agent_id: "sub-2".to_string(),
+            session_id: "sess-99".to_string(),
+            status: TaskStatus::Cancelled,
+            result: Some("[cancelled] the subagent task was cancelled".to_string()),
+            error: None,
             wake: None,
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
         let entries = bus.inbox_drain("sess-99", 10).await.unwrap();
-        assert_eq!(entries.len(), 2, "one hint per completion");
+        assert_eq!(entries.len(), 3, "one hint per completion");
 
         let completed = entries[0].payload["hint"].as_str().unwrap();
         assert!(completed.contains("task-42"));
@@ -406,7 +445,24 @@ mod tests {
 
         let failed = entries[1].payload["hint"].as_str().unwrap();
         assert!(failed.contains("task-43"));
-        assert!(failed.contains("failed"));
+        assert!(failed.contains("FAILED"));
+        assert!(failed.contains("execution failure"));
+        assert!(
+            !failed.contains("has completed"),
+            "a failed task must not be announced as completed: {failed}"
+        );
+        assert!(
+            !failed.contains("secret-token"),
+            "automatic notifications must not embed the raw error text: {failed}"
+        );
+
+        let cancelled = entries[2].payload["hint"].as_str().unwrap();
+        assert!(cancelled.contains("task-44"));
+        assert!(cancelled.contains("CANCELLED"));
+        assert!(
+            !cancelled.contains("has completed"),
+            "a cancelled task must not be announced as completed: {cancelled}"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

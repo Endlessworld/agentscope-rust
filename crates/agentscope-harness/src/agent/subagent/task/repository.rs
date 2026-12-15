@@ -11,28 +11,35 @@ use super::delivery::TaskDelivery;
 use super::spec::TaskRunSpec;
 use super::status::TaskStatus;
 
-/// What a completion callback is told once a background task reaches a terminal state.
+/// What a completion callback is told once a background task settles (#4102).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCompletion {
     pub task_id: String,
     pub sub_agent_id: String,
     pub session_id: String,
-    /// `None` for a failed or cancelled task.
+    /// The status the task settled in (`Completed` / `Failed` / `Cancelled`). Callers must
+    /// branch on this instead of guessing from [`result`](Self::result): a cancellation still
+    /// carries its `[cancelled]` result text.
+    pub status: TaskStatus,
+    /// The task result: `Some` for a completed task (and the `[cancelled]` marker text for a
+    /// cancelled one), `None` for a failed task.
     pub result: Option<String>,
+    /// The failure message for a failed task. Automatic notifications never embed it (it can
+    /// leak paths or credentials); `task_output`/`task_list` read it from the task record.
+    pub error: Option<String>,
     /// Whether the parent should be woken (#4530). `Some(false)` still delivers the result; it
     /// only means "do not start a turn for it right now". `None` leaves the choice to the host,
     /// which keeps the previous always-wake behaviour.
     pub wake: Option<bool>,
 }
 
-/// Callback invoked when a task reaches a terminal state (COMPLETED or FAILED).
+/// Callback invoked when a task settles in a terminal state (COMPLETED, FAILED or CANCELLED).
 pub type TaskCompletionCallback = Arc<dyn Fn(TaskCompletion) + Send + Sync>;
 
 /// Prefix of the completion payload a cancelled task reports.
 ///
-/// The callback carries no status field, so a cancellation travels as its own result text
-/// instead of being folded into "failed" (which made a cancelled subagent read like a broken
-/// one) or into a success (which would claim work that never finished).
+/// Kept for pollers (`task_output` result text); callback consumers must branch on
+/// [`TaskCompletion::status`] rather than on this prefix.
 pub const CANCELLED_RESULT_PREFIX: &str = "[cancelled] ";
 
 /// What a cancellation attempt actually achieved.

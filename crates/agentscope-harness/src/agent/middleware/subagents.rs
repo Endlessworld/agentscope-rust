@@ -306,7 +306,13 @@ pub fn build_delivery_reminder(deliveries: &[TaskDelivery]) -> Msg {
             }
             TaskStatus::Failed => {
                 sb.push_str("<task_error>\n");
-                sb.push_str(d.error_message.as_deref().unwrap_or("(no error message)"));
+                // Never embed the raw error text: it can leak paths or credentials (#4102).
+                // The full record stays reachable through `task_output` / `task_list`.
+                sb.push_str(
+                    "execution failure; error details are omitted from notifications \
+                     because they may contain sensitive data — call task_output for the full \
+                     record",
+                );
                 sb.push_str("\n</task_error>\n");
             }
             TaskStatus::Cancelled => {
