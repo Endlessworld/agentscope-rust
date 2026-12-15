@@ -1,11 +1,13 @@
 //! Pure, transient projection of [`TaskContextState`] onto the model's message list.
 //! Mirrors `io.agentscope.core.middleware.TaskContextProjection`.
 //!
-//! The agent's own `todo_write` receipts are the todo list. Rewriting them would invalidate the
-//! provider's prompt cache, and re-rendering the same list here would show the agent two lists
-//! that can disagree after a task switch. So the per-call projection carries only what no tool
-//! receipt carries — requirements, bounded verification results and the task scope — and stands
-//! in for the todo list *only* when the history lost every receipt.
+//! `todo_write` returns a short, immutable receipt and history is strictly append-only.
+//! Rewriting or re-rendering the list here would invalidate the provider's prompt cache and show
+//! the agent two lists that can disagree after a task switch. The projection therefore rebuilds
+//! `<TASK_STATE>` at the tail only when the todo list is not already visible: the latest receipt
+//! (or its paired assistant `todo_write` call) is missing, mismatched, errored, or superseded by
+//! an out-of-band state update. It also carries what no tool receipt carries — requirements,
+//! bounded verification results and the task scope.
 //!
 //! [`snapshot_message`] is the one durable form: it is written into the replacement history
 //! once, when a conversation is compacted, because the summary may restate or drop the todo
@@ -15,10 +17,17 @@
 //! the per-call projection only and carries
 //! [`Msg::METADATA_SYNTHETIC`]/[`Msg::METADATA_REMINDER_KIND`] so a replay can drop it.
 
-use crate::message::{ContentBlock, JsonMap, Msg, MsgRole, ToolResultBlock};
-use crate::state::context::{TaskContextState, TaskScope};
+use std::collections::HashMap;
+
+use crate::message::{
+    ContentBlock, JsonMap, Msg, MsgRole, ToolResultBlock, ToolResultState, ToolUseBlock,
+};
+use crate::state::context::{Task, TaskContextState, TaskScope};
 use crate::state::requirement::TaskRequirement;
-use crate::tool::todo::{render, METADATA_STATE_KEY, STATE_KEY_TASKS_CONTEXT};
+use crate::tool::todo::{
+    args_digest, render, METADATA_ARGS_DIGEST, METADATA_REPRESENTATION, METADATA_STATE_KEY,
+    METADATA_STATE_REVISION, REPRESENTATION_FULL, REPRESENTATION_RECEIPT, STATE_KEY_TASKS_CONTEXT,
+};
 
 /// Message id of the synthetic task-state reminder (stable so replays can dedupe it).
 pub const TASK_STATE_MESSAGE_ID: &str = "harness:todo_state";
@@ -70,10 +79,13 @@ pub fn project(
     }
 
     let render_scope_section = requirements || verification_results;
-    // The todo list belongs to `todo_write` (or to the snapshot written at compaction).
-    // Rendering it again here would put two lists in one context, and after a task switch
-    // the older one is still in the history. Only a history that lost both gets a stand-in.
-    let stand_in_todos = !state.tasks().is_empty() && !carries_todo_state(&messages);
+    // The todo list stays in the immutable `todo_write` receipts (or the snapshot written at
+    // compaction). Rendering it again here would put two lists in one context, and after a
+    // task switch the older one is still in the history. Only when the list is no longer
+    // visible at the current revision does the projection rebuild it at the tail.
+    let visible = has_visible_todo_state(&messages, state.revision(), state.tasks())
+        || messages.iter().any(is_snapshot);
+    let stand_in_todos = !visible && (!state.tasks().is_empty() || state.revision() > 0);
     let needed = stand_in_todos
         || (requirements && !state.requirements().is_empty())
         || (render_scope_section && state.scope().is_some())
@@ -181,15 +193,112 @@ fn tracked(result: &ToolResultBlock) -> bool {
             == Some(STATE_KEY_TASKS_CONTEXT)
 }
 
-/// Whether the history already carries the todo list (a receipt or a compaction snapshot).
-fn carries_todo_state(messages: &[Msg]) -> bool {
-    messages.iter().any(|message| {
-        is_snapshot(message)
-            || message.content().iter().any(|block| match block {
-                ContentBlock::ToolResult(result) => tracked(result),
-                _ => false,
-            })
-    })
+/// Whether a receipt in the history still makes the current todo state visible.
+///
+/// Mirrors Java `TaskContextProjection.hasVisibleTodoState`: walk the history in order, pair
+/// each `todo_write` result with the assistant call that produced it, and accept the first
+/// tracked receipt that is current at `revision`.
+fn has_visible_todo_state(messages: &[Msg], revision: u64, tasks: &[Task]) -> bool {
+    let mut pending_calls: HashMap<String, &ToolUseBlock> = HashMap::new();
+    for message in messages {
+        for block in message.content() {
+            match (message.role(), block) {
+                (MsgRole::Assistant, ContentBlock::ToolUse(call)) if call.name == "todo_write" => {
+                    pending_calls.insert(call.id.clone(), call);
+                }
+                (MsgRole::Tool, ContentBlock::ToolResult(result)) if tracked(result) => {
+                    let call = result.id.as_deref().and_then(|id| pending_calls.remove(id));
+                    if current(result, revision, tasks, call) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether a tracked receipt is at the current revision and still describes the stored tasks.
+fn current(
+    result: &ToolResultBlock,
+    revision: u64,
+    tasks: &[Task],
+    call: Option<&ToolUseBlock>,
+) -> bool {
+    if result.state == ToolResultState::Error {
+        return false;
+    }
+    let Some(result_revision) = result
+        .metadata
+        .get(METADATA_STATE_REVISION)
+        .and_then(|value| value.as_u64())
+    else {
+        return false;
+    };
+    if result_revision != revision {
+        return false;
+    }
+    match result
+        .metadata
+        .get(METADATA_REPRESENTATION)
+        .and_then(|value| value.as_str())
+    {
+        // The receipt text is for the model only. Visibility rests on the digest of the
+        // arguments the receipt was issued for, which the paired call must still hash to.
+        Some(REPRESENTATION_RECEIPT) => result
+            .metadata
+            .get(METADATA_ARGS_DIGEST)
+            .and_then(|value| value.as_str())
+            .is_some_and(|digest| intact_todo_call(call, digest)),
+        // Legacy "full" receipts carry no digest, so their rendered text is still compared.
+        Some(REPRESENTATION_FULL) => {
+            result.output.len() == 1
+                && matches!(
+                    &result.output[0],
+                    ContentBlock::Text(text) if render(tasks) == text.text
+                )
+        }
+        _ => false,
+    }
+}
+
+/// True while the paired call still hashes to the digest recorded on its receipt.
+///
+/// The parsed `input` is required because some providers replay only it; raw streamed JSON
+/// `content`, when present, must hash the same way because others prefer it.
+fn intact_todo_call(call: Option<&ToolUseBlock>, digest: &str) -> bool {
+    let Some(call) = call.filter(|call| !call.has_malformed_arguments()) else {
+        return false;
+    };
+    if args_digest(&supplied_todos(Some(&call.input))).as_deref() != Some(digest) {
+        return false;
+    }
+    let Some(content) = call
+        .content
+        .as_deref()
+        .filter(|content| !content.is_empty())
+    else {
+        return true;
+    };
+    let Ok(serde_json::Value::Object(args)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    args_digest(&supplied_todos(Some(&args))).as_deref() == Some(digest)
+}
+
+/// The todos a call supplied, or `null` when it supplied none here. An explicit `null` clears
+/// the list, as `todo_write` treats it.
+fn supplied_todos(args: Option<&JsonMap>) -> serde_json::Value {
+    let Some(args) = args else {
+        return serde_json::Value::Null;
+    };
+    match args.get("todos") {
+        None => serde_json::Value::Null,
+        Some(serde_json::Value::Null) => serde_json::Value::Array(Vec::new()),
+        Some(todos) => todos.clone(),
+    }
 }
 
 /// Whether the message is the durable snapshot written at compaction.
@@ -304,7 +413,8 @@ mod tests {
     };
     use crate::state::verification::{TaskVerification, VerificationOutcome};
     use crate::tool::todo::{
-        METADATA_REPRESENTATION, METADATA_STATE_REVISION, REPRESENTATION_FULL,
+        METADATA_ARGS_DIGEST, METADATA_REPRESENTATION, METADATA_STATE_REVISION,
+        REPRESENTATION_FULL, REPRESENTATION_RECEIPT,
     };
     use serde_json::json;
 
@@ -333,6 +443,49 @@ mod tests {
             metadata,
             state: crate::message::ToolResultState::Success,
         }
+    }
+
+    fn short_receipt(tool_call_id: &str, revision: u64, digest: &str) -> ToolResultBlock {
+        let mut metadata = JsonMap::new();
+        metadata.insert(
+            METADATA_STATE_KEY.to_string(),
+            json!(STATE_KEY_TASKS_CONTEXT),
+        );
+        metadata.insert(METADATA_STATE_REVISION.to_string(), json!(revision));
+        metadata.insert(
+            METADATA_REPRESENTATION.to_string(),
+            json!(REPRESENTATION_RECEIPT),
+        );
+        metadata.insert(METADATA_ARGS_DIGEST.to_string(), json!(digest));
+        ToolResultBlock {
+            id: Some(tool_call_id.to_string()),
+            name: Some("todo_write".to_string()),
+            output: vec![ContentBlock::Text(TextBlock::new(format!(
+                "Todo list updated (revision {revision}; 1 open)."
+            )))],
+            metadata,
+            state: crate::message::ToolResultState::Success,
+        }
+    }
+
+    fn todo_call(tool_call_id: &str, todos: serde_json::Value) -> Msg {
+        let mut input = JsonMap::new();
+        input.insert("todos".to_string(), todos);
+        Msg::assistant_blocks(vec![ContentBlock::ToolUse(ToolUseBlock::new(
+            tool_call_id,
+            "todo_write",
+            input,
+        ))])
+    }
+
+    fn pending_todos(subject: &str) -> serde_json::Value {
+        json!([{"content": subject, "status": "pending"}])
+    }
+
+    fn state_with(subject: &str) -> TaskContextState {
+        let mut state = TaskContextState::new();
+        state.replace_tasks(vec![task(subject)], 0).unwrap();
+        state
     }
 
     fn tool_results(message: &Msg) -> Vec<&ToolResultBlock> {
@@ -628,5 +781,164 @@ mod tests {
         let input = vec![Msg::user("hi"), Msg::assistant("hello")];
         let out = project_all(input.clone(), &state);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn a_short_receipt_with_its_paired_call_keeps_the_projection_off_the_todo_list() {
+        let state = state_with("step one");
+        let todos = pending_todos("step one");
+        let digest = args_digest(&todos).unwrap();
+        let input = vec![
+            Msg::user("plan"),
+            todo_call("t1", todos),
+            Msg::tool_blocks(vec![short_receipt("t1", state.revision(), &digest)]),
+        ];
+        assert_eq!(project_all(input.clone(), &state), input);
+    }
+
+    #[test]
+    fn a_short_receipt_without_its_paired_call_rebuilds_the_tail_task_state() {
+        let state = state_with("step one");
+        let digest = args_digest(&pending_todos("step one")).unwrap();
+        let receipt_message =
+            Msg::tool_blocks(vec![short_receipt("t1", state.revision(), &digest)]);
+        let input = vec![Msg::user("plan"), receipt_message.clone()];
+
+        let out = project_all(input, &state);
+
+        assert_eq!(out.len(), 3);
+        // Append-only: the history is byte-for-byte unchanged.
+        assert_eq!(out[1], receipt_message);
+        let tail = out[2].text_content();
+        assert!(
+            tail.starts_with(&format!("<TASK_STATE revision=\"{}\">\n", state.revision())),
+            "{tail}"
+        );
+        assert!(tail.contains("Current todo status"), "{tail}");
+        assert!(tail.contains("- [ ]step one"), "{tail}");
+    }
+
+    #[test]
+    fn an_out_of_band_update_rebuilds_the_tail_task_state() {
+        let mut state = state_with("step one");
+        let todos = pending_todos("step one");
+        let digest = args_digest(&todos).unwrap();
+        let receipt_message =
+            Msg::tool_blocks(vec![short_receipt("t1", state.revision(), &digest)]);
+        let input = vec![
+            Msg::user("plan"),
+            todo_call("t1", todos),
+            receipt_message.clone(),
+        ];
+        // The model never saw this write: state moved on through another writer.
+        let revision = state.revision();
+        state
+            .replace_tasks(vec![task("step two")], revision)
+            .unwrap();
+
+        let out = project_all(input.clone(), &state);
+
+        assert_eq!(out.len(), input.len() + 1);
+        assert_eq!(&out[..input.len()], &input[..]);
+        let tail = out.last().unwrap().text_content();
+        assert!(
+            tail.starts_with(&format!("<TASK_STATE revision=\"{}\">\n", state.revision())),
+            "{tail}"
+        );
+        assert!(tail.contains("- [ ]step two"), "{tail}");
+    }
+
+    #[test]
+    fn a_pair_with_different_arguments_rebuilds_the_tail_task_state() {
+        let state = state_with("step one");
+        let issued = pending_todos("step one");
+        let digest = args_digest(&issued).unwrap();
+        let input = vec![
+            Msg::user("plan"),
+            // The model replayed a different list than the receipt was issued for.
+            todo_call("t1", pending_todos("step two")),
+            Msg::tool_blocks(vec![short_receipt("t1", state.revision(), &digest)]),
+        ];
+
+        let out = project_all(input, &state);
+
+        assert_eq!(out.len(), 4);
+        assert!(out[3].text_content().contains("Current todo status"));
+    }
+
+    #[test]
+    fn raw_arguments_disagreeing_with_the_receipt_digest_rebuild_the_tail_task_state() {
+        let state = state_with("step one");
+        let todos = pending_todos("step one");
+        let digest = args_digest(&todos).unwrap();
+        let mut input_args = JsonMap::new();
+        input_args.insert("todos".to_string(), todos);
+        let mut call = ToolUseBlock::new("t1", "todo_write", input_args);
+        // Parsed input matches, but the raw streamed JSON carries a different list.
+        call.content = Some(json!({"todos": pending_todos("step two")}).to_string());
+        let input = vec![
+            Msg::assistant_blocks(vec![ContentBlock::ToolUse(call)]),
+            Msg::tool_blocks(vec![short_receipt("t1", state.revision(), &digest)]),
+        ];
+
+        let out = project_all(input, &state);
+
+        assert_eq!(out.len(), 3);
+        assert!(out[2].text_content().contains("Current todo status"));
+    }
+
+    #[test]
+    fn an_errored_receipt_rebuilds_the_tail_task_state() {
+        let state = state_with("step one");
+        let todos = pending_todos("step one");
+        let digest = args_digest(&todos).unwrap();
+        let mut receipt = short_receipt("t1", state.revision(), &digest);
+        receipt.state = crate::message::ToolResultState::Error;
+        let input = vec![todo_call("t1", todos), Msg::tool_blocks(vec![receipt])];
+
+        let out = project_all(input, &state);
+
+        assert_eq!(out.len(), 3);
+        assert!(out[2].text_content().contains("Current todo status"));
+    }
+
+    #[test]
+    fn a_cleared_list_is_visible_only_when_its_empty_receipt_is_paired() {
+        let mut state = TaskContextState::new();
+        state.replace_tasks(vec![task("step one")], 0).unwrap();
+        let revision = state.revision();
+        state.replace_tasks(Vec::new(), revision).unwrap();
+        let cleared = json!([]);
+        let digest = args_digest(&cleared).unwrap();
+        let receipt_message =
+            Msg::tool_blocks(vec![short_receipt("t1", state.revision(), &digest)]);
+        let paired = vec![todo_call("t1", cleared), receipt_message.clone()];
+        assert_eq!(project_all(paired.clone(), &state), paired);
+
+        // Without the paired call, the cleared state has to be rebuilt at the tail.
+        let unpaired = vec![receipt_message];
+        let out = project_all(unpaired, &state);
+        assert_eq!(out.len(), 2);
+        let tail = out[1].text_content();
+        assert!(
+            tail.starts_with(&format!("<TASK_STATE revision=\"{}\">\n", state.revision())),
+            "{tail}"
+        );
+        assert!(tail.contains("Todo list cleared (0 items)."), "{tail}");
+    }
+
+    #[test]
+    fn a_stale_legacy_full_receipt_rebuilds_the_tail_task_state() {
+        let state = state_with("step one");
+        let stale = render(&[task("step two")]);
+        let input = vec![
+            Msg::user("plan"),
+            Msg::tool_blocks(vec![receipt("t1", state.revision(), &stale)]),
+        ];
+
+        let out = project_all(input, &state);
+
+        assert_eq!(out.len(), 3);
+        assert!(out[2].text_content().contains("- [ ]step one"));
     }
 }
