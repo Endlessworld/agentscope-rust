@@ -108,14 +108,14 @@ async fn memory_get_reads_line_range() {
 }
 
 #[tokio::test]
-async fn memory_get_clamps_start_past_eof_to_empty() {
+async fn memory_get_reports_a_start_line_past_eof_with_the_file_length() {
     let (dir, wm) = make_workspace("get_past_eof");
     let save = MemorySaveTool::new(Arc::clone(&wm));
     let get = MemoryGetTool::new(Arc::clone(&wm));
 
     run(&save, tool_args(&[("content", str_arg("- alpha"))])).await;
 
-    // A startLine past the end must not fail: the requested range is just empty.
+    // A startLine past the end states the real length so the model can retry in range.
     let out = run(
         &get,
         tool_args(&[
@@ -125,7 +125,11 @@ async fn memory_get_clamps_start_past_eof_to_empty() {
         ]),
     )
     .await;
-    assert_eq!(out, "");
+    assert!(
+        out.contains("startLine 395 exceeds file length"),
+        "got: {out}"
+    );
+    assert!(out.contains("retry with startLine <="), "got: {out}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -156,7 +160,7 @@ async fn memory_get_reports_missing_file_and_traversal() {
     )
     .await;
     assert!(
-        traversal.contains("path traversal not allowed"),
+        traversal.contains("path must be a relative path inside the memory namespace"),
         "got: {traversal}"
     );
 
@@ -172,7 +176,7 @@ async fn memory_get_reports_missing_file_and_traversal() {
     )
     .await;
     assert!(
-        padded.contains("path traversal not allowed"),
+        padded.contains("path must be a relative path inside the memory namespace"),
         "got: {padded}"
     );
 
