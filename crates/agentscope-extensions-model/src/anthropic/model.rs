@@ -17,13 +17,17 @@ use agentscope_core::{ChatResponse, Error, GenerateOptions, Model, Msg, Result, 
 
 use crate::anthropic::converter::{
     apply_cache_control, apply_extra_body_params, build_request_with_server_tools, extra_headers,
-    to_multi_agent_messages, ChatFormatOptions,
+    extract_system_message, to_anthropic_messages_with_directives, to_multi_agent_messages,
+    ChatFormatOptions,
 };
 use crate::anthropic::credential::{
     AnthropicAuthMode, ANTHROPIC_VERSION, DEFAULT_BASE_URL, LEGACY_ANTHROPIC_VERSION,
     MESSAGES_ENDPOINT,
 };
-use crate::anthropic::dto::{AnthropicMessageResponse, AnthropicStreamEvent};
+use crate::anthropic::dto::{
+    AnthropicMessageResponse, AnthropicRequest, AnthropicStreamEvent, AnthropicToolEntry,
+    SystemPrompt,
+};
 use crate::anthropic::parser::{parse_message, AnthropicStreamIncrementer};
 use crate::anthropic::server_tool::AnthropicServerTool;
 use crate::common::{HttpRequestSpec, SharedTransport};
@@ -204,14 +208,29 @@ impl AnthropicChatModel {
         // `<history>` user message while tool sequences keep their normal
         // conversion (Java `AnthropicMultiAgentFormatter`). The leading system
         // prompt stays in the top-level `system` field, so it is excluded here.
-        if let Some(prompt) = &self.multi_agent_prompt {
+        // Message-level cache directives aligned with the formatted messages (#4555): the
+        // multi-agent formatter merges runs into synthetic messages, so they carry no
+        // per-message directives. Markers already placed on the system prompt / tools count
+        // against Anthropic's four-marker budget.
+        let directives = if let Some(prompt) = &self.multi_agent_prompt {
             let conversation = match messages.first() {
                 Some(first) if first.role == agentscope_core::MsgRole::System => &messages[1..],
                 _ => &messages[..],
             };
             request.messages = to_multi_agent_messages(conversation, prompt, &fmt);
-        }
-        apply_cache_control(&mut request.messages, &fmt);
+            vec![None; request.messages.len()]
+        } else {
+            let system_text = extract_system_message(&messages);
+            let conversation = match (messages.first(), system_text.as_ref()) {
+                (Some(first), Some(_)) if first.role == agentscope_core::MsgRole::System => {
+                    &messages[1..]
+                }
+                _ => &messages[..],
+            };
+            to_anthropic_messages_with_directives(conversation, &fmt).1
+        };
+        let reserved = reserved_cache_markers(&request);
+        apply_cache_control(&mut request.messages, &directives, &fmt, reserved);
 
         let mut body = serde_json::to_value(&request).unwrap_or(serde_json::Value::Null);
         // The `2026-10-21` protocol drops the sampling knobs: the Messages API no
@@ -414,6 +433,32 @@ impl Model for AnthropicChatModel {
 /// `reqwest` directly.
 pub fn default_transport() -> SharedTransport {
     Arc::new(crate::common::ReqwestTransport::new())
+}
+
+/// Counts cache markers already placed outside the message list (the system prompt and tool
+/// declarations), so automatic message placement respects Anthropic's four-marker budget.
+fn reserved_cache_markers(request: &AnthropicRequest) -> usize {
+    let system = match &request.system {
+        Some(SystemPrompt::Blocks(blocks)) => blocks
+            .iter()
+            .filter(|block| block.cache_control.is_some())
+            .count(),
+        _ => 0,
+    };
+    let tools = request
+        .tools
+        .as_ref()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter(|entry| match entry {
+                    AnthropicToolEntry::Client(tool) => tool.cache_control.is_some(),
+                    AnthropicToolEntry::Server(_) => false,
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    system + tools
 }
 
 #[cfg(test)]

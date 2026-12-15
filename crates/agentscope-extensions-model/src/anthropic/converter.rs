@@ -113,7 +113,16 @@ pub fn system_prompt_blocks(
     prefix_blocks: Option<usize>,
     fmt: &ChatFormatOptions,
 ) -> SystemPrompt {
-    if !fmt.cache_control {
+    system_prompt_blocks_with_cache(blocks, prefix_blocks, fmt, fmt.cache_control)
+}
+
+fn system_prompt_blocks_with_cache(
+    blocks: &[String],
+    prefix_blocks: Option<usize>,
+    fmt: &ChatFormatOptions,
+    cache_system: bool,
+) -> SystemPrompt {
+    if !cache_system {
         return SystemPrompt::Text(blocks.join("\n"));
     }
     let prefix = prefix_blocks.unwrap_or(blocks.len()).min(blocks.len());
@@ -147,10 +156,14 @@ fn system_field(messages: &[Msg], fmt: &ChatFormatOptions) -> Option<SystemPromp
     if blocks.iter().all(|text| text.trim().is_empty()) {
         return None;
     }
-    Some(system_prompt_blocks(
+    // An explicit `_cache_control` on the leading system message overrides the request-level
+    // switch (#4555).
+    let cache_system = metadata_cache_directive(first).unwrap_or(fmt.cache_control);
+    Some(system_prompt_blocks_with_cache(
         &blocks,
         first.system_cache_prefix_blocks(),
         fmt,
+        cache_system,
     ))
 }
 
@@ -203,11 +216,11 @@ pub fn image_source(source: &Source) -> Result<AnthropicImageSource> {
 
 /// Converts an image block, or an `[Image - processing failed: ...]` text block
 /// on failure (mirroring the Java converter's fallback).
-pub fn image_content_block(block: &ImageBlock, fmt: &ChatFormatOptions) -> AnthropicContentBlock {
+pub fn image_content_block(block: &ImageBlock, _fmt: &ChatFormatOptions) -> AnthropicContentBlock {
     match image_source(&block.source) {
         Ok(source) => AnthropicContentBlock::Image(AnthropicImageBlock {
             source,
-            cache_control: fmt.cache_control.then(|| fmt.marker()),
+            cache_control: None,
         }),
         Err(e) => {
             crate::common::diagnostics::warn(
@@ -223,14 +236,14 @@ pub fn image_content_block(block: &ImageBlock, fmt: &ChatFormatOptions) -> Anthr
 }
 
 /// Converts a data block, routing through the image source resolver.
-pub fn data_content_block(block: &DataBlock, fmt: &ChatFormatOptions) -> AnthropicContentBlock {
+pub fn data_content_block(block: &DataBlock, _fmt: &ChatFormatOptions) -> AnthropicContentBlock {
     // Anthropic only exposes an image content block; non-image MIME types are
     // reported as a text fallback instead of failing the whole request.
     match resolve_mime_type(&block.source) {
         Ok(mime) if mime.starts_with("image/") => match image_source(&block.source) {
             Ok(source) => AnthropicContentBlock::Image(AnthropicImageBlock {
                 source,
-                cache_control: fmt.cache_control.then(|| fmt.marker()),
+                cache_control: None,
             }),
             Err(e) => AnthropicContentBlock::Text(AnthropicTextBlock::new(format!(
                 "[Media - processing failed: {e}]"
@@ -257,7 +270,7 @@ pub fn data_content_block(block: &DataBlock, fmt: &ChatFormatOptions) -> Anthrop
 /// Anthropic cannot deliver.
 pub fn document_content_block(
     block: &DocumentBlock,
-    fmt: &ChatFormatOptions,
+    _fmt: &ChatFormatOptions,
 ) -> AnthropicContentBlock {
     match document_source(block) {
         Ok(source) => AnthropicContentBlock::Document(AnthropicDocumentBlock {
@@ -266,7 +279,7 @@ pub fn document_content_block(
             // The API requires citations to be enabled for every document of a
             // request or for none of them.
             citations: Some(AnthropicCitationsConfig { enabled: true }),
-            cache_control: fmt.cache_control.then(|| fmt.marker()),
+            cache_control: None,
         }),
         Err(e) => {
             // A document stays in the conversation history, so a source Anthropic
@@ -409,7 +422,7 @@ fn strip_file_scheme(url: &str) -> Option<&str> {
     scheme.eq_ignore_ascii_case("file:").then(|| &url[5..])
 }
 
-fn tool_use_block(block: &ToolUseBlock, fmt: &ChatFormatOptions) -> AnthropicContentBlock {
+fn tool_use_block(block: &ToolUseBlock, _fmt: &ChatFormatOptions) -> AnthropicContentBlock {
     // Server-tool calls are echoed as `server_tool_use`, not `tool_use`.
     if block.is_server_tool() {
         return AnthropicContentBlock::ServerToolUse(AnthropicServerToolUseBlock {
@@ -422,7 +435,7 @@ fn tool_use_block(block: &ToolUseBlock, fmt: &ChatFormatOptions) -> AnthropicCon
         id: block.id.clone(),
         name: block.name.clone(),
         input: block.input.clone(),
-        cache_control: fmt.cache_control.then(|| fmt.marker()),
+        cache_control: None,
     })
 }
 
@@ -450,14 +463,14 @@ pub fn message_content_blocks(
             ContentBlock::Text(t) => {
                 out.push(AnthropicContentBlock::Text(AnthropicTextBlock {
                     text: t.text.clone(),
-                    cache_control: fmt.cache_control.then(|| fmt.marker()),
+                    cache_control: None,
                     citations: None,
                 }));
             }
             ContentBlock::Hint(h) => {
                 out.push(AnthropicContentBlock::Text(AnthropicTextBlock {
                     text: h.hint.clone().unwrap_or_default(),
-                    cache_control: fmt.cache_control.then(|| fmt.marker()),
+                    cache_control: None,
                     citations: None,
                 }));
             }
@@ -514,7 +527,7 @@ fn server_tool_result_block(block: &ToolResultBlock) -> Option<AnthropicContentB
 /// Converts one client tool-result block into an Anthropic `tool_result` block.
 pub fn tool_result_block(
     block: &ToolResultBlock,
-    fmt: &ChatFormatOptions,
+    _fmt: &ChatFormatOptions,
 ) -> AnthropicContentBlock {
     let mut content: Vec<AnthropicToolResultContent> = Vec::new();
     for output in &block.output {
@@ -538,7 +551,7 @@ pub fn tool_result_block(
                         source,
                         title: d.name.clone().filter(|title| !title.trim().is_empty()),
                         citations: Some(AnthropicCitationsConfig { enabled: true }),
-                        cache_control: fmt.cache_control.then(|| fmt.marker()),
+                        cache_control: None,
                     },
                 )),
                 Err(e) => crate::common::diagnostics::warn(
@@ -580,7 +593,7 @@ pub fn tool_result_block(
             ToolResultState::Error | ToolResultState::Denied | ToolResultState::Interrupted
         )
         .then_some(true),
-        cache_control: fmt.cache_control.then(|| fmt.marker()),
+        cache_control: None,
     })
 }
 
@@ -599,7 +612,21 @@ pub fn tool_result_block(
 /// messages carried (a per-result `user` message makes providers such as DeepSeek
 /// reject the request).
 pub fn to_anthropic_messages(messages: &[Msg], fmt: &ChatFormatOptions) -> Vec<AnthropicMessage> {
+    to_anthropic_messages_with_directives(messages, fmt).0
+}
+
+/// Same as [`to_anthropic_messages`], additionally returning the message-level cache directive
+/// aligned with every output message (#4555).
+///
+/// A merged tool-result group carries the last explicit directive among its members; an
+/// assistant message inside the group defers its directive to the closing tool-result message
+/// (an explicit `false`, or a message carrying only thinking blocks, reports `Some(false)`).
+pub fn to_anthropic_messages_with_directives(
+    messages: &[Msg],
+    fmt: &ChatFormatOptions,
+) -> (Vec<AnthropicMessage>, Vec<Option<bool>>) {
     let mut out: Vec<AnthropicMessage> = Vec::new();
+    let mut directives: Vec<Option<bool>> = Vec::new();
     let mut index = 0usize;
     while index < messages.len() {
         let msg = &messages[index];
@@ -611,6 +638,7 @@ pub fn to_anthropic_messages(messages: &[Msg], fmt: &ChatFormatOptions) -> Vec<A
                     role: role_str(msg.role).to_string(),
                     content: blocks,
                 });
+                directives.push(message_cache_directive(msg));
             }
             index += 1;
             continue;
@@ -621,9 +649,13 @@ pub fn to_anthropic_messages(messages: &[Msg], fmt: &ChatFormatOptions) -> Vec<A
         // in its own message (`message_content_blocks`) and never joins a group.
         let mut tool_results: Vec<AnthropicContentBlock> = Vec::new();
         let mut trailing: Vec<AnthropicContentBlock> = Vec::new();
+        let mut merged_directive: Option<bool> = None;
         let mut end = index;
         loop {
             let msg = &messages[end];
+            if let Some(directive) = metadata_cache_directive(msg) {
+                merged_directive = Some(directive);
+            }
             for block in msg.content.iter() {
                 if let ContentBlock::ToolResult(result) = block {
                     if !result.is_server_tool() {
@@ -646,6 +678,13 @@ pub fn to_anthropic_messages(messages: &[Msg], fmt: &ChatFormatOptions) -> Vec<A
                         role: role_str(msg.role).to_string(),
                         content: blocks,
                     });
+                    // Defer the source message directive to its final tool-result message.
+                    let excluded = metadata_cache_directive(msg) == Some(false)
+                        || (!regular.is_empty()
+                            && regular
+                                .iter()
+                                .all(|block| matches!(block, ContentBlock::Thinking(_))));
+                    directives.push(if excluded { Some(false) } else { None });
                 } else {
                     trailing.extend(blocks);
                 }
@@ -667,8 +706,9 @@ pub fn to_anthropic_messages(messages: &[Msg], fmt: &ChatFormatOptions) -> Vec<A
             role: "user".to_string(),
             content: tool_results,
         });
+        directives.push(merged_directive);
     }
-    out
+    (out, directives)
 }
 
 /// Whether the message carries a client-executed (non-server) tool result.
@@ -924,44 +964,111 @@ fn assemble_request(
     }
 }
 
+/// Maximum number of cache-control markers Anthropic accepts per request.
+pub const MAX_CACHE_MARKERS: usize = 4;
+
+/// The message-level `_cache_control` metadata directive.
+fn metadata_cache_directive(msg: &Msg) -> Option<bool> {
+    msg.metadata
+        .get(agentscope_core::metadata_keys::CACHE_CONTROL)
+        .and_then(|v| v.as_bool())
+}
+
+/// Whether every block of `msg` is a thinking block (nothing cacheable to mark).
+fn is_thinking_only(msg: &Msg) -> bool {
+    !msg.content.is_empty()
+        && msg
+            .content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Thinking(_)))
+}
+
+/// The message-level cache directive with thinking-only messages treated as an explicit
+/// `false` (mirrors Java `AnthropicBaseFormatter#messageCacheDirective`, #4555).
+fn message_cache_directive(msg: &Msg) -> Option<bool> {
+    let directive = metadata_cache_directive(msg);
+    if directive.is_none() && is_thinking_only(msg) {
+        return Some(false);
+    }
+    directive
+}
+
 /// Adds `cache_control` to the last cacheable block of the last message.
 ///
-/// Mirrors `AnthropicBaseFormatter#applyCacheControl`: anthropic caches the
-/// whole prefix up to and including the marked block, so this caches the
-/// conversation prefix across turns. Only text/image/tool_use/tool_result
-/// blocks accept the marker.
-pub fn apply_cache_control(messages: &mut [AnthropicMessage], fmt: &ChatFormatOptions) {
-    if !fmt.cache_control {
+/// Mirrors `AnthropicBaseFormatter#applyCacheControlPolicy` (#4555): explicit
+/// `_cache_control = true` directives get a marker first, in message order, while the
+/// marker budget allows — once exhausted, later directives are dropped (the budget wins).
+/// With the request-level cache option the automatic breakpoint goes on the last message
+/// that can carry one, walking backwards past explicit `false` directives (e.g. the
+/// harness' trailing projections) and messages without cacheable content, stopping at an
+/// explicit marker. The total marker count (`reserved_markers` already placed on the system
+/// prompt and tools, plus those on the messages) never exceeds [`MAX_CACHE_MARKERS`].
+pub fn apply_cache_control(
+    messages: &mut [AnthropicMessage],
+    directives: &[Option<bool>],
+    fmt: &ChatFormatOptions,
+    reserved_markers: usize,
+) {
+    if messages.is_empty() {
         return;
     }
-    let Some(last) = messages.last_mut() else {
-        return;
-    };
     let marker = fmt.marker();
-    for block in last.content.iter_mut().rev() {
+    let mut markers = reserved_markers.saturating_add(count_cache_markers(messages));
+    for (index, directive) in directives.iter().enumerate() {
+        if *directive != Some(true) {
+            continue;
+        }
+        if markers >= MAX_CACHE_MARKERS {
+            break;
+        }
+        if let Some(message) = messages.get_mut(index) {
+            if mark_last_cacheable_block(message, &marker) {
+                markers += 1;
+            }
+        }
+    }
+    if !fmt.cache_control || markers >= MAX_CACHE_MARKERS {
+        return;
+    }
+    for index in (0..messages.len()).rev() {
+        let directive = directives.get(index).copied().flatten();
+        if directive == Some(true)
+            && count_cache_markers(std::slice::from_ref(&messages[index])) > 0
+        {
+            break;
+        }
+        if directive.is_some() {
+            continue;
+        }
+        if mark_last_cacheable_block(&mut messages[index], &marker) {
+            return;
+        }
+    }
+}
+
+/// Places `marker` on the last cacheable block of `message`, skipping empty text blocks and
+/// stopping at an existing marker; returns whether the message changed.
+fn mark_last_cacheable_block(
+    message: &mut AnthropicMessage,
+    marker: &AnthropicCacheControl,
+) -> bool {
+    for block in message.content.iter_mut().rev() {
+        if let AnthropicContentBlock::Text(text) = block {
+            if text.text.is_empty() {
+                continue;
+            }
+        }
+        if block_cache_control(block).is_some() {
+            return false;
+        }
         match block {
-            AnthropicContentBlock::Text(t) => {
-                t.cache_control = Some(marker);
-                return;
-            }
-            AnthropicContentBlock::Image(i) => {
-                i.cache_control = Some(marker);
-                return;
-            }
-            AnthropicContentBlock::ToolUse(t) => {
-                t.cache_control = Some(marker);
-                return;
-            }
-            AnthropicContentBlock::ToolResult(t) => {
-                t.cache_control = Some(marker);
-                return;
-            }
-            AnthropicContentBlock::Document(d) => {
-                d.cache_control = Some(marker);
-                return;
-            }
-            // Provider-executed blocks carry no cache marker, but keep scanning:
-            // an earlier cacheable block may still precede them.
+            AnthropicContentBlock::Text(t) => t.cache_control = Some(marker.clone()),
+            AnthropicContentBlock::Image(i) => i.cache_control = Some(marker.clone()),
+            AnthropicContentBlock::Document(d) => d.cache_control = Some(marker.clone()),
+            AnthropicContentBlock::ToolUse(t) => t.cache_control = Some(marker.clone()),
+            AnthropicContentBlock::ToolResult(t) => t.cache_control = Some(marker.clone()),
+            // Provider-executed blocks and thinking blocks carry no cache marker; keep
+            // scanning: an earlier cacheable block may still precede them.
             AnthropicContentBlock::Thinking(_)
             | AnthropicContentBlock::ServerToolUse(_)
             | AnthropicContentBlock::WebSearchToolResult(_)
@@ -969,9 +1076,31 @@ pub fn apply_cache_control(messages: &mut [AnthropicMessage], fmt: &ChatFormatOp
             | AnthropicContentBlock::CodeExecutionToolResult(_)
             | AnthropicContentBlock::BashCodeExecutionToolResult(_)
             | AnthropicContentBlock::TextEditorCodeExecutionToolResult(_)
-            | AnthropicContentBlock::ToolSearchToolResult(_) => {}
+            | AnthropicContentBlock::ToolSearchToolResult(_) => continue,
         }
+        return true;
     }
+    false
+}
+
+fn block_cache_control(block: &AnthropicContentBlock) -> Option<&AnthropicCacheControl> {
+    match block {
+        AnthropicContentBlock::Text(t) => t.cache_control.as_ref(),
+        AnthropicContentBlock::Image(i) => i.cache_control.as_ref(),
+        AnthropicContentBlock::Document(d) => d.cache_control.as_ref(),
+        AnthropicContentBlock::ToolUse(t) => t.cache_control.as_ref(),
+        AnthropicContentBlock::ToolResult(t) => t.cache_control.as_ref(),
+        _ => None,
+    }
+}
+
+/// Counts the cache markers carried by `messages`.
+pub fn count_cache_markers(messages: &[AnthropicMessage]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| block_cache_control(block).is_some())
+        .count()
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,14 +1983,12 @@ mod tests {
     #[test]
     fn apply_cache_control_marks_last_cacheable_block() {
         let messages = vec![Msg::user("first"), Msg::user("second")];
-        let mut converted = to_anthropic_messages(&messages, &plain());
-        apply_cache_control(
-            &mut converted,
-            &ChatFormatOptions {
-                cache_control: true,
-                cache_ttl: None,
-            },
-        );
+        let fmt = ChatFormatOptions {
+            cache_control: true,
+            cache_ttl: None,
+        };
+        let (mut converted, directives) = to_anthropic_messages_with_directives(&messages, &fmt);
+        apply_cache_control(&mut converted, &directives, &fmt, 0);
         match &converted[1].content[0] {
             AnthropicContentBlock::Text(t) => {
                 assert_eq!(t.cache_control.as_ref().unwrap().kind, "ephemeral")
@@ -1872,6 +1999,134 @@ mod tests {
         match &converted[0].content[0] {
             AnthropicContentBlock::Text(t) => assert!(t.cache_control.is_none()),
             other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    fn cache_fmt(cache_control: bool) -> ChatFormatOptions {
+        ChatFormatOptions {
+            cache_control,
+            cache_ttl: None,
+        }
+    }
+
+    fn with_cache_directive(mut msg: Msg, value: bool) -> Msg {
+        msg.metadata.insert(
+            agentscope_core::metadata_keys::CACHE_CONTROL.to_string(),
+            serde_json::Value::Bool(value),
+        );
+        msg
+    }
+
+    fn text_cache_control(message: &AnthropicMessage) -> Option<&AnthropicCacheControl> {
+        match message.content.last() {
+            Some(AnthropicContentBlock::Text(t)) => t.cache_control.as_ref(),
+            other => panic!("expected text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_cache_control_skips_false_projections_and_lands_on_durable_history() {
+        // The harness marks trailing projections `_cache_control = false`; the automatic
+        // breakpoint must land on the durable message before them (#4555).
+        let messages = vec![
+            Msg::user("durable question"),
+            with_cache_directive(Msg::user("trailing projection"), false),
+        ];
+        let fmt = cache_fmt(true);
+        let (mut converted, directives) = to_anthropic_messages_with_directives(&messages, &fmt);
+        apply_cache_control(&mut converted, &directives, &fmt, 0);
+        assert!(
+            text_cache_control(&converted[0]).is_some(),
+            "the durable message carries the breakpoint"
+        );
+        assert!(
+            text_cache_control(&converted[1]).is_none(),
+            "the trailing projection must stay unmarked"
+        );
+    }
+
+    #[test]
+    fn apply_cache_control_stops_at_an_explicit_breakpoint() {
+        let messages = vec![
+            Msg::user("earlier durable"),
+            with_cache_directive(Msg::user("explicit breakpoint"), true),
+            with_cache_directive(Msg::user("trailing projection"), false),
+        ];
+        let fmt = cache_fmt(true);
+        let (mut converted, directives) = to_anthropic_messages_with_directives(&messages, &fmt);
+        apply_cache_control(&mut converted, &directives, &fmt, 0);
+        // The automatic walk stops at the explicit true (already marked) and adds nothing.
+        assert_eq!(count_cache_markers(&converted), 1);
+        assert!(text_cache_control(&converted[1]).is_some());
+        assert!(text_cache_control(&converted[0]).is_none());
+        assert!(text_cache_control(&converted[2]).is_none());
+    }
+
+    #[test]
+    fn apply_cache_control_skips_thinking_only_messages_and_respects_the_budget() {
+        let thinking = Msg::builder()
+            .role(MsgRole::Assistant)
+            .content(vec![ContentBlock::Thinking(
+                agentscope_core::message::ThinkingBlock::new("plan"),
+            )])
+            .build();
+        let messages = vec![Msg::user("question"), thinking];
+        let fmt = cache_fmt(true);
+        let (mut converted, directives) = to_anthropic_messages_with_directives(&messages, &fmt);
+        assert_eq!(directives, vec![None, Some(false)]);
+        apply_cache_control(&mut converted, &directives, &fmt, 0);
+        assert!(text_cache_control(&converted[0]).is_some());
+        assert!(text_cache_control(&converted[1]).is_none());
+
+        // With all four markers already reserved (system + tools), automatic placement is a
+        // no-op and the total never exceeds the provider budget.
+        let (mut converted, directives) = to_anthropic_messages_with_directives(&messages, &fmt);
+        apply_cache_control(&mut converted, &directives, &fmt, 4);
+        assert_eq!(count_cache_markers(&converted), 0);
+    }
+
+    #[test]
+    fn apply_cache_control_caps_explicit_markers_at_the_budget() {
+        let messages: Vec<Msg> = (0..5)
+            .map(|index| with_cache_directive(Msg::user(format!("message {index}")), true))
+            .collect();
+        let fmt = cache_fmt(true);
+        let (mut converted, directives) = to_anthropic_messages_with_directives(&messages, &fmt);
+        apply_cache_control(&mut converted, &directives, &fmt, 0);
+        for (index, message) in converted.iter().enumerate() {
+            assert_eq!(
+                text_cache_control(message).is_some(),
+                index < MAX_CACHE_MARKERS,
+                "message {index}"
+            );
+        }
+        assert_eq!(count_cache_markers(&converted), MAX_CACHE_MARKERS);
+
+        // Markers reserved by the system prompt / tools count against the same budget.
+        let (mut converted, directives) =
+            to_anthropic_messages_with_directives(&messages[..2], &fmt);
+        apply_cache_control(&mut converted, &directives, &fmt, MAX_CACHE_MARKERS - 1);
+        assert_eq!(count_cache_markers(&converted), 1);
+        assert!(text_cache_control(&converted[0]).is_some());
+        assert!(text_cache_control(&converted[1]).is_none());
+    }
+
+    #[test]
+    fn system_field_honours_an_explicit_cache_directive() {
+        let system = with_cache_directive(Msg::system("stable system"), false);
+        let field = system_field(&[system], &cache_fmt(true)).expect("system field");
+        assert!(
+            matches!(field, SystemPrompt::Text(_)),
+            "an explicit false disables the system breakpoint"
+        );
+
+        let system = with_cache_directive(Msg::system("stable system"), true);
+        let field = system_field(&[system], &cache_fmt(false)).expect("system field");
+        match field {
+            SystemPrompt::Blocks(blocks) => {
+                assert!(blocks[0].cache_control.is_some());
+            }
+            other => panic!("an explicit true caches the system prompt, got {other:?}"),
         }
     }
 
@@ -2186,7 +2441,16 @@ mod tests {
                 "QUJD",
             ))),
         )])];
-        let out = to_anthropic_messages(&messages, &fmt);
+        let (mut out, directives) = to_anthropic_messages_with_directives(&messages, &fmt);
+        // Conversion itself never marks blocks; the cache policy places the breakpoint
+        // (`applyCacheControlPolicy`, #4555).
+        match &out[0].content[0] {
+            AnthropicContentBlock::Document(document) => {
+                assert!(document.cache_control.is_none());
+            }
+            other => panic!("expected Document, got {other:?}"),
+        }
+        apply_cache_control(&mut out, &directives, &fmt, 0);
         match &out[0].content[0] {
             AnthropicContentBlock::Document(document) => {
                 assert_eq!(document.title.as_deref(), Some("report.pdf"));
@@ -2198,7 +2462,7 @@ mod tests {
                     }
                 );
                 // Every document of a request carries citations or none does.
-                assert!(document.citations.unwrap().enabled);
+                assert!(document.citations.clone().unwrap().enabled);
                 assert_eq!(document.cache_control.as_ref().unwrap().kind, "ephemeral");
             }
             other => panic!("expected Document, got {other:?}"),

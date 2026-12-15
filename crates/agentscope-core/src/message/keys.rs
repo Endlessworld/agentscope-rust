@@ -17,8 +17,17 @@ pub mod metadata_keys {
     /// Type: `serde_json::Map` or a user-defined type.
     pub const STRUCTURED_OUTPUT: &str = "_structured_output";
 
-    /// When true, the formatter adds `cache_control: {"type": "ephemeral"}` to this message.
+    /// When `true`, the formatter places a `cache_control: {"type": "ephemeral"}` marker on
+    /// this message; when `false`, automatic placement skips the message. Either way a
+    /// breakpoint placed later still caches a prefix that contains it. Mirrors
+    /// `MessageMetadataKeys.CACHE_CONTROL`.
     pub const CACHE_CONTROL: &str = "_cache_control";
+
+    /// Marks a request-scoped trailing projection (a transient synthetic message such as
+    /// `task_delivery`, `todo_state` or `workspace_materials`) that automatic prompt-cache
+    /// placement must skip, so the breakpoint lands on durable history instead (#4555).
+    /// Mirrors `PromptCacheMetadata.CACHE_CONTROL_PROJECTION`.
+    pub const CACHE_CONTROL_PROJECTION: &str = "_cache_control_projection";
 
     /// Metadata key for storing the generate reason. Type: `GenerateReason` name.
     pub const GENERATE_REASON: &str = "agentscope_generate_reason";

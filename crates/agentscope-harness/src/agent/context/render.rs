@@ -3,7 +3,7 @@
 //! Rendering is pure formatting: no LLM rewriting and no interpretation of embedded
 //! instructions.
 
-use agentscope_core::message::{ContentBlock, JsonMap, Msg, MsgRole, TextBlock};
+use agentscope_core::message::{metadata_keys, ContentBlock, JsonMap, Msg, MsgRole, TextBlock};
 use serde_json::Value;
 
 use super::item::{ContextItem, ContextItemPlacement};
@@ -292,11 +292,33 @@ pub fn layout_messages(messages: Vec<Msg>) -> Vec<Msg> {
                 3
             };
             if position == group {
-                ordered.push(message.clone());
+                let mut message = message.clone();
+                // Groups 2..4 are request-scoped trailing projections that change between
+                // requests: mark them so automatic prompt-cache placement skips them and the
+                // breakpoint lands on durable conversation history (#4555). A later
+                // breakpoint may still cache a prefix that includes them.
+                if position >= 2 {
+                    mark_trailing_projection(&mut message);
+                }
+                ordered.push(message);
             }
         }
     }
     ordered
+}
+
+/// Marks a transient trailing projection with `_cache_control = false` (an explicit value is
+/// kept) and `_cache_control_projection = true`, mirroring Java
+/// `HarnessContextBuilder#markTailProjection` (#4555).
+fn mark_trailing_projection(message: &mut Msg) {
+    message
+        .metadata
+        .entry(metadata_keys::CACHE_CONTROL.to_string())
+        .or_insert(Value::Bool(false));
+    message.metadata.insert(
+        metadata_keys::CACHE_CONTROL_PROJECTION.to_string(),
+        Value::Bool(true),
+    );
 }
 
 /// Removes every synthetic projection of the given kinds.
@@ -493,6 +515,55 @@ mod tests {
         let ids: Vec<&str> = routed.iter().map(|m| m.id.as_str()).collect();
         // `Msg::user` generates its own id; the first entry is the conversation.
         assert_eq!(&ids[1..], &["delivery", "state", "ref"]);
+    }
+
+    #[test]
+    fn tail_projections_are_marked_non_cacheable() {
+        // Request-scoped trailing projections change between requests, so automatic
+        // prompt-cache placement must skip them and keep the durable history cacheable
+        // (#4555). The conversation message stays unmarked.
+        let mut explicit = synthetic_user("state", "runtime", MessageKind::RuntimeMaterials);
+        explicit
+            .metadata
+            .insert(metadata_keys::CACHE_CONTROL.to_string(), Value::Bool(true));
+
+        let routed = layout_messages(vec![
+            Msg::user("hello"),
+            synthetic_user("delivery", "done", MessageKind::TaskDelivery),
+            explicit,
+            synthetic_user("ref", "doc", MessageKind::WorkspaceMaterials),
+        ]);
+
+        assert!(
+            routed[0]
+                .metadata
+                .get(metadata_keys::CACHE_CONTROL)
+                .is_none(),
+            "conversation history must not be marked by the layout"
+        );
+        for message in &routed[1..] {
+            assert_eq!(
+                message
+                    .metadata
+                    .get(metadata_keys::CACHE_CONTROL_PROJECTION),
+                Some(&Value::Bool(true)),
+                "trailing projection must be flagged: {:?}",
+                message.metadata
+            );
+        }
+        // An explicit `_cache_control = true` set by a source is never overwritten.
+        assert_eq!(
+            routed[2].metadata.get(metadata_keys::CACHE_CONTROL),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            routed[1].metadata.get(metadata_keys::CACHE_CONTROL),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            routed[3].metadata.get(metadata_keys::CACHE_CONTROL),
+            Some(&Value::Bool(false))
+        );
     }
 
     #[test]
