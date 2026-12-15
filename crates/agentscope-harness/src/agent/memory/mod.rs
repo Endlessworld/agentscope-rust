@@ -5,6 +5,7 @@
 //! - The unified long-term memory `MemoryConfig`, plus the LLM-driven flush and
 //!   consolidation managers and the per-tool-result eviction config.
 
+pub(crate) mod budget;
 pub mod compaction;
 pub mod consolidator;
 pub mod eviction;
