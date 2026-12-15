@@ -15,6 +15,8 @@
 //! GET    {prefix}/sessions/{ns}/{sid}/threads/{tid}            thread
 //! POST   {prefix}/sessions/{ns}/{sid}/threads/{tid}/close      closeThread
 //! GET    {prefix}/sessions/{ns}/{sid}/threads/{tid}/state      threadState
+//! GET    {prefix}/sessions/{ns}/{sid}/threads/{tid}/application-state/{name}  applicationState
+//! GET    {prefix}/sessions/{ns}/{sid}/threads/{tid}/checkpoint-history       checkpointHistory (after, limit)
 //! POST   {prefix}/sessions/{ns}/{sid}/threads/{tid}/turns      submit
 //! GET    {prefix}/sessions/{ns}/{sid}/threads/{tid}/turns      turns (after, limit)
 //! GET    {prefix}/sessions/{ns}/{sid}/threads/{tid}/history    history (after, limit)
@@ -46,6 +48,8 @@
 //! GET    {prefix}/sessions/{ns}/{sid}/events/stream                                  SSE (after, limit, intervalMs)
 //! POST   {prefix}/sessions/{ns}/{sid}/events/prune                                   pruneEvents
 //! GET    {prefix}/sessions/{ns}/{sid}/snapshot                                       snapshot
+//! GET    {prefix}/sessions/{ns}/{sid}/usage                                          usage (tid, turn, run, includeTools)
+//! GET    {prefix}/sessions/{ns}/{sid}/threads/{tid}/turns/{turn}/task-graph          taskGraph
 //! POST   {prefix}/sessions/{ns}/{sid}/resources                                      resources (lease)
 //! POST   {prefix}/sessions/{ns}/{sid}/restore                                        restore
 //! POST   {prefix}/sessions/{ns}/{sid}/threads/{tid}/turns/{turn}/delegate            delegate (lease)
@@ -169,6 +173,18 @@ pub fn checkpoint_path(prefix: &str, thread: &ThreadKey, position: u64) -> Strin
     format!("{}/{position}", checkpoints_path(prefix, thread))
 }
 
+pub fn application_state_path(prefix: &str, thread: &ThreadKey, name: &str) -> String {
+    thread_action(
+        prefix,
+        thread,
+        &format!("application-state/{}", encode_segment(name)),
+    )
+}
+
+pub fn checkpoint_history_path(prefix: &str, thread: &ThreadKey) -> String {
+    thread_action(prefix, thread, "checkpoint-history")
+}
+
 pub fn events_path(prefix: &str, session: &SessionKey) -> String {
     session_action(prefix, session, "events")
 }
@@ -183,6 +199,14 @@ pub fn events_prune_path(prefix: &str, session: &SessionKey) -> String {
 
 pub fn snapshot_path(prefix: &str, session: &SessionKey) -> String {
     session_action(prefix, session, "snapshot")
+}
+
+pub fn usage_path(prefix: &str, session: &SessionKey) -> String {
+    session_action(prefix, session, "usage")
+}
+
+pub fn task_graph_path(prefix: &str, thread: &ThreadKey, turn_id: &str) -> String {
+    turn_sub(prefix, thread, turn_id, "task-graph")
 }
 
 pub fn resources_path(prefix: &str, thread: &ThreadKey) -> String {

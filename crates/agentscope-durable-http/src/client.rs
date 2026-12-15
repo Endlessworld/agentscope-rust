@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentscope_durable::{
-    BackendCapabilities, CheckpointView, CommandReceipt, Commit, CommitReceipt, ControlCommand,
-    DelegationTarget, DelegationView, DeltaFilter, DurableError, EventPage, EventStreamOptions,
-    ExecutionResult, Failure, Frame, HarnessSelector, HistoryPage, Lease, ModelCallPage,
-    RecoveryView, ResourceRequest, ResourceValue, Restoration, RunPage, RunView, SessionBackend,
-    SessionKey, SessionSpec, SessionView, Snapshot, StepPage, ThreadKey, ThreadPage, ThreadSpec,
-    ThreadStateView, ThreadView, ToolExecution, TurnControl, TurnPage, TurnReceipt, TurnView,
+    BackendCapabilities, CheckpointCandidate, CheckpointView, CommandReceipt, Commit,
+    CommitReceipt, ControlCommand, DelegationTarget, DelegationView, DeltaFilter, DurableError,
+    DurableUsage, EventPage, EventStreamOptions, ExecutionResult, Failure, Frame, HarnessSelector,
+    HistoryPage, Lease, ModelCallPage, RecoveryView, ResourceRequest, ResourceValue, Restoration,
+    RunPage, RunView, SessionBackend, SessionKey, SessionSpec, SessionView, Snapshot, StepPage,
+    ThreadKey, ThreadPage, ThreadSpec, ThreadStateStored, ThreadStateView, ThreadView,
+    ToolExecution, TurnControl, TurnPage, TurnReceipt, TurnTaskGraph, TurnView,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -383,6 +384,19 @@ impl SessionBackend for HttpSessionBackend {
         self.read(request).await.map_err(Into::into)
     }
 
+    async fn application_state(
+        &self,
+        key: &ThreadKey,
+        name: &str,
+    ) -> agentscope_durable::Result<Option<ThreadStateStored>> {
+        let request = get(
+            wire::application_state_path(self.prefix(), key, name),
+            Vec::new(),
+            wire::version_headers(),
+        );
+        self.read_optional(request).await.map_err(Into::into)
+    }
+
     async fn threads(
         &self,
         session: &SessionKey,
@@ -677,6 +691,46 @@ impl SessionBackend for HttpSessionBackend {
         self.read(request).await.map_err(Into::into)
     }
 
+    async fn usage(
+        &self,
+        session: &SessionKey,
+        thread_id: Option<&str>,
+        turn_id: Option<&str>,
+        run_id: Option<&str>,
+        include_tools: bool,
+    ) -> agentscope_durable::Result<DurableUsage> {
+        let mut parameters = Vec::new();
+        if let Some(thread_id) = thread_id {
+            parameters.push(("tid".to_string(), wire::encode_segment(thread_id)));
+        }
+        if let Some(turn_id) = turn_id {
+            parameters.push(("turn".to_string(), wire::encode_segment(turn_id)));
+        }
+        if let Some(run_id) = run_id {
+            parameters.push(("run".to_string(), wire::encode_segment(run_id)));
+        }
+        parameters.push(("includeTools".to_string(), include_tools.to_string()));
+        let request = get(
+            wire::usage_path(self.prefix(), session),
+            parameters,
+            wire::version_headers(),
+        );
+        self.read(request).await.map_err(Into::into)
+    }
+
+    async fn task_graph(
+        &self,
+        thread: &ThreadKey,
+        turn_id: &str,
+    ) -> agentscope_durable::Result<TurnTaskGraph> {
+        let request = get(
+            wire::task_graph_path(self.prefix(), thread, turn_id),
+            Vec::new(),
+            wire::version_headers(),
+        );
+        self.read(request).await.map_err(Into::into)
+    }
+
     async fn journal(
         &self,
         lease: &Lease,
@@ -781,6 +835,24 @@ impl SessionBackend for HttpSessionBackend {
         wire::page_limit(limit)?;
         let request = get(
             wire::checkpoints_path(self.prefix(), thread),
+            vec![
+                ("after".to_string(), after.to_string()),
+                ("limit".to_string(), limit.to_string()),
+            ],
+            wire::version_headers(),
+        );
+        self.read(request).await.map_err(Into::into)
+    }
+
+    async fn checkpoint_history(
+        &self,
+        thread: &ThreadKey,
+        after: u64,
+        limit: usize,
+    ) -> agentscope_durable::Result<Vec<CheckpointCandidate>> {
+        wire::page_limit(limit)?;
+        let request = get(
+            wire::checkpoint_history_path(self.prefix(), thread),
             vec![
                 ("after".to_string(), after.to_string()),
                 ("limit".to_string(), limit.to_string()),

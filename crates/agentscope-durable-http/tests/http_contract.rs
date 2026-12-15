@@ -6,6 +6,7 @@
 //! waiting/ready, tool settlement, checkpoints, the management surface and SSE cursors.
 #![cfg(feature = "server")]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -271,6 +272,7 @@ async fn an_unsettled_tool_blocks_a_terminal_commit_until_it_is_applied() {
     terminal.applied_results = vec![AppliedResult {
         execution_id: execution_id.clone(),
         applied_at: RunStepRef::new("run-1", None).expect("origin"),
+        lease: None,
     }];
     let done = backend.commit(&lease, terminal).await.expect("terminal");
     assert_eq!(done.revision, 2);
@@ -537,4 +539,207 @@ async fn the_sse_stream_honours_a_deltas_filter() {
     let text = String::from_utf8(bytes.to_vec()).expect("utf8");
     assert!(text.contains("turn.succeeded"), "{text}");
     assert!(!text.contains("turn.queued"), "{text}");
+}
+
+#[tokio::test]
+async fn usage_round_trips_over_http_with_scope_and_tool_toggle() {
+    let (backend, thread, receipt, lease) = running().await;
+    let run = backend.prepare_run(&lease, "invoke-1").await.expect("run");
+    let frame = backend.frame(&lease).await.expect("frame");
+    let mut commit = Commit::new("c-model", frame.turn.revision, TurnStatus::Running);
+    commit.model_calls.push(ModelCallChange {
+        model_call_id: "call-1".to_string(),
+        status: ModelStatus::Completed,
+        model: Some("gpt-4".to_string()),
+        purpose: Some("REASONING".to_string()),
+        iteration: Some(0),
+        step_id: Some("step-1".to_string()),
+        provider: Some("openai".to_string()),
+        usage: Some(TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            details: BTreeMap::new(),
+        }),
+        usage_complete: true,
+        error_type: None,
+    });
+    backend.commit(&lease, commit).await.expect("commit");
+
+    let usage = backend
+        .usage(
+            &thread.session,
+            Some("main"),
+            Some(&receipt.turn_id),
+            Some(&run.run_id),
+            false,
+        )
+        .await
+        .expect("usage");
+    assert_eq!(usage.total.calls, 1);
+    assert_eq!(usage.total.requests, 1);
+    assert_eq!(usage.total.tokens.input_tokens, Some(10));
+    assert_eq!(usage.total.tokens.output_tokens, Some(5));
+    assert!(usage.total.complete);
+    assert_eq!(usage.models.len(), 1);
+    assert_eq!(usage.models[0].provider.as_deref(), Some("openai"));
+    assert_eq!(usage.models[0].model.as_deref(), Some("gpt-4"));
+    assert!(usage.tools.is_empty());
+
+    let with_tools = backend
+        .usage(
+            &thread.session,
+            Some("main"),
+            Some(&receipt.turn_id),
+            Some(&run.run_id),
+            true,
+        )
+        .await
+        .expect("usage with tools");
+    assert_eq!(with_tools, usage);
+}
+
+#[tokio::test]
+async fn task_graph_round_trips_over_http() {
+    let (backend, thread, receipt, lease) = running().await;
+    let run = backend.prepare_run(&lease, "invoke-1").await.expect("run");
+    let frame = backend.frame(&lease).await.expect("frame");
+    let call = ToolCall::new("call-1", "shell", "run", json!({ "cmd": "ls" })).expect("call");
+    let mut commit = Commit::new("c-graph", frame.turn.revision, TurnStatus::Running);
+    commit.tools = vec![call];
+    commit.model_calls.push(ModelCallChange {
+        model_call_id: "call-1".to_string(),
+        status: ModelStatus::Completed,
+        model: Some("gpt-4".to_string()),
+        purpose: Some("REASONING".to_string()),
+        iteration: Some(0),
+        step_id: Some("step-1".to_string()),
+        provider: Some("openai".to_string()),
+        usage: None,
+        usage_complete: false,
+        error_type: None,
+    });
+    backend.commit(&lease, commit).await.expect("commit");
+
+    let graph = backend
+        .task_graph(&thread, &receipt.turn_id)
+        .await
+        .expect("task graph");
+    assert_eq!(graph.turn.turn_id, receipt.turn_id);
+    assert_eq!(graph.runs.len(), 1);
+    assert_eq!(graph.models.len(), 1);
+    assert_eq!(graph.models[0].id, "call-1");
+    assert_eq!(graph.models[0].origin.run_id, run.run_id);
+    assert_eq!(graph.tools.len(), 1);
+    assert_eq!(graph.tools[0].call_id, "call-1");
+    assert_eq!(graph.tools[0].name.as_deref(), Some("run"));
+    assert_eq!(graph.tools[0].status, ToolExecutionStatus::Requested);
+}
+
+#[tokio::test]
+async fn application_state_round_trips_over_http() {
+    let (backend, thread, _receipt, lease) = running().await;
+    assert!(backend
+        .application_state(&thread, "receipt")
+        .await
+        .expect("state")
+        .is_none());
+
+    let frame = backend.frame(&lease).await.expect("frame");
+    let mut commit = Commit::new("c-state", frame.turn.revision, TurnStatus::Running);
+    commit.phase_changes = Some(PhaseChanges {
+        tools: BTreeMap::new(),
+        state: vec![StateWrite {
+            name: "receipt".to_string(),
+            version: "1".to_string(),
+            expected_revision: 0,
+            value: json!("waiting"),
+        }],
+    });
+    backend.commit(&lease, commit).await.expect("state write");
+
+    let stored = backend
+        .application_state(&thread, "receipt")
+        .await
+        .expect("state")
+        .expect("written");
+    assert_eq!(
+        stored,
+        ThreadStateStored {
+            version: "1".to_string(),
+            revision: 1,
+            value: json!("waiting"),
+        }
+    );
+    assert!(backend
+        .application_state(&thread, "missing")
+        .await
+        .expect("unwritten state")
+        .is_none());
+}
+
+#[tokio::test]
+async fn checkpoint_history_round_trips_over_http() {
+    let (host, backend) = contract_backend();
+    let key = SessionKey::new("ns", "s1").expect("session key");
+    host.create(SessionSpec {
+        key: key.clone(),
+        primary_binding: binding(),
+        metadata: Value::Null,
+    })
+    .await
+    .expect("create session");
+    let thread = ThreadKey::new(key, "main").expect("thread key");
+    host.submit(&thread, "req-1", json!({ "text": "hi" }))
+        .await
+        .expect("submit");
+    let lease = host
+        .claim(&thread, "owner-a", Duration::from_secs(30))
+        .await
+        .expect("claim")
+        .expect("a claimable turn");
+
+    let remote = backend
+        .checkpoint_history(&thread, 0, 10)
+        .await
+        .expect("empty history");
+    let local = host
+        .checkpoint_history(&thread, 0, 10)
+        .await
+        .expect("empty host history");
+    assert_eq!(remote, local);
+    assert!(remote.is_empty());
+
+    let frame = host.frame(&lease).await.expect("frame");
+    let mut first = Commit::new("c1", frame.turn.revision, TurnStatus::Running);
+    first.checkpoint = json!({ "messages": [] });
+    host.commit(&lease, first).await.expect("checkpoint commit");
+
+    let remote = backend
+        .checkpoint_history(&thread, 0, 10)
+        .await
+        .expect("history");
+    let local = host
+        .checkpoint_history(&thread, 0, 10)
+        .await
+        .expect("host history");
+    assert_eq!(remote, local);
+    assert_eq!(remote.len(), 1);
+    assert!(!remote[0].settled);
+    assert_eq!(remote[0].eligibility, CheckpointEligibility::Unsettled);
+
+    let frame = host.frame(&lease).await.expect("frame");
+    let terminal = Commit::new("c2", frame.turn.revision, TurnStatus::Succeeded);
+    host.commit(&lease, terminal).await.expect("settle");
+    let remote = backend
+        .checkpoint_history(&thread, 0, 10)
+        .await
+        .expect("history");
+    let local = host
+        .checkpoint_history(&thread, 0, 10)
+        .await
+        .expect("host history");
+    assert_eq!(remote, local);
+    assert_eq!(remote.len(), 1);
+    assert!(remote[0].settled);
+    assert_eq!(remote[0].eligibility, CheckpointEligibility::Candidate);
 }

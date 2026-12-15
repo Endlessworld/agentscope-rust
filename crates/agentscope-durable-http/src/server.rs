@@ -17,12 +17,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentscope_durable::{
-    CheckpointView, CommandReceipt, Commit, CommitReceipt, ControlCommand, DelegationTarget,
-    DelegationView, DeltaFilter, DurableError, ErrorCode, EventPage, EventStreamOptions,
-    ExecutionResult, Failure, Frame, HarnessSelector, HistoryPage, Lease, ModelCallPage,
-    RecoveryView, ResourceRequest, ResourceValue, Restoration, RunPage, RunView, SessionBackend,
-    SessionKey, SessionSpec, SessionView, Snapshot, StepPage, ThreadKey, ThreadPage, ThreadSpec,
-    ThreadStateView, ThreadView, ToolExecution, TurnControl, TurnPage, TurnReceipt, TurnView,
+    CheckpointCandidate, CheckpointView, CommandReceipt, Commit, CommitReceipt, ControlCommand,
+    DelegationTarget, DelegationView, DeltaFilter, DurableError, DurableUsage, ErrorCode,
+    EventPage, EventStreamOptions, ExecutionResult, Failure, Frame, HarnessSelector, HistoryPage,
+    Lease, ModelCallPage, RecoveryView, ResourceRequest, ResourceValue, Restoration, RunPage,
+    RunView, SessionBackend, SessionKey, SessionSpec, SessionView, Snapshot, StepPage, ThreadKey,
+    ThreadPage, ThreadSpec, ThreadStateStored, ThreadStateView, ThreadView, ToolExecution,
+    TurnControl, TurnPage, TurnReceipt, TurnTaskGraph, TurnView,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -137,6 +138,15 @@ impl PageQuery {
         wire::page_limit(limit)?;
         Ok(limit)
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageQuery {
+    tid: Option<String>,
+    turn: Option<String>,
+    run: Option<String>,
+    #[serde(rename = "includeTools")]
+    include_tools: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -298,6 +308,16 @@ async fn thread_state(
     version(&headers)?;
     let key = thread_key(session_key(namespace, session_id)?, thread_id)?;
     Ok(Json(service.backend.thread_state(&key).await?))
+}
+
+async fn application_state(
+    State(service): State<DurableService>,
+    headers: HeaderMap,
+    Path((namespace, session_id, thread_id, name)): Path<(String, String, String, String)>,
+) -> Api<Option<ThreadStateStored>> {
+    version(&headers)?;
+    let key = thread_key(session_key(namespace, session_id)?, thread_id)?;
+    Ok(Json(service.backend.application_state(&key, &name).await?))
 }
 
 async fn threads(
@@ -633,6 +653,39 @@ async fn model_calls(
     ))
 }
 
+async fn usage(
+    State(service): State<DurableService>,
+    headers: HeaderMap,
+    Path((namespace, session_id)): Path<(String, String)>,
+    Query(query): Query<UsageQuery>,
+) -> Api<DurableUsage> {
+    version(&headers)?;
+    let session = session_key(namespace, session_id)?;
+    let include_tools = query.include_tools.unwrap_or(false);
+    Ok(Json(
+        service
+            .backend
+            .usage(
+                &session,
+                query.tid.as_deref(),
+                query.turn.as_deref(),
+                query.run.as_deref(),
+                include_tools,
+            )
+            .await?,
+    ))
+}
+
+async fn task_graph(
+    State(service): State<DurableService>,
+    headers: HeaderMap,
+    Path((namespace, session_id, thread_id, turn_id)): Path<(String, String, String, String)>,
+) -> Api<TurnTaskGraph> {
+    version(&headers)?;
+    let key = thread_key(session_key(namespace, session_id)?, thread_id)?;
+    Ok(Json(service.backend.task_graph(&key, &turn_id).await?))
+}
+
 async fn journal(
     State(service): State<DurableService>,
     headers: HeaderMap,
@@ -745,6 +798,27 @@ async fn checkpoints(
         .parse()
         .map_err(|_| DurableError::invalid("Invalid checkpoint offset"))?;
     Ok(Json(service.backend.checkpoints(&key, after, limit).await?))
+}
+
+async fn checkpoint_history(
+    State(service): State<DurableService>,
+    headers: HeaderMap,
+    Path((namespace, session_id, thread_id)): Path<(String, String, String)>,
+    Query(page): Query<PageQuery>,
+) -> Api<Vec<CheckpointCandidate>> {
+    version(&headers)?;
+    let key = thread_key(session_key(namespace, session_id)?, thread_id)?;
+    let limit = page.limit()?;
+    let after = page.after.as_deref().unwrap_or("0");
+    let after = after
+        .parse()
+        .map_err(|_| DurableError::invalid("Invalid checkpoint offset"))?;
+    Ok(Json(
+        service
+            .backend
+            .checkpoint_history(&key, after, limit)
+            .await?,
+    ))
 }
 
 async fn checkpoint(
@@ -1038,6 +1112,10 @@ fn routes() -> Router<DurableService> {
         .route("/sessions/:ns/:sid/threads/:tid/close", post(close_thread))
         .route("/sessions/:ns/:sid/threads/:tid/state", get(thread_state))
         .route(
+            "/sessions/:ns/:sid/threads/:tid/application-state/:name",
+            get(application_state),
+        )
+        .route(
             "/sessions/:ns/:sid/threads/:tid/turns",
             post(submit).get(turns),
         )
@@ -1048,6 +1126,10 @@ fn routes() -> Router<DurableService> {
         .route(
             "/sessions/:ns/:sid/threads/:tid/checkpoints",
             get(checkpoints),
+        )
+        .route(
+            "/sessions/:ns/:sid/threads/:tid/checkpoint-history",
+            get(checkpoint_history),
         )
         .route(
             "/sessions/:ns/:sid/threads/:tid/checkpoints/:position",
@@ -1112,6 +1194,10 @@ fn routes() -> Router<DurableService> {
             get(model_calls),
         )
         .route(
+            "/sessions/:ns/:sid/threads/:tid/turns/:turn/task-graph",
+            get(task_graph),
+        )
+        .route(
             "/sessions/:ns/:sid/threads/:tid/turns/:turn/journal",
             get(journal),
         )
@@ -1127,6 +1213,7 @@ fn routes() -> Router<DurableService> {
         .route("/sessions/:ns/:sid/events/stream", get(stream_events))
         .route("/sessions/:ns/:sid/events/prune", post(prune_events))
         .route("/sessions/:ns/:sid/snapshot", get(snapshot))
+        .route("/sessions/:ns/:sid/usage", get(usage))
         .route("/sessions/:ns/:sid/threads/:tid/resources", post(resources))
         .route("/sessions/:ns/:sid/restore", post(restore))
         .route("/ready", post(ready))
