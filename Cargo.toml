@@ -21,6 +21,7 @@ members = [
     # agentscope-extensions/* 迁移 crate（每个 crate 由 docs/migrations/extensions/<MODULE>__GAP_TRACKER.md 跟踪）
     "crates/agentscope-extensions-model",
     "crates/agentscope-extensions-protocol",
+    "crates/agentscope-extensions-a2ui",
     "crates/agentscope-extensions-a2a-client",
     "crates/agentscope-extensions-a2a-server",
     "crates/agentscope-extensions-agent-protocol",
@@ -64,6 +65,7 @@ rust-version = "1.89.0"
 # 注意：成员侧写 `default-features = false` 在继承模式下会被 cargo 忽略，故
 # `agentscope-extensions-acp` 对 `agentscope-harness` 仍用显式 `{ version, path, default-features }`。
 agentscope-core = { version = "0.3.0", path = "crates/agentscope-core" }
+agentscope-macros = { version = "0.3.0", path = "crates/agentscope-macros" }
 agentscope-harness = { version = "0.3.0", path = "crates/agentscope-harness" }
 agentscope-durable = { version = "0.3.0", path = "crates/agentscope-durable" }
 agentscope-durable-adapter-agentscope = { version = "0.3.0", path = "crates/agentscope-durable-adapter-agentscope" }
@@ -119,7 +121,7 @@ webpki-roots = "0.26"
 schemars = "1"
 # 关闭默认特性：默认开启的 `resolve-http` 会拉入 reqwest 0.12，与 workspace 统一的
 # 0.13 冲突。本仓只用内联 schema 校验（`validator_for`），不需要远程 `$ref` 解析。
-jsonschema = { version = "0.30", default-features = false, features = ["resolve-file"] }
+jsonschema = { version = "0.66", default-features = false, features = ["resolve-file"] }
 serde_yaml = "0.9"
 sha2 = "0.10"
 base64 = "0.22"

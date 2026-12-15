@@ -48,7 +48,7 @@ impl ToolValidator {
         };
         let errors: Vec<String> = validator
             .iter_errors(output)
-            .map(|e| format!("{}: {}", e.instance_path, e))
+            .map(|e| format!("{}: {}", e.instance_path(), e))
             .collect();
         if errors.is_empty() {
             None

@@ -1,0 +1,28 @@
+[package]
+name = "agentscope-extensions-a2ui"
+description = "AgentScope Rust - A2UI v1.0 protocol extension (envelope, catalog, validation)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+# D1 skeleton: config, envelope value types/normalizer/validator, catalog. Tools, renderer,
+# surface state and middleware land in D2-D4. Bundled resources live under `resources/a2ui/v1_0/`
+# (copied verbatim from the Java module, same Apache-2.0 license).
+[dependencies]
+agentscope-core = { workspace = true }
+async-trait = { workspace = true }
+jsonschema = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
