@@ -21,6 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use agentscope_harness::agent::sandbox::{
+    SandboxClientOptions, WorkspaceMountSupport, WorkspaceSpec,
+};
 use reqwest::{Client, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -32,8 +35,8 @@ use crate::kubernetes_files::{
     ReqwestFileApiTransport, SandboxFileTransfer, FILE_API_TMP_DIR_REL,
 };
 use crate::remote::{
-    ensure_output_success, hydrate_tar, persist_tar, RemoteBackend, RemoteExecOutput,
-    RemoteSandboxClient, RemoteSandboxHandle, TAR_TIMEOUT_SECONDS,
+    ensure_output_success, hydrate_tar, persist_tar_with_excludes, RemoteBackend, RemoteExecOutput,
+    RemoteSandboxClient, RemoteSandboxHandle, RemoteSandboxStateData, TAR_TIMEOUT_SECONDS,
 };
 use crate::retry::{with_retries, RetryPolicy};
 use crate::workspace::shell_quote;
@@ -1451,6 +1454,7 @@ impl KubernetesBackend {
             base_url,
             Arc::new(ReqwestFileApiTransport::new(self.client.clone())),
         )
+        .with_retry(RetryPolicy::kubernetes(self.options.max_retries))
         .with_headers(self.router_headers(handle))
         .with_exec(Arc::new(KubernetesHandleExec {
             backend: self.clone(),
@@ -1462,17 +1466,36 @@ impl KubernetesBackend {
         ))))
     }
 
+    /// Archives the workspace, skipping bind-mount paths via `excludes` on both the file-API and
+    /// the exec fallback paths (Java `KubernetesSandbox#doPersistWorkspace`).
+    async fn persist_workspace_with_excludes(
+        &self,
+        handle: &RemoteSandboxHandle,
+        root: &str,
+        excludes: &[String],
+    ) -> SandboxResult<Vec<u8>> {
+        match self.native_file_transfer(handle).await? {
+            Some(transfer) => {
+                self.persist_via_file_api(handle, root, &transfer, excludes)
+                    .await
+            }
+            None => persist_tar_with_excludes(self, handle, root, excludes).await,
+        }
+    }
+
     /// Tars the workspace into a temp file under the file-API base dir and downloads it.
     ///
     /// Mirrors the Java `KubernetesSandbox#persistViaFileApi`: the archive is written by `tar`
     /// inside the sandbox (never returned over stdout), fetched through the file API and deleted
     /// afterwards. The temp dir is excluded so a base dir equal to the workspace root cannot
-    /// archive the archive itself.
+    /// archive the archive itself; `excludes` additionally carries the bind-mount paths
+    /// (Java `WorkspaceMountSupport#tarExcludeArgsForBindMounts`).
     async fn persist_via_file_api(
         &self,
         handle: &RemoteSandboxHandle,
         root: &str,
         transfer: &Arc<dyn SandboxFileTransfer>,
+        excludes: &[String],
     ) -> SandboxResult<Vec<u8>> {
         let relative = temp_archive_rel_path("ws-persist", &handle.id);
         let absolute = file_api_path(&self.options.file_api_base_dir, &relative);
@@ -1481,9 +1504,15 @@ impl KubernetesBackend {
                 "file API base dir yields no parent directory: {absolute}"
             )));
         };
+        let mut tar_args = format!("--exclude=./{FILE_API_TMP_DIR_REL}");
+        for exclude in excludes {
+            tar_args.push(' ');
+            tar_args.push_str(&shell_quote(exclude));
+        }
         let command = format!(
-            "mkdir -p {} && tar --exclude=./{FILE_API_TMP_DIR_REL} -cf {} -C {} .",
+            "mkdir -p {} && tar {} -cf {} -C {} .",
             shell_quote(&tmp_dir),
+            tar_args,
             shell_quote(&absolute),
             shell_quote(root)
         );
@@ -1809,6 +1838,34 @@ impl RemoteBackend for KubernetesBackend {
         &self.options.workspace_root
     }
 
+    fn supports_retention(&self) -> bool {
+        // Claims can be kept alive between calls (Java
+        // `KubernetesSandboxClient#supportsRetention`).
+        true
+    }
+
+    fn apply_resume_options(
+        &self,
+        data: &mut RemoteSandboxStateData,
+        options: &SandboxClientOptions,
+    ) {
+        // The current call's options override persisted coordinates (Java
+        // `KubernetesSandboxClient#resume(state, options)`): the portable option carries the
+        // workspace root; connection knobs stay owned by this backend's options.
+        if let Some(root) = options
+            .workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+        {
+            let root = crate::remote::trim_root(root);
+            data.workspace_root = root.clone();
+            if let Some(spec) = data.workspace_spec.as_mut() {
+                spec.root = std::path::PathBuf::from(root);
+            }
+        }
+    }
+
     async fn create_sandbox(&self, session_id: &str) -> SandboxResult<RemoteSandboxHandle> {
         let warm_pool = self
             .options
@@ -1947,10 +2004,19 @@ impl RemoteBackend for KubernetesBackend {
         handle: &RemoteSandboxHandle,
         root: &str,
     ) -> SandboxResult<Vec<u8>> {
-        match self.native_file_transfer(handle).await? {
-            Some(transfer) => self.persist_via_file_api(handle, root, &transfer).await,
-            None => persist_tar(self, handle, root).await,
-        }
+        self.persist_workspace_with_excludes(handle, root, &[])
+            .await
+    }
+
+    async fn persist_workspace_bytes_for_spec(
+        &self,
+        handle: &RemoteSandboxHandle,
+        root: &str,
+        workspace_spec: &WorkspaceSpec,
+    ) -> SandboxResult<Vec<u8>> {
+        let excludes = WorkspaceMountSupport::tar_exclude_args_for_workspace_spec(workspace_spec);
+        self.persist_workspace_with_excludes(handle, root, &excludes)
+            .await
     }
 
     async fn hydrate_workspace_bytes(
@@ -1960,6 +2026,8 @@ impl RemoteBackend for KubernetesBackend {
         archive: &[u8],
     ) -> SandboxResult<Option<RemoteSandboxHandle>> {
         match self.native_file_transfer(handle).await? {
+            // Hydration never excludes bind mounts: the archive only restores the non-mount
+            // workspace tree and the runtime re-mounts the bind paths.
             Some(transfer) => {
                 self.hydrate_via_file_api(handle, root, archive, &transfer)
                     .await?;
@@ -2017,6 +2085,54 @@ pub fn kubernetes_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kubernetes_client_supports_retention() {
+        use agentscope_harness::agent::sandbox::SandboxClient;
+        let client = kubernetes_client(KubernetesSandboxClientOptions::default()).unwrap();
+        assert!(client.supports_retention());
+    }
+
+    #[tokio::test]
+    async fn kubernetes_resume_applies_current_call_options() {
+        use agentscope_harness::agent::sandbox::{SandboxClient, SandboxState};
+        let client = kubernetes_client(KubernetesSandboxClientOptions::default()).unwrap();
+        let data = RemoteSandboxStateData {
+            session_id: "sess-k8s".to_string(),
+            backend: "kubernetes".to_string(),
+            sandbox_id: Some("claim-1".to_string()),
+            endpoint: "memory://k8s".to_string(),
+            token: None,
+            workspace_root: "/workspace".to_string(),
+            sandbox_owned: true,
+            workspace_root_ready: true,
+            workspace_projection_hash: None,
+            extra: BTreeMap::new(),
+            workspace_spec: Some(WorkspaceSpec::new("/workspace")),
+            snapshot: None,
+        };
+        let state: SandboxState = data.to_harness_state();
+        let options = SandboxClientOptions {
+            workspace_root: Some("/opt/ws/".to_string()),
+            ..Default::default()
+        };
+        let resumed = client
+            .resume_with_options(&state, Some(&options))
+            .await
+            .unwrap();
+        let resumed_data = RemoteSandboxStateData::from_harness_state(resumed.state()).unwrap();
+        assert_eq!(resumed_data.workspace_root, "/opt/ws");
+        assert_eq!(
+            resumed_data.workspace_spec.unwrap().root,
+            std::path::PathBuf::from("/opt/ws")
+        );
+        assert_eq!(resumed_data.sandbox_id.as_deref(), Some("claim-1"));
+
+        // Legacy resume without call options keeps the persisted root.
+        let legacy = client.resume(&state).await.unwrap();
+        let legacy_data = RemoteSandboxStateData::from_harness_state(legacy.state()).unwrap();
+        assert_eq!(legacy_data.workspace_root, "/workspace");
+    }
 
     #[test]
     fn claim_body_shape() {
@@ -3217,6 +3333,48 @@ mod tests {
             .persist_workspace_bytes(&handle_with_pod_ip("10.0.0.5"), "/workspace")
             .await
             .expect("file-API persist succeeds");
+        assert_eq!(archive, b"TARDATA".to_vec());
+        tar.assert_async().await;
+        assert!(cleanup.hits_async().await >= 1);
+        assert!(download.hits_async().await >= 1);
+    }
+
+    #[tokio::test]
+    async fn persist_workspace_excludes_bind_mounts_from_the_archive() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        stub_execute_capabilities(&server).await;
+        let tar = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/execute").body_contains(
+                    "tar --exclude=./.agentscope-tmp '--exclude=./cache dir' --exclude=./memory -cf",
+                );
+                then.status(200)
+                    .json_body(json!({"stdout": "", "stderr": "", "exitCode": 0}));
+            })
+            .await;
+        let cleanup = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/execute");
+                then.status(200)
+                    .json_body(json!({"stdout": "", "stderr": "", "exitCode": 0}));
+            })
+            .await;
+        let download = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path_matches(Regex::new("^/download/.*").unwrap());
+                then.status(200).body("TARDATA");
+            })
+            .await;
+        let backend = file_api_backend(&server.base_url(), DEFAULT_WORKSPACE_ROOT);
+        let spec = WorkspaceSpec::new(DEFAULT_WORKSPACE_ROOT)
+            .with_bind_mount("memory", "/host/memory")
+            .with_bind_mounts([("cache dir", "/host/cache")]);
+        let archive = backend
+            .persist_workspace_bytes_for_spec(&handle_with_pod_ip("10.0.0.5"), "/workspace", &spec)
+            .await
+            .expect("file-API persist with bind mounts succeeds");
         assert_eq!(archive, b"TARDATA".to_vec());
         tar.assert_async().await;
         assert!(cleanup.hits_async().await >= 1);

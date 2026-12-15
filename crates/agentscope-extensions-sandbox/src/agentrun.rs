@@ -23,6 +23,7 @@ use crate::error::{SandboxErrorCode, SandboxExtensionError, SandboxResult};
 use crate::http::{bypass_proxy_for_loopback, join_url};
 use crate::remote::{
     persist_tar, RemoteBackend, RemoteExecOutput, RemoteSandboxClient, RemoteSandboxHandle,
+    RemoteSandboxStateData,
 };
 use crate::retry::{with_retries, RetryPolicy};
 
@@ -57,9 +58,26 @@ pub const SANDBOX_ID_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// persisted with the state so a resumed session keeps the NAS semantics even if the client
 /// options are rebuilt without the mount configuration.
 pub const WORKSPACE_ON_NAS_EXTRA_KEY: &str = "workspace_on_nas";
+/// State `extra` key carrying the resolved data-plane base URL.
+pub const DATA_PLANE_BASE_URL_EXTRA_KEY: &str = "data_plane_base_url";
+/// State `extra` key carrying the JSON-serialized NAS mount config.
+pub const NAS_CONFIG_EXTRA_KEY: &str = "nas_config";
+/// State `extra` key carrying the JSON-serialized OSS mount configs.
+pub const OSS_MOUNT_CONFIGS_EXTRA_KEY: &str = "oss_mount_configs";
+/// State `extra` key carrying the normalized workspace root.
+pub const WORKSPACE_SPEC_ROOT_EXTRA_KEY: &str = "workspace_spec_root";
+/// State `extra` key carrying the Alibaba Cloud account id.
+pub const ACCOUNT_ID_EXTRA_KEY: &str = "account_id";
+/// State `extra` key carrying the Alibaba Cloud region.
+pub const REGION_EXTRA_KEY: &str = "region";
+/// Handle/state `extra` key carrying the sandbox template name.
+pub const TEMPLATE_NAME_EXTRA_KEY: &str = "template_name";
+/// Handle/state `extra` key carrying the MCP server URL.
+pub const MCP_SERVER_URL_EXTRA_KEY: &str = "mcp_server_url";
 
 /// NAS mount configuration (mirrors `AgentRunNasMountConfig`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AgentRunNasMountConfig {
     /// NAS server address.
     pub server_addr: Option<String>,
@@ -68,11 +86,13 @@ pub struct AgentRunNasMountConfig {
     /// Remote path on the NAS.
     pub remote_path: Option<String>,
     /// Whether to enable TLS for the mount.
+    #[serde(rename = "enableTLS")]
     pub enable_tls: bool,
 }
 
 /// OSS mount configuration (mirrors `AgentRunOssMountConfig`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AgentRunOssMountConfig {
     /// Bucket name.
     pub bucket_name: Option<String>,
@@ -179,7 +199,7 @@ pub fn workspace_on_nas(
         return false;
     }
     if let Some(mount_dir) = nas.and_then(|c| c.mount_dir.as_deref()) {
-        if root.starts_with(mount_dir) {
+        if covers_mount_dir(root, mount_dir) {
             return true;
         }
     }
@@ -188,8 +208,69 @@ pub fn workspace_on_nas(
             && mount
                 .mount_dir
                 .as_deref()
-                .is_some_and(|dir| root.starts_with(dir))
+                .is_some_and(|dir| covers_mount_dir(root, dir))
     })
+}
+
+/// Normalizes an absolute POSIX virtual path: trims surrounding whitespace, converts backslashes
+/// to slashes, collapses repeated slashes and drops a trailing slash (except for `/`). Blank
+/// input yields `/` (Java `WorkspaceMountSupport#normalizeVirtualPath`).
+fn normalize_virtual_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut collapsed = String::with_capacity(replaced.len());
+    let mut previous_slash = false;
+    for ch in replaced.chars() {
+        if ch == '/' {
+            if previous_slash {
+                continue;
+            }
+            previous_slash = true;
+        } else {
+            previous_slash = false;
+        }
+        collapsed.push(ch);
+    }
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    if collapsed.is_empty() {
+        "/".to_string()
+    } else {
+        collapsed
+    }
+}
+
+/// Whether `path` contains a `.` or `..` segment after trimming and slash normalization.
+fn has_dot_segments(path: &str) -> bool {
+    path.trim()
+        .replace('\\', "/")
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+}
+
+/// Whether the mount directory `mount_dir` covers `workspace_root` on a path-segment boundary.
+///
+/// Mirrors Java `AgentRunSandboxClient#coversMountDir` (commit `b95a6a72c`): dot segments are
+/// rejected outright, both paths are normalized, `/` covers everything and a textual sibling
+/// prefix (`/mnt/nas-other` vs `/mnt/nas`) does not count.
+pub fn covers_mount_dir(workspace_root: &str, mount_dir: &str) -> bool {
+    if workspace_root.trim().is_empty()
+        || mount_dir.trim().is_empty()
+        || has_dot_segments(workspace_root)
+        || has_dot_segments(mount_dir)
+    {
+        return false;
+    }
+    let normalized_root = normalize_virtual_path(workspace_root);
+    let normalized_mount = normalize_virtual_path(mount_dir);
+    if !normalized_root.starts_with('/') || !normalized_mount.starts_with('/') {
+        return false;
+    }
+    if normalized_mount == "/" {
+        return true;
+    }
+    normalized_root == normalized_mount
+        || normalized_root.starts_with(&format!("{normalized_mount}/"))
 }
 
 /// Validates option invariants that do not require a live sandbox.
@@ -555,11 +636,9 @@ pub fn confirmed_mount_dirs(value: &Value) -> Vec<(String, bool)> {
 
 /// Whether the server confirmed a persistent mount that covers the workspace root.
 pub fn workspace_on_confirmed_mount(workspace_root: &str, mounts: &[(String, bool)]) -> bool {
-    let root = workspace_root.trim();
-    !root.is_empty()
-        && mounts
-            .iter()
-            .any(|(dir, writable)| *writable && root.starts_with(dir.as_str()))
+    mounts
+        .iter()
+        .any(|(dir, writable)| *writable && covers_mount_dir(workspace_root, dir))
 }
 
 /// Decides whether the workspace is durable for this sandbox.
@@ -870,10 +949,10 @@ impl AgentRunBackend {
     ) -> RemoteSandboxHandle {
         let mut extra = BTreeMap::new();
         if let Some(template) = &self.options.template_name {
-            extra.insert("template_name".to_string(), template.clone());
+            extra.insert(TEMPLATE_NAME_EXTRA_KEY.to_string(), template.clone());
         }
         if let Some(mcp) = &self.options.mcp_server_url {
-            extra.insert("mcp_server_url".to_string(), mcp.clone());
+            extra.insert(MCP_SERVER_URL_EXTRA_KEY.to_string(), mcp.clone());
         }
         extra.insert(
             WORKSPACE_ON_NAS_EXTRA_KEY.to_string(),
@@ -917,6 +996,104 @@ impl RemoteBackend for AgentRunBackend {
 
     fn workspace_root(&self) -> &str {
         &self.options.workspace_root
+    }
+
+    fn supports_retention(&self) -> bool {
+        // AgentRun sandboxes can be kept alive between calls (Java
+        // `AgentRunSandboxClient#supportsRetention`).
+        true
+    }
+
+    fn state_extra(&self, _handle: &RemoteSandboxHandle) -> BTreeMap<String, String> {
+        // Persist the request coordinates so a resumed process can rebuild the options
+        // (Java `AgentRunSandboxState#dataPlaneBaseUrl/nasConfig/ossMountConfigs`).
+        let mut extra = BTreeMap::new();
+        if let Ok(url) = resolve_data_plane_base_url(&self.options) {
+            let url = url.trim();
+            if !url.is_empty() {
+                extra.insert(DATA_PLANE_BASE_URL_EXTRA_KEY.to_string(), url.to_string());
+            }
+        }
+        if let Some(account) = self
+            .options
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            extra.insert(ACCOUNT_ID_EXTRA_KEY.to_string(), account.to_string());
+        }
+        if let Some(region) = self
+            .options
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            extra.insert(REGION_EXTRA_KEY.to_string(), region.to_string());
+        }
+        if let Some(template) = self
+            .options
+            .template_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            extra.insert(TEMPLATE_NAME_EXTRA_KEY.to_string(), template.to_string());
+        }
+        if let Some(mcp) = self
+            .options
+            .mcp_server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            extra.insert(MCP_SERVER_URL_EXTRA_KEY.to_string(), mcp.to_string());
+        }
+        if let Some(nas) = &self.options.nas_config {
+            match serde_json::to_string(nas) {
+                Ok(json) => {
+                    extra.insert(NAS_CONFIG_EXTRA_KEY.to_string(), json);
+                }
+                Err(e) => tracing::warn!("agentrun: failed to serialize nas_config: {e}"),
+            }
+        }
+        if !self.options.oss_mount_configs.is_empty() {
+            match serde_json::to_string(&self.options.oss_mount_configs) {
+                Ok(json) => {
+                    extra.insert(OSS_MOUNT_CONFIGS_EXTRA_KEY.to_string(), json);
+                }
+                Err(e) => tracing::warn!("agentrun: failed to serialize oss_mount_configs: {e}"),
+            }
+        }
+        let root = crate::remote::trim_root(&self.options.workspace_root);
+        if !root.is_empty() {
+            extra.insert(WORKSPACE_SPEC_ROOT_EXTRA_KEY.to_string(), root);
+        }
+        extra
+    }
+
+    fn for_resumed_state(&self, state: &RemoteSandboxStateData) -> Option<Arc<dyn RemoteBackend>> {
+        let mut options = self.options.clone();
+        apply_persisted_coordinates(&mut options, &state.extra);
+        let root = crate::remote::trim_root(&state.workspace_root);
+        if !root.is_empty() {
+            options.workspace_root = root;
+        }
+        match AgentRunBackend::new(options) {
+            Ok(backend) => Some(Arc::new(backend)),
+            Err(e) => {
+                tracing::warn!("agentrun: keeping the client backend for resume: {e}");
+                None
+            }
+        }
+    }
+
+    async fn on_retained(&self, handle: &RemoteSandboxHandle) -> SandboxResult<()> {
+        // The remote sandbox survives; drop only the local MCP session so the next call
+        // re-initializes it (Java `AgentRunSandbox#onRetained` closes the local channel).
+        self.mcp_sessions.lock().await.remove(&handle.id);
+        Ok(())
     }
 
     async fn create_sandbox(&self, session_id: &str) -> SandboxResult<RemoteSandboxHandle> {
@@ -1105,6 +1282,54 @@ impl RemoteBackend for AgentRunBackend {
     }
 }
 
+/// Overlays the coordinates persisted in `extra` onto `options` (Java
+/// `AgentRunSandboxClient#applyPersistedCoordinates`). Missing or malformed entries keep the
+/// caller's option, so states written by older builds still load with defaults.
+fn apply_persisted_coordinates(
+    options: &mut AgentRunSandboxClientOptions,
+    extra: &BTreeMap<String, String>,
+) {
+    let non_empty = |key: &str| {
+        extra
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(url) = non_empty(DATA_PLANE_BASE_URL_EXTRA_KEY) {
+        options.data_plane_base_url = Some(url);
+    }
+    if let Some(account) = non_empty(ACCOUNT_ID_EXTRA_KEY) {
+        options.account_id = Some(account);
+    }
+    if let Some(region) = non_empty(REGION_EXTRA_KEY) {
+        options.region = Some(region);
+    }
+    if let Some(template) = non_empty(TEMPLATE_NAME_EXTRA_KEY) {
+        options.template_name = Some(template);
+    }
+    if let Some(mcp) = non_empty(MCP_SERVER_URL_EXTRA_KEY) {
+        options.mcp_server_url = Some(mcp);
+    }
+    if let Some(raw) = extra.get(NAS_CONFIG_EXTRA_KEY) {
+        match serde_json::from_str::<AgentRunNasMountConfig>(raw) {
+            Ok(nas) => options.nas_config = Some(nas),
+            Err(e) => tracing::warn!("agentrun: ignoring malformed persisted nas_config: {e}"),
+        }
+    }
+    if let Some(raw) = extra.get(OSS_MOUNT_CONFIGS_EXTRA_KEY) {
+        match serde_json::from_str::<Vec<AgentRunOssMountConfig>>(raw) {
+            Ok(oss) => options.oss_mount_configs = oss,
+            Err(e) => {
+                tracing::warn!("agentrun: ignoring malformed persisted oss_mount_configs: {e}")
+            }
+        }
+    }
+    if let Some(root) = non_empty(WORKSPACE_SPEC_ROOT_EXTRA_KEY) {
+        options.workspace_root = crate::remote::trim_root(&root);
+    }
+}
+
 /// AgentRun sandbox client (harness [`agentscope_harness::agent::sandbox::SandboxClient`]).
 pub type AgentRunSandboxClient = RemoteSandboxClient;
 
@@ -1120,6 +1345,7 @@ pub fn agentrun_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentscope_harness::agent::sandbox::{SandboxClient, WorkspaceSpec};
 
     fn base_options() -> AgentRunSandboxClientOptions {
         AgentRunSandboxClientOptions {
@@ -1196,9 +1422,9 @@ mod tests {
         };
         assert!(workspace_on_nas("/home/nas", Some(&nas), &[]));
         assert!(workspace_on_nas("/home/nas/work", Some(&nas), &[]));
-        // Java uses a plain `startsWith` (no path-boundary check), so a sibling sharing the textual
-        // prefix counts as covered too — kept byte-identical to avoid a silent semantic drift.
-        assert!(workspace_on_nas("/home/nas-other", Some(&nas), &[]));
+        // Covers mount dirs on a segment boundary only (Java `coversMountDir`, `b95a6a72c`): a
+        // textual sibling sharing the prefix is not covered.
+        assert!(!workspace_on_nas("/home/nas-other", Some(&nas), &[]));
         // A blank root has no mount semantics, and no mounts means sandbox-local.
         assert!(!workspace_on_nas("   ", Some(&nas), &[]));
         assert!(!workspace_on_nas("/home/agentscope/workspace", None, &[]));
@@ -1218,6 +1444,83 @@ mod tests {
             ..writable
         };
         assert!(!workspace_on_nas("/data/oss/ws", None, &[read_only]));
+    }
+
+    #[test]
+    fn covers_mount_dir_rejects_dot_segments_and_non_boundary_prefix() {
+        assert!(covers_mount_dir("/mnt/nas", "/mnt/nas"));
+        assert!(covers_mount_dir("/mnt/nas/ws", "/mnt/nas"));
+        assert!(covers_mount_dir("/mnt/nas/ws/", "//mnt//nas//"));
+        assert!(covers_mount_dir("/mnt/nas/ws", "/"));
+        assert!(!covers_mount_dir("/mnt/nas-other", "/mnt/nas"));
+        assert!(!covers_mount_dir("/mnt/nas-other/ws", "/mnt/nas"));
+        assert!(!covers_mount_dir("/mnt/nas/../etc", "/mnt/nas"));
+        assert!(!covers_mount_dir("/mnt/nas/./ws", "/mnt/nas"));
+        assert!(!covers_mount_dir("/mnt/nas", "/mnt/./nas"));
+        assert!(!covers_mount_dir("/mnt//nas", "/mnt/na"));
+        assert!(!covers_mount_dir("", "/mnt/nas"));
+        assert!(!covers_mount_dir("/mnt/nas", ""));
+        assert!(!covers_mount_dir("mnt/nas", "mnt"));
+    }
+
+    #[test]
+    fn state_extra_round_trips_data_plane_and_mounts() {
+        let options = AgentRunSandboxClientOptions {
+            account_id: Some("999888777".to_string()),
+            region: Some("cn-beijing".to_string()),
+            data_plane_base_url: Some("https://data.example.com/".to_string()),
+            workspace_root: "/mnt/nas/ws/".to_string(),
+            nas_config: Some(AgentRunNasMountConfig {
+                server_addr: Some("persisted-nas.example.com".to_string()),
+                mount_dir: Some("/mnt/nas".to_string()),
+                remote_path: Some("/agentscope".to_string()),
+                enable_tls: true,
+            }),
+            oss_mount_configs: vec![AgentRunOssMountConfig {
+                bucket_name: Some("bucket".to_string()),
+                bucket_path: Some("/agentscope".to_string()),
+                endpoint: Some("oss-cn-beijing-internal.aliyuncs.com".to_string()),
+                mount_dir: Some("/mnt/oss".to_string()),
+                read_only: false,
+            }],
+            ..base_options()
+        };
+        let backend = AgentRunBackend::new(options).unwrap();
+        let handle = backend.handle_for("sbx-1");
+        let extra = backend.state_extra(&handle);
+        assert_eq!(
+            extra.get(DATA_PLANE_BASE_URL_EXTRA_KEY).map(String::as_str),
+            Some("https://data.example.com")
+        );
+        assert_eq!(
+            extra.get(WORKSPACE_SPEC_ROOT_EXTRA_KEY).map(String::as_str),
+            Some("/mnt/nas/ws")
+        );
+        assert_eq!(
+            extra.get(ACCOUNT_ID_EXTRA_KEY).map(String::as_str),
+            Some("999888777")
+        );
+        assert_eq!(
+            extra.get(TEMPLATE_NAME_EXTRA_KEY).map(String::as_str),
+            Some("tpl")
+        );
+        let nas: AgentRunNasMountConfig =
+            serde_json::from_str(extra.get(NAS_CONFIG_EXTRA_KEY).unwrap()).unwrap();
+        assert_eq!(
+            nas.server_addr.as_deref(),
+            Some("persisted-nas.example.com")
+        );
+        assert!(nas.enable_tls);
+        let oss: Vec<AgentRunOssMountConfig> =
+            serde_json::from_str(extra.get(OSS_MOUNT_CONFIGS_EXTRA_KEY).unwrap()).unwrap();
+        assert_eq!(oss.len(), 1);
+        assert_eq!(oss[0].bucket_name.as_deref(), Some("bucket"));
+
+        // States written by older builds (no mount keys) still deserialize with defaults.
+        let old_nas: AgentRunNasMountConfig = serde_json::from_str("{}").unwrap();
+        assert!(old_nas.server_addr.is_none() && !old_nas.enable_tls);
+        let old_oss: Vec<AgentRunOssMountConfig> = serde_json::from_str("[]").unwrap();
+        assert!(old_oss.is_empty());
     }
 
     #[test]
@@ -1646,6 +1949,196 @@ mod tests {
     fn backend_construction_validates_options() {
         assert!(AgentRunBackend::new(AgentRunSandboxClientOptions::default()).is_err());
         assert!(AgentRunBackend::new(base_options()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn resume_applies_persisted_coordinates() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let session_id = "resume-coords-session";
+        let sandbox_id = derive_sandbox_id(session_id);
+        let producer = AgentRunBackend::new(AgentRunSandboxClientOptions {
+            account_id: Some("999888777".to_string()),
+            region: Some("cn-beijing".to_string()),
+            data_plane_base_url: Some(format!("{}/persisted", server.base_url())),
+            template_name: Some("gpu-tpl".to_string()),
+            mcp_server_url: Some(format!("{}/beijing-mcp", server.base_url())),
+            nas_config: Some(AgentRunNasMountConfig {
+                server_addr: Some("persisted-nas.example.com".to_string()),
+                mount_dir: Some("/mnt/nas".to_string()),
+                ..Default::default()
+            }),
+            workspace_root: "/mnt/nas/ws".to_string(),
+            max_retries: 1,
+            ..base_options()
+        })
+        .unwrap();
+        let producer_handle = producer.handle_for(&sandbox_id);
+        let data = RemoteSandboxStateData {
+            session_id: session_id.to_string(),
+            backend: "agentrun".to_string(),
+            sandbox_id: Some(sandbox_id.clone()),
+            endpoint: server.base_url(),
+            token: None,
+            workspace_root: "/mnt/nas/ws".to_string(),
+            sandbox_owned: true,
+            workspace_root_ready: true,
+            workspace_projection_hash: None,
+            extra: producer.state_extra(&producer_handle),
+            workspace_spec: Some(WorkspaceSpec::new("/mnt/nas/ws")),
+            snapshot: None,
+        };
+        let state = data.to_harness_state();
+
+        // Client defaults differ from the persisted coordinates.
+        let defaults = AgentRunBackend::new(AgentRunSandboxClientOptions {
+            account_id: Some("111111".to_string()),
+            region: Some("cn-hangzhou".to_string()),
+            data_plane_base_url: Some(server.base_url()),
+            template_name: Some("default-tpl".to_string()),
+            mcp_server_url: Some(format!("{}/default-mcp", server.base_url())),
+            max_retries: 1,
+            ..base_options()
+        })
+        .unwrap();
+        let client = RemoteSandboxClient::new(Arc::new(defaults));
+
+        let connect = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path(format!("/persisted/sandboxes/{sandbox_id}").as_str())
+                    .header("x-acs-parent-id", "999888777");
+                then.status(200).json_body(json!({"status": "READY"}));
+            })
+            .await;
+        let default_connect = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path(format!("/sandboxes/{sandbox_id}").as_str());
+                then.status(200).json_body(json!({"status": "READY"}));
+            })
+            .await;
+        let init = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/beijing-mcp/mcp")
+                    .header("x-acs-parent-id", "999888777")
+                    .body_contains("\"method\":\"initialize\"");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .header("Mcp-Session-Id", "mcp-sess-1")
+                    .json_body(json!({
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "result": {"protocolVersion": "2025-03-26"}
+                    }));
+            })
+            .await;
+        let call = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/beijing-mcp/mcp")
+                    .header("mcp-session-id", "mcp-sess-1")
+                    .body_contains("\"method\":\"tools/call\"");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "content": [{"type": "text", "text": "{\"exitCode\":0,\"stdout\":\"ok\"}"}],
+                            "isError": false
+                        }
+                    }));
+            })
+            .await;
+        let default_mcp = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/default-mcp/mcp");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(json!({
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "result": {"protocolVersion": "2025-03-26"}
+                    }));
+            })
+            .await;
+
+        let mut resumed = client.resume(&state).await.unwrap();
+        resumed.start().await.unwrap();
+        connect.assert_hits_async(1).await;
+        assert_eq!(default_connect.hits_async().await, 0);
+        init.assert_hits_async(1).await;
+        call.assert_hits_async(1).await;
+        assert_eq!(default_mcp.hits_async().await, 0);
+
+        let resumed_data = RemoteSandboxStateData::from_harness_state(resumed.state()).unwrap();
+        assert_eq!(resumed_data.workspace_root, "/mnt/nas/ws");
+        assert_eq!(
+            resumed_data
+                .extra
+                .get(WORKSPACE_ON_NAS_EXTRA_KEY)
+                .map(String::as_str),
+            Some("true"),
+            "the persisted mount configuration still covers the workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn reuse_sandbox_after_resume_keeps_the_same_id() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let session_id = "reuse-after-resume-session";
+        let expected = derive_sandbox_id(session_id);
+        let live = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path(format!("/persisted/sandboxes/{expected}").as_str());
+                then.status(200).json_body(json!({"status": "READY"}));
+            })
+            .await;
+        let create = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/persisted/sandboxes");
+                then.status(200).json_body(json!({"status": "READY"}));
+            })
+            .await;
+
+        let defaults = AgentRunBackend::new(AgentRunSandboxClientOptions {
+            data_plane_base_url: Some(server.base_url()),
+            max_retries: 1,
+            ..base_options()
+        })
+        .unwrap();
+        let state = RemoteSandboxStateData {
+            session_id: session_id.to_string(),
+            backend: "agentrun".to_string(),
+            sandbox_id: None,
+            endpoint: server.base_url(),
+            token: None,
+            workspace_root: "/home/nas/ws".to_string(),
+            sandbox_owned: true,
+            workspace_root_ready: false,
+            workspace_projection_hash: None,
+            extra: BTreeMap::from([(
+                DATA_PLANE_BASE_URL_EXTRA_KEY.to_string(),
+                format!("{}/persisted", server.base_url()),
+            )]),
+            workspace_spec: Some(WorkspaceSpec::new("/home/nas/ws")),
+            snapshot: None,
+        };
+        let backend = defaults
+            .for_resumed_state(&state)
+            .expect("the persisted coordinates rebuild the backend");
+        let handle = backend
+            .reuse_sandbox(session_id)
+            .await
+            .unwrap()
+            .expect("the live sandbox is adopted");
+        assert_eq!(handle.id, expected);
+        live.assert_hits_async(1).await;
+        create.assert_hits_async(0).await;
     }
 
     fn mock_backend(server: &httpmock::MockServer, account_id: Option<&str>) -> AgentRunBackend {

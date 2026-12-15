@@ -6,6 +6,7 @@ use super::state::SandboxState;
 use super::Sandbox;
 use super::SandboxClient;
 use super::SandboxClientOptions;
+use super::SandboxReleasePolicy;
 use super::SandboxSnapshotSpec;
 use super::WorkspaceSpec;
 
@@ -34,8 +35,9 @@ pub struct SandboxContext {
     /// Isolation scope for this sandbox.
     isolation_scope: Option<IsolationScope>,
 
-    /// Whether `release` keeps the backend resource alive between calls.
-    reuse_on_release: bool,
+    /// Policy applied on release: destroy the backend (`Delete`, default) or keep it alive
+    /// for the next call (`Retain`).
+    release_policy: SandboxReleasePolicy,
 }
 
 impl std::fmt::Debug for SandboxContext {
@@ -48,7 +50,7 @@ impl std::fmt::Debug for SandboxContext {
             .field("external_sandbox", &self.external_sandbox.is_some())
             .field("external_sandbox_state", &self.external_sandbox_state)
             .field("isolation_scope", &self.isolation_scope)
-            .field("reuse_on_release", &self.reuse_on_release)
+            .field("release_policy", &self.release_policy)
             .finish()
     }
 }
@@ -64,7 +66,7 @@ impl Clone for SandboxContext {
             external_sandbox: None,
             external_sandbox_state: self.external_sandbox_state.clone(),
             isolation_scope: self.isolation_scope,
-            reuse_on_release: self.reuse_on_release,
+            release_policy: self.release_policy,
         }
     }
 }
@@ -105,10 +107,15 @@ impl SandboxContext {
         self.external_sandbox_state.as_ref()
     }
 
-    /// Whether the sandbox backend survives `release` (see
-    /// [`SandboxContextBuilder::reuse_on_release`]).
+    /// The policy applied when the sandbox is released.
+    pub fn release_policy(&self) -> SandboxReleasePolicy {
+        self.release_policy
+    }
+
+    /// Whether the sandbox backend survives `release` (derived from
+    /// [`release_policy`](SandboxContext::release_policy)).
     pub fn reuse_on_release(&self) -> bool {
-        self.reuse_on_release
+        self.release_policy == SandboxReleasePolicy::Retain
     }
 
     /// Returns the isolation scope.
@@ -126,7 +133,7 @@ pub struct SandboxContextBuilder {
     external_sandbox: Option<Box<dyn Sandbox>>,
     external_sandbox_state: Option<SandboxState>,
     isolation_scope: Option<IsolationScope>,
-    reuse_on_release: bool,
+    release_policy: SandboxReleasePolicy,
 }
 
 impl std::fmt::Debug for SandboxContextBuilder {
@@ -139,7 +146,7 @@ impl std::fmt::Debug for SandboxContextBuilder {
             .field("external_sandbox", &self.external_sandbox.is_some())
             .field("external_sandbox_state", &self.external_sandbox_state)
             .field("isolation_scope", &self.isolation_scope)
-            .field("reuse_on_release", &self.reuse_on_release)
+            .field("release_policy", &self.release_policy)
             .finish()
     }
 }
@@ -154,7 +161,7 @@ impl Default for SandboxContextBuilder {
             external_sandbox: None,
             external_sandbox_state: None,
             isolation_scope: None,
-            reuse_on_release: false,
+            release_policy: SandboxReleasePolicy::Delete,
         }
     }
 }
@@ -195,12 +202,23 @@ impl SandboxContextBuilder {
         self
     }
 
-    /// Keeps the sandbox backend (container / K8s claim) alive across calls.
+    /// Sets the release policy (`Delete` by default, `Retain` to keep the backend alive
+    /// across calls).
+    pub fn release_policy(mut self, policy: SandboxReleasePolicy) -> Self {
+        self.release_policy = policy;
+        self
+    }
+
+    /// Compatibility alias for [`release_policy`](SandboxContextBuilder::release_policy).
     ///
-    /// `release` then stops the sandbox (persisting its snapshot) instead of closing it, so
-    /// the next call resumes it. Opt-in: the default still tears the backend down.
+    /// `true` selects [`SandboxReleasePolicy::Retain`], `false` selects
+    /// [`SandboxReleasePolicy::Delete`].
     pub fn reuse_on_release(mut self, reuse: bool) -> Self {
-        self.reuse_on_release = reuse;
+        self.release_policy = if reuse {
+            SandboxReleasePolicy::Retain
+        } else {
+            SandboxReleasePolicy::Delete
+        };
         self
     }
 
@@ -213,7 +231,7 @@ impl SandboxContextBuilder {
             external_sandbox: self.external_sandbox,
             external_sandbox_state: self.external_sandbox_state,
             isolation_scope: self.isolation_scope,
-            reuse_on_release: self.reuse_on_release,
+            release_policy: self.release_policy,
         }
     }
 }
@@ -236,5 +254,59 @@ mod tests {
         assert!(context.external_sandbox().is_none());
         assert!(context.external_sandbox_state().is_none());
         assert!(context.isolation_scope().is_none());
+        assert_eq!(context.release_policy(), SandboxReleasePolicy::Delete);
+        assert!(!context.reuse_on_release());
+    }
+
+    #[test]
+    fn release_policy_and_the_reuse_alias_stay_in_sync() {
+        let retained = SandboxContext::builder()
+            .release_policy(SandboxReleasePolicy::Retain)
+            .build();
+        assert_eq!(retained.release_policy(), SandboxReleasePolicy::Retain);
+        assert!(retained.reuse_on_release());
+
+        let alias = SandboxContext::builder().reuse_on_release(true).build();
+        assert_eq!(alias.release_policy(), SandboxReleasePolicy::Retain);
+        assert!(alias.reuse_on_release());
+
+        let deleted = SandboxContext::builder()
+            .release_policy(SandboxReleasePolicy::Retain)
+            .reuse_on_release(false)
+            .build();
+        assert_eq!(deleted.release_policy(), SandboxReleasePolicy::Delete);
+        assert!(!deleted.reuse_on_release());
+    }
+
+    /// Regression guard for Java #4647: a per-call derived context (built by copying the
+    /// shared context's fields while narrowing the workspace spec) must carry the caller's
+    /// release policy; dropping it silently downgrades RETAIN to DELETE and destroys the
+    /// sandbox after every call.
+    #[test]
+    fn narrowed_context_keeps_the_release_policy() {
+        let original = SandboxContext::builder()
+            .workspace_spec(WorkspaceSpec::default())
+            .isolation_scope(IsolationScope::Session)
+            .release_policy(SandboxReleasePolicy::Retain)
+            .build();
+
+        let narrowed = SandboxContext::builder()
+            .workspace_spec(WorkspaceSpec::default())
+            .isolation_scope(*original.isolation_scope().expect("scope"))
+            .release_policy(original.release_policy())
+            .build();
+        assert_eq!(
+            narrowed.release_policy(),
+            SandboxReleasePolicy::Retain,
+            "the derived per-call context must keep the caller's release policy"
+        );
+        assert!(narrowed.reuse_on_release());
+
+        // The Clone path is the other field-copy path and must keep the policy too.
+        assert_eq!(
+            original.clone().release_policy(),
+            SandboxReleasePolicy::Retain
+        );
+        assert_eq!(original.release_policy(), SandboxReleasePolicy::Retain);
     }
 }

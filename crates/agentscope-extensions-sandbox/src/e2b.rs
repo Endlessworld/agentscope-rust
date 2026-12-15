@@ -26,7 +26,7 @@
 //! therefore rejected with [`SandboxExtensionError::Unsupported`] instead of silently
 //! mis-encoding. See the module tracker for this recorded design decision.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1025,6 +1025,12 @@ pub struct E2bBackend {
     /// "which snapshots exist" available to the retention window. It is process-local: after a
     /// restart the list starts empty again and pre-existing snapshots become invisible.
     known_snapshots: Arc<Mutex<Vec<String>>>,
+    /// Snapshot ids whose delete confirmed them gone (OK or 404).
+    ///
+    /// A handle's persisted `extra` still lists ids pruned during this process, so the union in
+    /// [`Self::snapshot_ids_for`] must drop what was already deleted; otherwise a pruned id would
+    /// be resurrected into the next persisted state.
+    removed_snapshots: Arc<Mutex<HashSet<String>>>,
 }
 
 impl E2bBackend {
@@ -1091,6 +1097,7 @@ impl E2bBackend {
             retry,
             kill_deadline,
             known_snapshots: Arc::new(Mutex::new(Vec::new())),
+            removed_snapshots: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -1098,6 +1105,12 @@ impl E2bBackend {
     /// invariants-bearing, so a panicked thread must not take the backend down with it).
     fn known_snapshots_guard(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
         self.known_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn removed_snapshots_guard(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.removed_snapshots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -1124,7 +1137,11 @@ impl E2bBackend {
                 ids.push(id);
             }
         }
+        let removed = self.removed_snapshots_guard();
         dedupe_snapshot_ids(&ids)
+            .into_iter()
+            .filter(|id| !removed.contains(id))
+            .collect()
     }
 
     /// Records a snapshot id this process created (most recent last).
@@ -1141,6 +1158,17 @@ impl E2bBackend {
             return;
         }
         ids.push(id.to_string());
+    }
+
+    /// Adopts the snapshot ids carried by `handle` (written by an earlier process) ahead of the
+    /// ids this process created, preserving oldest-first order.
+    ///
+    /// Appending state ids with [`Self::note_snapshot`] would put them *after* a snapshot created
+    /// in this process, so "keep the last N" would prune the newest snapshot instead of the
+    /// oldest.
+    fn adopt_known_snapshots(&self, handle: &RemoteSandboxHandle) {
+        let ids = self.snapshot_ids_for(handle);
+        *self.known_snapshots_guard() = ids;
     }
 
     /// Deletes one snapshot template via `DELETE /templates/{snapshotId}`.
@@ -1258,9 +1286,11 @@ impl E2bBackend {
             match outcome {
                 Ok(()) => {
                     tracing::debug!(snapshot = %id, "e2b: pruned snapshot");
+                    self.removed_snapshots_guard().insert(id.clone());
                 }
                 Err(err) if err.status() == Some(404) => {
                     tracing::debug!(snapshot = %id, "e2b: snapshot already absent ({err})");
+                    self.removed_snapshots_guard().insert(id.clone());
                 }
                 Err(err) => {
                     tracing::warn!(snapshot = %id, "e2b: failed to prune snapshot: {err}");
@@ -1703,6 +1733,11 @@ impl RemoteBackend for E2bBackend {
         &self.options.workspace_root
     }
 
+    fn supports_retention(&self) -> bool {
+        // E2B instances can be kept alive between calls (Java `E2bSandboxClient#supportsRetention`).
+        true
+    }
+
     async fn create_sandbox(&self, _session_id: &str) -> SandboxResult<RemoteSandboxHandle> {
         let mut fields = self.create_from_template(&self.options.template_id).await?;
         let id = fields
@@ -2018,13 +2053,22 @@ impl RemoteBackend for E2bBackend {
         }
     }
 
+    async fn on_retained(&self, handle: &RemoteSandboxHandle) -> SandboxResult<()> {
+        // Mirrors Java `E2bSandbox#onRetained`: `stop()` already persisted the latest snapshot;
+        // prune templates outside the retention window without destroying the retained instance.
+        // Locked templates keep their id recorded for a later retained release or shutdown.
+        self.adopt_known_snapshots(handle);
+        if let Err(err) = self.prune_known_snapshots().await {
+            tracing::warn!("e2b: snapshot retention pass on retain failed: {err}");
+        }
+        Ok(())
+    }
+
     async fn on_shutdown(&self, handle: &RemoteSandboxHandle) -> SandboxResult<()> {
         // Mirrors Java `E2bSandbox#shutdown`: kill first (which unlocks the templates), then run
         // the retention pass. The ids restored from the state are adopted here so a resumed
         // process prunes the whole window, not only its own creations.
-        for id in self.snapshot_ids_for(handle) {
-            self.note_snapshot(&id);
-        }
+        self.adopt_known_snapshots(handle);
         if let Err(err) = self.prune_known_snapshots().await {
             tracing::warn!("e2b: snapshot retention pass on shutdown failed: {err}");
         }
@@ -3238,6 +3282,17 @@ mod tests {
             vec!["snap-1".to_string(), "snap-2".to_string()],
             "a failed delete stays recorded for a later attempt"
         );
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            KNOWN_SNAPSHOTS_EXTRA_KEY.to_string(),
+            serde_json::to_string(&["snap-1", "snap-2"]).unwrap(),
+        );
+        let handle = RemoteSandboxHandle::new("sbx-1", extra);
+        assert_eq!(
+            backend.snapshot_ids_for(&handle),
+            vec!["snap-1".to_string(), "snap-2".to_string()],
+            "an id whose delete failed must survive the removed-set filter"
+        );
     }
 
     /// Persisting a native snapshot records the id, then applies the window to it.
@@ -3351,6 +3406,120 @@ mod tests {
             vec!["snap-old".to_string(), "snap-new".to_string()],
             "the inherited id keeps its (oldest) position"
         );
+    }
+
+    /// Under `Retain` the post-stop hook prunes snapshots outside the window without killing
+    /// the retained sandbox (Java `E2bSandbox#onRetained` → `cleanupSnapshots`).
+    #[tokio::test]
+    async fn on_retained_prunes_snapshots_after_a_retained_stop() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let snapshot = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/sandboxes/sbx-1/snapshots");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body("{\"snapshotID\":\"snap-new\"}");
+            })
+            .await;
+        let prune = server
+            .mock_async(|when, then| {
+                when.method(DELETE).path("/templates/snap-old");
+                then.status(200).body("");
+            })
+            .await;
+        let keep = server
+            .mock_async(|when, then| {
+                when.method(DELETE).path("/templates/snap-new");
+                then.status(200).body("");
+            })
+            .await;
+        let kill = server
+            .mock_async(|when, then| {
+                when.method(DELETE).path("/sandboxes/sbx-1");
+                then.status(204).body("");
+            })
+            .await;
+        let backend = Arc::new(retention_backend(&server, Some(1)));
+        let client = crate::remote::RemoteSandboxClient::new(backend.clone());
+        let state = snapshot_state(&["snap-old"], "sbx-1").to_harness_state();
+
+        let mut sandbox = client.resume(&state).await.unwrap();
+        sandbox.stop().await.unwrap();
+        sandbox.on_retained().await.unwrap();
+
+        snapshot.assert_hits_async(1).await;
+        prune.assert_async().await;
+        assert_eq!(keep.hits_async().await, 0, "the newest snapshot survives");
+        assert_eq!(
+            kill.hits_async().await,
+            0,
+            "the retained sandbox itself must not be destroyed"
+        );
+        assert_eq!(
+            backend.known_snapshot_ids(),
+            vec!["snap-new".to_string()],
+            "pruning updates the record to the surviving window"
+        );
+        let persisted = crate::remote::RemoteSandboxStateData::from_harness_state(sandbox.state())
+            .expect("remote state");
+        let raw = persisted
+            .extra
+            .get(KNOWN_SNAPSHOTS_EXTRA_KEY)
+            .expect("known snapshot ids stay in the state");
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(raw).unwrap(),
+            vec!["snap-new".to_string()],
+            "a pruned id carried by the handle must not be resurrected into the state"
+        );
+    }
+
+    /// Explicit `delete` must run the same post-kill cleanup hook as `shutdown`, so the E2B
+    /// retention pass prunes the templates the state recorded.
+    #[tokio::test]
+    async fn delete_prunes_snapshots_carried_by_the_state() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let kill = server
+            .mock_async(|when, then| {
+                when.method(DELETE).path("/sandboxes/sbx-1");
+                then.status(204).body("");
+            })
+            .await;
+        let prune = server
+            .mock_async(|when, then| {
+                when.method(DELETE).path("/templates/snap-old");
+                then.status(200).body("");
+            })
+            .await;
+        let keep = server
+            .mock_async(|when, then| {
+                when.method(DELETE).path("/templates/snap-new");
+                then.status(200).body("");
+            })
+            .await;
+        let backend = Arc::new(retention_backend(&server, Some(1)));
+        let client = crate::remote::RemoteSandboxClient::new(backend.clone());
+        let state = snapshot_state(&["snap-old", "snap-new"], "sbx-1").to_harness_state();
+
+        let sandbox = client.resume(&state).await.unwrap();
+        client.delete(sandbox.as_ref()).await.unwrap();
+
+        kill.assert_async().await;
+        prune.assert_async().await;
+        assert_eq!(keep.hits_async().await, 0, "the newest snapshot survives");
+        assert_eq!(
+            backend.known_snapshot_ids(),
+            vec!["snap-new".to_string()],
+            "pruning updates the in-process record to the surviving window"
+        );
+    }
+
+    #[test]
+    fn e2b_client_supports_retention() {
+        let backend = E2bBackend::new(E2bSandboxClientOptions::default()).unwrap();
+        let client = crate::remote::RemoteSandboxClient::new(Arc::new(backend));
+        assert!(client.supports_retention());
     }
 
     /// A resumed process prunes the snapshots the state recorded, after the sandbox is killed

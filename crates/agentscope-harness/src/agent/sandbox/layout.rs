@@ -340,9 +340,10 @@ impl LayoutSpec {
 
     /// Converts the layout to a materialization-oriented [`WorkspaceSpec`].
     ///
-    /// `File` and `Dir` entries are flattened into `directories`/`files`; rich
-    /// entries (local copies, git repos, projections, bind mounts) are not
-    /// representable and are skipped (they are handled by the sandbox backend).
+    /// `File` and `Dir` entries are flattened into `directories`/`files`; bind
+    /// mounts (at any nesting depth) and the workspace projection are carried
+    /// over to the spec for the sandbox backend, while the remaining rich
+    /// entries (local copies, git repos) are skipped.
     pub fn to_workspace_spec(&self) -> WorkspaceSpec {
         let mut spec = WorkspaceSpec::new(self.root.clone());
         spec.environment = self.environment.clone().into_iter().collect();
@@ -376,12 +377,17 @@ fn flatten_entry(prefix: &str, entry: &WorkspaceEntry, spec: &mut WorkspaceSpec)
                 flatten_entry(&child_path, child, spec);
             }
         }
+        // Bind mounts nested under a directory are carried on the spec so the backend can
+        // exclude them from workspace archives.
+        WorkspaceEntry::BindMount(mount) => {
+            spec.bind_mounts
+                .insert(prefix.trim_matches('/').to_string(), mount.clone());
+        }
         // Non-materializable entries are handled by the sandbox backend at start time.
         WorkspaceEntry::LocalFile(_)
         | WorkspaceEntry::LocalDir(_)
         | WorkspaceEntry::GitRepo(_)
-        | WorkspaceEntry::WorkspaceProjection(_)
-        | WorkspaceEntry::BindMount(_) => {}
+        | WorkspaceEntry::WorkspaceProjection(_) => {}
     }
 }
 

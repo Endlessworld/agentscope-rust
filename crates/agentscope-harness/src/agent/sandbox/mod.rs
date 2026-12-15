@@ -58,6 +58,23 @@ pub use workspace_spec::{
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::Result;
 
+/// Policy applied when an acquired sandbox is released.
+///
+/// Mirrors Java `SandboxReleasePolicy`:
+/// - [`Delete`](SandboxReleasePolicy::Delete) (default) stops and destroys the backend
+///   resources, so the next call rebuilds the sandbox.
+/// - [`Retain`](SandboxReleasePolicy::Retain) stops but keeps the backend resources alive
+///   across calls; the next call resumes the same instance. Requires a client that reports
+///   [`SandboxClient::supports_retention`] and a stable isolation key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxReleasePolicy {
+    /// Stop and destroy the backend resources (default).
+    #[default]
+    Delete,
+    /// Stop but keep the backend resources alive for a later resume.
+    Retain,
+}
+
 /// An active sandbox with a fully isolated workspace.
 ///
 /// # Lifecycle
@@ -65,7 +82,8 @@ use agentscope_core::error::Result;
 /// 1. Acquire via `SandboxClient::create` (new) or `SandboxClient::resume` (existing)
 /// 2. Call `start()` — initializes or restores the workspace
 /// 3. Use `exec` for command execution, `persist_workspace`/`hydrate_workspace` for archive operations
-/// 4. Call `stop()` — persists the snapshot (does NOT destroy resources)
+/// 4. Call `stop()` — persists the snapshot (does NOT destroy resources); a no-op when the
+///    most recent `start()` failed
 /// 5. Call `shutdown()` — destroys backend resources (tmpdir, container)
 /// 6. Or use `close()` which calls stop + shutdown in sequence
 ///
@@ -78,10 +96,43 @@ pub trait Sandbox: Send + Sync + std::fmt::Debug {
     async fn start(&mut self) -> Result<()>;
 
     /// Persists the snapshot (does NOT destroy resources).
+    ///
+    /// Mirrors Java `AbstractBaseSandbox#stop`: when the most recent
+    /// [`start`](Sandbox::start) attempt failed (`is_start_failed()`), returns immediately
+    /// without persisting the snapshot or marking the workspace ready, so an uninitialized
+    /// workspace never overwrites an existing snapshot.
     async fn stop(&mut self) -> Result<()>;
+
+    /// Returns whether the most recent [`start`](Sandbox::start) attempt failed.
+    ///
+    /// Mirrors Java `AbstractBaseSandbox#isStartFailed()`: implementations that track startup
+    /// failures clear the flag when the next `start()` begins and set it when that attempt
+    /// fails, so [`stop`](Sandbox::stop) skips snapshot persistence (commit `9d2a1f6c7`).
+    /// Defaults to `false` for implementations without a failure state.
+    fn is_start_failed(&self) -> bool {
+        false
+    }
 
     /// Destroys backend resources (tmpdir, container).
     async fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Maintenance hook called after a `Retain` release stopped the sandbox while keeping its
+    /// backend resources alive (for example, pruning snapshots that are no longer referenced).
+    ///
+    /// Defaults to a no-op; implementations must not destroy the retained instance here.
+    async fn on_retained(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Cleans up the backend allocations made by a failed [`start`](Sandbox::start).
+    ///
+    /// Called for **every** release policy before the policy is applied. Implementations must
+    /// only destroy resources created by the failed start, never a pre-existing retained
+    /// instance. Defaults to a no-op — it must **not** default to [`shutdown`](Sandbox::shutdown),
+    /// which would destroy retained instances for backends that do not override it.
+    async fn cleanup_after_start_failure(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -128,6 +179,26 @@ pub trait SandboxClient: Send + Sync {
 
     /// Resumes a sandbox from previously serialized `SandboxState`.
     async fn resume(&self, state: &SandboxState) -> Result<Box<dyn Sandbox>>;
+
+    /// Whether this client supports [`SandboxReleasePolicy::Retain`].
+    ///
+    /// Defaults to `false`: a client that does not implement retention is rejected by
+    /// [`SandboxManager::acquire`](super::SandboxManager::acquire) when the policy is `Retain`.
+    fn supports_retention(&self) -> bool {
+        false
+    }
+
+    /// Resumes a sandbox from `state`, applying the current call's `options`.
+    ///
+    /// Mirrors Java `SandboxClient#resume(state, options)`; defaults to delegating to
+    /// [`resume`](SandboxClient::resume) so existing clients keep working unchanged.
+    async fn resume_with_options(
+        &self,
+        state: &SandboxState,
+        _options: Option<&SandboxClientOptions>,
+    ) -> Result<Box<dyn Sandbox>> {
+        self.resume(state).await
+    }
 
     /// Deletes a sandbox and its resources.
     async fn delete(&self, sandbox: &dyn Sandbox) -> Result<()>;

@@ -9,7 +9,7 @@ use super::guard::{SandboxExecutionGuard, SandboxGuard};
 use super::key::SandboxIsolationKey;
 use super::lease::SandboxLease;
 use super::state::SandboxStateStore;
-use super::{Sandbox, SandboxClient, SandboxSnapshotSpec};
+use super::{Sandbox, SandboxClient, SandboxReleasePolicy, SandboxSnapshotSpec};
 
 /// Result of acquiring a sandbox from `SandboxManager`.
 #[derive(Debug)]
@@ -23,8 +23,9 @@ pub struct SandboxAcquireResult {
     /// Guard lease (if configured).
     lease: SandboxLease,
 
-    /// Whether `release` keeps the backend alive (stop + persist, no shutdown).
-    reusable: bool,
+    /// Policy applied by `release`: destroy the backend (`Delete`) or stop it and keep the
+    /// resources alive (`Retain`).
+    release_policy: SandboxReleasePolicy,
 }
 
 impl SandboxAcquireResult {
@@ -34,7 +35,7 @@ impl SandboxAcquireResult {
             sandbox: Some(sandbox),
             self_managed: true,
             lease,
-            reusable: false,
+            release_policy: SandboxReleasePolicy::Delete,
         }
     }
 
@@ -44,7 +45,7 @@ impl SandboxAcquireResult {
             sandbox: Some(sandbox),
             self_managed: true,
             lease: SandboxLease::noop(),
-            reusable: false,
+            release_policy: SandboxReleasePolicy::Delete,
         }
     }
 
@@ -54,21 +55,41 @@ impl SandboxAcquireResult {
             sandbox: Some(sandbox),
             self_managed: false,
             lease: SandboxLease::noop(),
-            reusable: false,
+            release_policy: SandboxReleasePolicy::Delete,
         }
     }
 
-    /// Marks the sandbox as reusable (or not): a reusable sandbox is only stopped on
-    /// `release` — its backend resource (container / K8s claim) survives so the next call
-    /// resumes instead of rebuilding.
-    pub fn with_reuse(mut self, reusable: bool) -> Self {
-        self.reusable = reusable;
+    /// Sets the release policy carried by this result.
+    pub fn with_release_policy(mut self, policy: SandboxReleasePolicy) -> Self {
+        self.release_policy = policy;
         self
     }
 
-    /// Whether `release` keeps the backend resource alive.
+    /// Compatibility alias for [`with_release_policy`](Self::with_release_policy): a reusable
+    /// sandbox maps to [`SandboxReleasePolicy::Retain`].
+    pub fn with_reuse(mut self, reusable: bool) -> Self {
+        self.release_policy = if reusable {
+            SandboxReleasePolicy::Retain
+        } else {
+            SandboxReleasePolicy::Delete
+        };
+        self
+    }
+
+    /// The release policy applied when this result is released.
+    pub fn release_policy(&self) -> SandboxReleasePolicy {
+        self.release_policy
+    }
+
+    /// Whether `release` keeps the backend resource alive (derived from the release policy).
     pub fn is_reusable(&self) -> bool {
-        self.reusable
+        self.release_policy == SandboxReleasePolicy::Retain
+    }
+
+    /// Returns the sandbox mutably (used by the lifecycle hooks that need `&mut`).
+    pub fn sandbox_mut(&mut self) -> Option<&mut (dyn Sandbox + '_)> {
+        let sandbox = self.sandbox.as_mut()?;
+        Some(&mut **sandbox)
     }
 
     /// Returns the sandbox.
@@ -212,14 +233,25 @@ impl SandboxManager {
             ));
         }
 
+        let release_policy = sandbox_context.release_policy();
+        if release_policy == SandboxReleasePolicy::Retain && !self.client.supports_retention() {
+            return Err(agentscope_core::error::Error::Other(
+                "RETAIN is not supported by this sandbox client".to_string(),
+            ));
+        }
+
         // Priority 2: user-supplied state — guard does not apply
         if let Some(external_state) = sandbox_context.external_sandbox_state() {
             debug!(
                 "[sandbox] Priority 2: resuming from explicit state: {}",
                 external_state.session_id()
             );
-            let sandbox = self.client.resume(external_state).await?;
-            return Ok(SandboxAcquireResult::self_managed_no_guard(sandbox));
+            let sandbox = self
+                .client
+                .resume_with_options(external_state, sandbox_context.client_options())
+                .await?;
+            return Ok(SandboxAcquireResult::self_managed_no_guard(sandbox)
+                .with_release_policy(release_policy));
         }
 
         // Priority 3 / 4: harness-managed — apply guard when a scope key is present
@@ -228,6 +260,14 @@ impl SandboxManager {
             runtime_context,
             &self.agent_id,
         );
+
+        if release_policy == SandboxReleasePolicy::Retain && scope_key.is_none() {
+            return Err(agentscope_core::error::Error::Other(
+                "RETAIN requires a stable sandbox isolation key (userId/sessionId or \
+                 AGENT/GLOBAL scope)"
+                    .to_string(),
+            ));
+        }
 
         let mut lease = SandboxLease::noop();
         if let Some(key) = &scope_key {
@@ -244,8 +284,6 @@ impl SandboxManager {
             // mutual exclusion).
             lease = self.execution_guard.try_enter(guard_key).await?;
         }
-        let reusable = sandbox_context.reuse_on_release();
-
         // Try to load persisted state (Priority 3)
         if let Some(key) = &scope_key {
             match self.state_store.load(&key.to_string()).await {
@@ -255,12 +293,22 @@ impl SandboxManager {
                         key
                     );
                     // TODO: Update workspace spec if needed
-                    match self.client.resume(&state).await {
+                    match self
+                        .client
+                        .resume_with_options(&state, sandbox_context.client_options())
+                        .await
+                    {
                         Ok(sandbox) => {
                             return Ok(SandboxAcquireResult::self_managed(sandbox, lease)
-                                .with_reuse(reusable));
+                                .with_release_policy(release_policy));
                         }
                         Err(e) => {
+                            if release_policy == SandboxReleasePolicy::Retain {
+                                // The stored state may still name a live sandbox: never
+                                // overwrite it with a fresh instance on a resume failure.
+                                self.release_lease(&lease).await;
+                                return Err(e);
+                            }
                             warn!(
                                 "[sandbox] Failed to resume from persisted state, falling through to fresh create: {}",
                                 e
@@ -272,6 +320,12 @@ impl SandboxManager {
                     // No persisted state, continue to create
                 }
                 Err(e) => {
+                    if release_policy == SandboxReleasePolicy::Retain {
+                        // The stored state may still name a live sandbox; do not replace it
+                        // when the state store is unavailable.
+                        self.release_lease(&lease).await;
+                        return Err(e);
+                    }
                     warn!(
                         "[sandbox] Failed to load persisted state for scope {}, falling through to fresh create: {}",
                         key,
@@ -320,7 +374,7 @@ impl SandboxManager {
             }
         };
 
-        Ok(SandboxAcquireResult::self_managed(sandbox, lease).with_reuse(reusable))
+        Ok(SandboxAcquireResult::self_managed(sandbox, lease).with_release_policy(release_policy))
     }
 
     /// Releases a sandbox (stop + shutdown if self-managed) and closes its guard lease.
@@ -331,9 +385,10 @@ impl SandboxManager {
     /// `sandbox.stop()` + `sandbox.shutdown()` and skips user-managed sandboxes (the caller
     /// owns those and reuses them across acquire/release cycles).
     ///
-    /// The guard release is **awaited here and nowhere else**: dropping a `SandboxLease`
-    /// never releases (see [`SandboxLease`]), so a caller that skips this method leaves an
-    /// isolation key held until the backend's lease TTL expires.
+    /// The guard release is **awaited** here (or via [`release_lease_for`](Self::release_lease_for)
+    /// after a discarded failed start): dropping a `SandboxLease` never releases (see
+    /// [`SandboxLease`]), so a caller that skips these methods leaves an isolation key held
+    /// until the backend's lease TTL expires.
     pub async fn release(&self, result: SandboxAcquireResult) {
         let mut result = result;
         // User-managed sandboxes are owned by the caller; their lease is a no-op.
@@ -343,13 +398,24 @@ impl SandboxManager {
                     "[sandbox] Releasing self-managed sandbox: {}",
                     sandbox.state().session_id()
                 );
-                if result.is_reusable() {
-                    // Reusable (session-level) sandbox: persist the snapshot but keep the
+                if result.release_policy() == SandboxReleasePolicy::Retain {
+                    // Retained (session-level) sandbox: persist the snapshot but keep the
                     // backend resource. Tearing it down here is what makes a Kubernetes
                     // claim disappear every call (release -> delete claim -> resume 404 ->
                     // full rebuild). Explicit close / expiry removes it.
+                    let mut stopped = false;
                     if let Err(e) = sandbox.stop().await {
                         warn!("[sandbox] Failed to stop reusable sandbox: {}", e);
+                    } else {
+                        stopped = true;
+                    }
+                    if stopped {
+                        // Post-stop maintenance (e.g. snapshot pruning) only runs after a
+                        // successful persist: a failed persist must not prune snapshots still
+                        // referenced by the last archive.
+                        if let Err(e) = sandbox.on_retained().await {
+                            warn!("[sandbox] Retained sandbox maintenance failed: {}", e);
+                        }
                     }
                 } else if let Err(e) = sandbox.close().await {
                     // `close()` = stop (persist snapshot) + shutdown (destroy resources). A
@@ -363,6 +429,30 @@ impl SandboxManager {
             }
         }
 
+        self.release_lease(result.lease()).await;
+    }
+
+    /// Cleans up the backend allocations made by a failed start without applying the release
+    /// policy.
+    ///
+    /// Called for **every** policy before the policy is applied: the backend distinguishes
+    /// resources created by this start from a pre-existing retained instance, so an instance
+    /// that existed before the failed start is never destroyed. Mirrors Java
+    /// `SandboxManager#discard`; errors propagate so the caller can report them alongside the
+    /// original start error (without replacing it).
+    pub async fn discard(&self, result: &mut SandboxAcquireResult) -> Result<()> {
+        if !result.is_self_managed() {
+            return Ok(());
+        }
+        match result.sandbox_mut() {
+            Some(sandbox) => sandbox.cleanup_after_start_failure().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Releases the guard lease held by `result` without applying the release policy to the
+    /// sandbox (used after a failed start whose result is retained or already discarded).
+    pub async fn release_lease_for(&self, result: &SandboxAcquireResult) {
         self.release_lease(result.lease()).await;
     }
 
@@ -450,7 +540,7 @@ impl SandboxManager {
 
 #[cfg(test)]
 mod tests {
-    use super::super::state::{InMemorySandboxStateStore, SandboxState};
+    use super::super::state::{InMemorySandboxStateStore, SandboxState, SandboxStateStore};
     use super::super::{ExecResult, SandboxClientOptions, SandboxSnapshotSpec, WorkspaceSpec};
     use super::*;
     use std::sync::Arc;
@@ -804,15 +894,29 @@ mod tests {
         }
     }
 
-    /// A client that records how many sandboxes it was asked to create.
+    /// A client that records how many sandboxes it was asked to create or resume.
     #[derive(Debug, Clone, Default)]
     struct CountingSandboxClient {
         creates: Arc<AtomicUsize>,
+        resumes: Arc<AtomicUsize>,
+        retains: bool,
+        fail_resume: bool,
     }
 
     impl CountingSandboxClient {
         fn creates(&self) -> usize {
             self.creates.load(Ordering::SeqCst)
+        }
+
+        fn resumes(&self) -> usize {
+            self.resumes.load(Ordering::SeqCst)
+        }
+
+        fn retention_capable() -> Self {
+            Self {
+                retains: true,
+                ..Self::default()
+            }
         }
     }
 
@@ -829,7 +933,17 @@ mod tests {
         }
 
         async fn resume(&self, _state: &SandboxState) -> Result<Box<dyn Sandbox>> {
+            self.resumes.fetch_add(1, Ordering::SeqCst);
+            if self.fail_resume {
+                return Err(agentscope_core::error::Error::Other(
+                    "resume failed".to_string(),
+                ));
+            }
             Ok(Box::new(MockSandbox::new()))
+        }
+
+        fn supports_retention(&self) -> bool {
+            self.retains
         }
 
         async fn delete(&self, _sandbox: &dyn Sandbox) -> Result<()> {
@@ -901,6 +1015,8 @@ mod tests {
     struct CloseCounters {
         stops: AtomicUsize,
         shutdowns: AtomicUsize,
+        retained: AtomicUsize,
+        events: std::sync::Mutex<Vec<&'static str>>,
     }
 
     /// A self-managed sandbox whose teardown is observable.
@@ -918,11 +1034,26 @@ mod tests {
 
         async fn stop(&mut self) -> Result<()> {
             self.counters.stops.fetch_add(1, Ordering::SeqCst);
+            self.counters
+                .events
+                .lock()
+                .expect("close events")
+                .push("stop");
             Ok(())
         }
 
         async fn shutdown(&mut self) -> Result<()> {
             self.counters.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn on_retained(&mut self) -> Result<()> {
+            self.counters.retained.fetch_add(1, Ordering::SeqCst);
+            self.counters
+                .events
+                .lock()
+                .expect("close events")
+                .push("on_retained");
             Ok(())
         }
 
@@ -1040,7 +1171,7 @@ mod tests {
     #[tokio::test]
     async fn a_reusable_context_marks_the_acquire_result() {
         let manager = SandboxManager::new(
-            Arc::new(MockSandboxClient),
+            Arc::new(CountingSandboxClient::retention_capable()),
             Arc::new(InMemorySandboxStateStore::new()),
             "test-agent",
         );
@@ -1241,6 +1372,136 @@ mod tests {
             counters.shutdowns.load(Ordering::SeqCst),
             1,
             "a failed close() must still be followed by shutdown()"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    //  Retention contract (SandboxReleasePolicy::Retain)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn retain_rejects_a_client_without_retention_support() {
+        let client = CountingSandboxClient::default();
+        let observed = client.clone();
+        let manager = SandboxManager::new(
+            Arc::new(client),
+            Arc::new(InMemorySandboxStateStore::new()),
+            "test-agent",
+        );
+        let context = SandboxContext::builder()
+            .isolation_scope(IsolationScope::Agent)
+            .release_policy(SandboxReleasePolicy::Retain)
+            .build();
+
+        let error = manager.acquire(&context, None).await.unwrap_err();
+        assert!(
+            format!("{error}").contains("RETAIN is not supported"),
+            "{error}"
+        );
+        assert_eq!(
+            observed.creates(),
+            0,
+            "an unsupported Retain policy must be rejected before any creation"
+        );
+        assert_eq!(observed.resumes(), 0);
+    }
+
+    #[tokio::test]
+    async fn retain_requires_a_scope_key() {
+        let client = CountingSandboxClient::retention_capable();
+        let observed = client.clone();
+        let manager = SandboxManager::new(
+            Arc::new(client),
+            Arc::new(InMemorySandboxStateStore::new()),
+            "test-agent",
+        );
+        // No isolation scope and no runtime identifiers: no stable isolation key.
+        let context = SandboxContext::builder()
+            .release_policy(SandboxReleasePolicy::Retain)
+            .build();
+
+        let error = manager.acquire(&context, None).await.unwrap_err();
+        assert!(format!("{error}").contains("isolation key"), "{error}");
+        assert_eq!(
+            observed.creates(),
+            0,
+            "Retain without a stable isolation key must not create a sandbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn retain_propagates_a_resume_failure_instead_of_recreating() {
+        let guard = RecordingGuard::default();
+        let observed_guard = guard.clone();
+        let store = Arc::new(InMemorySandboxStateStore::new());
+        let key = SandboxIsolationKey::new("agent", "test-agent");
+        store
+            .save(&key.to_string(), &closing_state())
+            .await
+            .unwrap();
+        let client = CountingSandboxClient {
+            fail_resume: true,
+            ..CountingSandboxClient::retention_capable()
+        };
+        let observed_client = client.clone();
+        let manager = SandboxManager::with_guard(Arc::new(client), store, "test-agent", guard);
+        let context = SandboxContext::builder()
+            .isolation_scope(IsolationScope::Agent)
+            .release_policy(SandboxReleasePolicy::Retain)
+            .build();
+
+        let error = manager.acquire(&context, None).await.unwrap_err();
+        assert!(
+            format!("{error}").contains("resume failed"),
+            "the resume failure must reach the caller: {error}"
+        );
+        assert_eq!(observed_client.resumes(), 1);
+        assert_eq!(
+            observed_client.creates(),
+            0,
+            "RETAIN must not replace a possibly live instance with a fresh create"
+        );
+        assert!(
+            !observed_guard.is_held(&key),
+            "a failed retained resume must release the guard lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_calls_on_retained_after_stop_under_retain() {
+        let counters = Arc::new(CloseCounters::default());
+        let manager = SandboxManager::new(
+            Arc::new(MockSandboxClient),
+            Arc::new(InMemorySandboxStateStore::new()),
+            "test-agent",
+        );
+        let result = SandboxAcquireResult::self_managed_no_guard(Box::new(ClosingSandbox {
+            state: closing_state(),
+            counters: Arc::clone(&counters),
+        }))
+        .with_release_policy(SandboxReleasePolicy::Retain);
+
+        manager.release(result).await;
+
+        assert_eq!(
+            counters.stops.load(Ordering::SeqCst),
+            1,
+            "a retained sandbox is still stopped to persist its snapshot"
+        );
+        assert_eq!(
+            counters.retained.load(Ordering::SeqCst),
+            1,
+            "on_retained runs after a successful stop"
+        );
+        assert_eq!(
+            counters.shutdowns.load(Ordering::SeqCst),
+            0,
+            "release must not destroy a retained sandbox"
+        );
+        assert_eq!(
+            *counters.events.lock().expect("close events"),
+            vec!["stop", "on_retained"],
+            "on_retained must run after stop"
         );
     }
 }

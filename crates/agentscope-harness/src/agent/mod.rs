@@ -84,8 +84,8 @@ pub use sandbox::{
     DefaultWorkspaceSpecApplier, DockerSandbox, DockerSandboxClient, ExecResult,
     InMemorySandboxStateStore, LocalSandboxState, Sandbox, SandboxClient, SandboxClientOptions,
     SandboxContext, SandboxError, SandboxExecutionGuard, SandboxIsolationKey, SandboxLease,
-    SandboxManager, SandboxSnapshotSpec, SandboxState, SandboxStateStore, VolumeMount,
-    WorkspaceSpec, WorkspaceSpecApplier,
+    SandboxManager, SandboxReleasePolicy, SandboxSnapshotSpec, SandboxState, SandboxStateStore,
+    VolumeMount, WorkspaceSpec, WorkspaceSpecApplier,
 };
 pub use session::{WorkspaceJournalStorage, WorkspaceThreadJournalStore};
 pub use shutdown::{

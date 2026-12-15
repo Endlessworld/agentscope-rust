@@ -8,6 +8,7 @@ use agentscope_core::error::{Error, Result};
 use sha2::Digest;
 
 use super::layout::{BindMountEntry, LayoutSpec, WorkspaceEntry};
+use super::workspace_spec::WorkspaceSpec;
 
 /// Helpers for [`BindMountEntry`] handling.
 pub struct WorkspaceMountSupport;
@@ -38,6 +39,16 @@ impl WorkspaceMountSupport {
     /// `tar` CLI `--exclude` arguments (`./relative`) for each bind mount path.
     pub fn tar_exclude_args_for_bind_mounts(spec: &LayoutSpec) -> Vec<String> {
         Self::bind_mount_relative_paths(spec)
+            .into_iter()
+            .filter(|rel| !rel.is_empty())
+            .map(|rel| format!("--exclude=./{}", rel.replace('\\', "/")))
+            .collect()
+    }
+
+    /// `tar` CLI `--exclude` arguments (`./relative`) for the bind mounts carried on a
+    /// [`WorkspaceSpec`] (the backend-facing subset of a [`LayoutSpec`]).
+    pub fn tar_exclude_args_for_workspace_spec(spec: &WorkspaceSpec) -> Vec<String> {
+        spec.bind_mount_relative_paths()
             .into_iter()
             .filter(|rel| !rel.is_empty())
             .map(|rel| format!("--exclude=./{}", rel.replace('\\', "/")))
@@ -450,6 +461,26 @@ mod tests {
         let spec = LayoutSpec::new().entry("README.md", FileEntry::new("hi"));
         assert!(!WorkspaceMountSupport::has_bind_mounts(&spec));
         assert!(WorkspaceMountSupport::bind_mount_relative_paths(&spec).is_empty());
+    }
+
+    #[test]
+    fn workspace_spec_bind_mounts_yield_tar_exclude_args() {
+        assert!(WorkspaceSpec::default().bind_mounts.is_empty());
+        assert!(WorkspaceMountSupport::tar_exclude_args_for_workspace_spec(
+            &WorkspaceSpec::default()
+        )
+        .is_empty());
+        let spec = WorkspaceSpec::new("/workspace")
+            .with_bind_mount("data", "/host/data")
+            .with_bind_mounts([("nested/cache", "/host/cache")]);
+        assert_eq!(
+            spec.bind_mount_relative_paths(),
+            vec!["data".to_string(), "nested/cache".to_string()]
+        );
+        assert_eq!(
+            WorkspaceMountSupport::tar_exclude_args_for_workspace_spec(&spec),
+            vec!["--exclude=./data", "--exclude=./nested/cache"]
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{SandboxErrorCode, SandboxExtensionError, SandboxResult};
 use crate::http::join_url;
 use crate::remote::RemoteExecOutput;
+use crate::retry::RetryPolicy;
 
 /// Runtime file-API endpoint for uploads
 pub const FILE_API_UPLOAD_PATH: &str = "upload";
@@ -37,6 +38,8 @@ pub const FILE_API_EXISTS_PREFIX: &str = "exists";
 pub const FILE_API_TMP_DIR_REL: &str = ".agentscope-tmp";
 /// Maximum body length echoed back in a file-API error message.
 pub const FILE_API_ERROR_BODY_LIMIT: usize = 256;
+/// Attempts for a read-only file-API GET (mirrors Java `DEFAULT_BYTE_MAX_ATTEMPTS`).
+pub const FILE_API_GET_MAX_ATTEMPTS: u32 = 3;
 
 /// A directory/file entry returned by the sandbox file-API list endpoint.
 ///
@@ -321,6 +324,7 @@ pub struct KubernetesFileApi {
     transport: Arc<dyn FileApiTransport>,
     exec: Option<Arc<dyn ExecTransport>>,
     headers: Vec<(String, String)>,
+    retry: RetryPolicy,
 }
 
 impl KubernetesFileApi {
@@ -331,7 +335,15 @@ impl KubernetesFileApi {
             transport,
             exec: None,
             headers: Vec::new(),
+            retry: RetryPolicy::kubernetes(FILE_API_GET_MAX_ATTEMPTS),
         }
+    }
+
+    /// Replaces the GET retry policy used by [`read`](Self::read), [`list`](Self::list)
+    /// and [`exists`](Self::exists).
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Attaches default headers (e.g. router `X-Sandbox-*` headers).
@@ -358,6 +370,35 @@ impl KubernetesFileApi {
 
     fn url(&self, path: &str) -> String {
         join_url(&self.base_url, path)
+    }
+
+    /// Performs a read-only GET with bounded retries on transient failures.
+    ///
+    /// Mirrors Java #4610: only GETs are retried (uploads stay single-attempt). A
+    /// retryable HTTP status or transport error (e.g. an Envoy keep-alive reset) is
+    /// retried up to the policy's attempt budget with linear backoff.
+    async fn get_with_retry(
+        &self,
+        url: String,
+        failure: impl Fn(u16) -> SandboxExtensionError,
+    ) -> SandboxResult<FileApiResponse> {
+        let attempts = self.retry.max_attempts.max(1);
+        for attempt in 0..attempts {
+            let error = match self.transport.get(url.clone(), self.headers.clone()).await {
+                Ok(response) if response.is_success() => return Ok(response),
+                Ok(response) => failure(response.status),
+                Err(error) => error,
+            };
+            let retryable = self.retry.is_retryable(&error)
+                || matches!(error, SandboxExtensionError::Transport(_));
+            if attempt + 1 >= attempts || !retryable {
+                return Err(error);
+            }
+            tokio::time::sleep(self.retry.backoff(attempt)).await;
+        }
+        Err(SandboxExtensionError::Transport(
+            "file API GET retry exhausted".to_string(),
+        ))
     }
 
     /// Uploads `content` to `path` (relative to the file-API base dir).
@@ -398,26 +439,22 @@ impl KubernetesFileApi {
             "{FILE_API_DOWNLOAD_PREFIX}/{}",
             percent_encode(&safe)
         ));
-        let response = self.transport.get(url, self.headers.clone()).await?;
-        if !response.is_success() {
-            return Err(SandboxExtensionError::http(
-                response.status,
-                format!("download failed for path: {path}"),
-            ));
-        }
+        let response = self
+            .get_with_retry(url, |status| {
+                SandboxExtensionError::http(status, format!("download failed for path: {path}"))
+            })
+            .await?;
         Ok(response.body)
     }
 
     /// Lists the directory at `path`.
     pub async fn list(&self, path: &str) -> SandboxResult<Vec<FileEntry>> {
         let url = self.url(&format!("{FILE_API_LIST_PREFIX}/{}", percent_encode(path)));
-        let response = self.transport.get(url, self.headers.clone()).await?;
-        if !response.is_success() {
-            return Err(SandboxExtensionError::http(
-                response.status,
-                format!("list failed for path: {path}"),
-            ));
-        }
+        let response = self
+            .get_with_retry(url, |status| {
+                SandboxExtensionError::http(status, format!("list failed for path: {path}"))
+            })
+            .await?;
         parse_file_entries(&response.body_text())
     }
 
@@ -427,13 +464,11 @@ impl KubernetesFileApi {
             "{FILE_API_EXISTS_PREFIX}/{}",
             percent_encode(path)
         ));
-        let response = self.transport.get(url, self.headers.clone()).await?;
-        if !response.is_success() {
-            return Err(SandboxExtensionError::http(
-                response.status,
-                format!("exists check failed for path: {path}"),
-            ));
-        }
+        let response = self
+            .get_with_retry(url, |status| {
+                SandboxExtensionError::http(status, format!("exists check failed for path: {path}"))
+            })
+            .await?;
         parse_exists_result(&response.body_text())
     }
 
@@ -912,6 +947,136 @@ mod tests {
         let err = api.list("workspace").await.unwrap_err();
         assert_eq!(err.status(), Some(500));
         assert!(api.write_text("a", "b").await.is_err());
+    }
+
+    /// Scripted GET transport replaying a status sequence (`0` models a transport error).
+    #[derive(Debug)]
+    struct ScriptedTransport {
+        statuses: Mutex<Vec<u16>>,
+        gets: std::sync::atomic::AtomicUsize,
+        posts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedTransport {
+        fn new(statuses: Vec<u16>) -> Self {
+            Self {
+                statuses: Mutex::new(statuses),
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                posts: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn gets(&self) -> usize {
+            self.gets.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn posts(&self) -> usize {
+            self.posts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl FileApiTransport for ScriptedTransport {
+        async fn get(
+            &self,
+            _url: String,
+            _headers: Vec<(String, String)>,
+        ) -> SandboxResult<FileApiResponse> {
+            let hit = self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let statuses = self.statuses.lock().unwrap();
+            let status = statuses
+                .get(hit)
+                .copied()
+                .or_else(|| statuses.last().copied())
+                .unwrap_or(200);
+            if status == 0 {
+                return Err(SandboxExtensionError::Transport(
+                    "connection reset".to_string(),
+                ));
+            }
+            let body = if status == 200 {
+                br#"{"exists":true}"#.to_vec()
+            } else {
+                b"gateway failure".to_vec()
+            };
+            Ok(FileApiResponse { status, body })
+        }
+
+        async fn post_bytes(
+            &self,
+            _url: String,
+            _content_type: String,
+            _body: Vec<u8>,
+            _headers: Vec<(String, String)>,
+        ) -> SandboxResult<FileApiResponse> {
+            self.posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(FileApiResponse {
+                status: 500,
+                body: b"upload failed".to_vec(),
+            })
+        }
+    }
+
+    fn fast_retry_api(transport: Arc<ScriptedTransport>) -> KubernetesFileApi {
+        KubernetesFileApi::new("http://127.0.0.1:8888", transport).with_retry(RetryPolicy {
+            max_attempts: 3,
+            retryable_statuses: vec![429, 500, 502, 503, 504],
+            base_backoff_ms: 0,
+        })
+    }
+
+    #[tokio::test]
+    async fn download_retries_transient_gateway_failures() {
+        let transport = Arc::new(ScriptedTransport::new(vec![502, 503, 200]));
+        let body = fast_retry_api(transport.clone())
+            .read("workspace/file.txt")
+            .await
+            .unwrap();
+        assert_eq!(body, br#"{"exists":true}"#);
+        assert_eq!(transport.gets(), 3);
+    }
+
+    #[tokio::test]
+    async fn download_gives_up_after_three_attempts() {
+        let transport = Arc::new(ScriptedTransport::new(vec![500]));
+        let err = fast_retry_api(transport.clone())
+            .read("workspace/file.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(transport.gets(), 3);
+    }
+
+    #[tokio::test]
+    async fn get_retries_a_transport_error_too() {
+        let transport = Arc::new(ScriptedTransport::new(vec![0, 200]));
+        fast_retry_api(transport.clone())
+            .exists("workspace/file.txt")
+            .await
+            .unwrap();
+        assert_eq!(transport.gets(), 2);
+    }
+
+    #[tokio::test]
+    async fn not_found_is_not_retried() {
+        let transport = Arc::new(ScriptedTransport::new(vec![404, 200]));
+        let err = fast_retry_api(transport.clone())
+            .list("workspace")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(transport.gets(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_is_not_retried() {
+        let transport = Arc::new(ScriptedTransport::new(vec![200]));
+        let err = fast_retry_api(transport.clone())
+            .write_text("a.txt", "payload")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(transport.posts(), 1);
     }
 
     #[tokio::test]

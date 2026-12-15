@@ -29,8 +29,8 @@ use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::{Error, Result};
 use agentscope_harness::agent::sandbox::{
     LayoutSpec, NoopSnapshotSpec, ProjectionPayload, Sandbox, SandboxClient, SandboxClientOptions,
-    SandboxContext, SandboxGuard, SandboxSnapshotSpec, SandboxState, WorkspaceProjectionApplier,
-    WorkspaceProjectionEntry, WorkspaceSpec,
+    SandboxContext, SandboxGuard, SandboxReleasePolicy, SandboxSnapshotSpec, SandboxState,
+    WorkspaceProjectionApplier, WorkspaceProjectionEntry, WorkspaceSpec,
 };
 use agentscope_harness::agent::IsolationScope;
 use agentscope_harness::filesystem::{
@@ -146,6 +146,12 @@ pub trait SandboxFilesystemSpec: Debug + Send + Sync {
 
     /// Returns the configured isolation scope, if any.
     fn isolation_scope(&self) -> Option<IsolationScope>;
+
+    /// Per-call release policy for SDK-managed sandboxes (Java
+    /// `SandboxFilesystemSpec#getReleasePolicy`; default `Delete`).
+    fn release_policy(&self) -> SandboxReleasePolicy {
+        SandboxReleasePolicy::Delete
+    }
 
     /// Returns the execution guard applied to sandbox executions, if any.
     ///
@@ -268,7 +274,8 @@ pub trait SandboxFilesystemSpec: Debug + Send + Sync {
         let mut builder = SandboxContext::builder()
             .client(client)
             .workspace_spec(self.effective_workspace_spec())
-            .snapshot_spec(self.effective_snapshot_spec());
+            .snapshot_spec(self.effective_snapshot_spec())
+            .release_policy(self.release_policy());
         if let Some(scope) = self.isolation_scope() {
             builder = builder.isolation_scope(scope);
         }
@@ -945,6 +952,8 @@ struct SpecCommon {
     workspace_projection_enabled: bool,
     /// Roots projected from the host workspace (Java `workspaceProjectionRoots`).
     workspace_projection_roots: Vec<String>,
+    /// Per-call release policy for SDK-managed sandboxes (Java `releasePolicy`).
+    release_policy: SandboxReleasePolicy,
 }
 
 impl Default for SpecCommon {
@@ -956,6 +965,7 @@ impl Default for SpecCommon {
             execution_guard: None,
             workspace_projection_enabled: true,
             workspace_projection_roots: default_workspace_projection_roots(),
+            release_policy: SandboxReleasePolicy::Delete,
         }
     }
 }
@@ -1061,6 +1071,15 @@ macro_rules! platform_spec {
                 self
             }
 
+            /// Sets the per-call release policy (Java `SandboxFilesystemSpec#releasePolicy`).
+            ///
+            /// `Retain` requires a retention-capable backend and a stable isolation key; callers
+            /// must serialize writes to that key.
+            pub fn with_release_policy(mut self, policy: SandboxReleasePolicy) -> Self {
+                self.common.release_policy = policy;
+                self
+            }
+
             /// Returns the workspace root reported by the platform options.
             pub fn workspace_root(&self) -> String {
                 $root_of(&self.options)
@@ -1101,6 +1120,10 @@ macro_rules! platform_spec {
 
             fn isolation_scope(&self) -> Option<IsolationScope> {
                 self.common.isolation_scope
+            }
+
+            fn release_policy(&self) -> SandboxReleasePolicy {
+                self.common.release_policy
             }
 
             fn execution_guard(&self) -> Option<Arc<dyn SandboxGuard>> {
@@ -1515,6 +1538,24 @@ mod tests {
         assert!(context.client().is_some());
         assert_eq!(context.isolation_scope(), Some(&IsolationScope::Agent));
         assert!(context.workspace_spec().is_some());
+    }
+
+    #[test]
+    fn build_context_passes_the_release_policy() {
+        let default_spec = KubernetesFilesystemSpec::new(KubernetesSandboxClientOptions::default());
+        assert_eq!(default_spec.release_policy(), SandboxReleasePolicy::Delete);
+        assert_eq!(
+            default_spec.build_context().unwrap().release_policy(),
+            SandboxReleasePolicy::Delete
+        );
+
+        let retained = KubernetesFilesystemSpec::new(KubernetesSandboxClientOptions::default())
+            .with_release_policy(SandboxReleasePolicy::Retain)
+            .with_isolation_scope(IsolationScope::Agent);
+        assert_eq!(retained.release_policy(), SandboxReleasePolicy::Retain);
+        let context = retained.build_context().unwrap();
+        assert_eq!(context.release_policy(), SandboxReleasePolicy::Retain);
+        assert!(context.reuse_on_release());
     }
 
     #[test]

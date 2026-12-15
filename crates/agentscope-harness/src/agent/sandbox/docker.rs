@@ -32,6 +32,11 @@ const PROBE_TIMEOUT_SECONDS: u64 = 10;
 const DEFAULT_EXEC_TIMEOUT_SECONDS: u64 = 120;
 /// Keeps the container alive; traps SIGTERM so `docker stop` is prompt (Java parity).
 const KEEP_ALIVE_COMMAND: &str = "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done";
+/// Fixed container-side wrapper for `exec`: stages the stdin script in a temp file, verifies
+/// its byte count, runs it, then removes it (mirrors Java `EXEC_WRAPPER`, #2148).
+const EXEC_WRAPPER: &str = "tmp=/tmp/agentscope-exec.$$; trap 'rm -f $tmp' EXIT; cat > $tmp; \
+     bytes=$(wc -c < $tmp); if [ \"$bytes\" -ne \"$1\" ]; then exit 125; fi; \
+     sh $tmp";
 
 /// Factory for Docker-backed sandboxes.
 #[derive(Debug, Default, Clone, Copy)]
@@ -128,6 +133,12 @@ impl SandboxClient for DockerSandboxClient {
         Ok(())
     }
 
+    fn supports_retention(&self) -> bool {
+        // Docker containers can be kept alive between calls (Java
+        // `DockerSandboxClient#supportsRetention`).
+        true
+    }
+
     fn serialize_state(&self, state: &SandboxState) -> Result<String> {
         serde_json::to_string(state).map_err(Error::from)
     }
@@ -142,9 +153,17 @@ impl SandboxClient for DockerSandboxClient {
 pub struct DockerSandbox {
     state: SandboxState,
     running: AtomicBool,
+    /// Whether the most recent `start()` attempt failed (Java `AbstractBaseSandbox#startFailed`).
+    /// While set, `stop()` is a no-op so an uninitialized workspace cannot overwrite an existing
+    /// snapshot.
+    start_failed: AtomicBool,
     /// Workspace snapshot bound at create time (Java re-injects it from the builder on
     /// resume; the Rust `resume(state)` path has no spec, so it stays `None`).
     snapshot: Option<Arc<dyn SandboxSnapshot>>,
+    /// Container id confirmed to have been created by *this* start attempt (Java
+    /// `containerCreatedDuringStart`). Only this container may be removed by
+    /// [`Sandbox::cleanup_after_start_failure`]; a pre-existing retained container is kept.
+    container_created_during_start: Option<String>,
 }
 
 impl DockerSandbox {
@@ -152,7 +171,9 @@ impl DockerSandbox {
         Self {
             state,
             running: AtomicBool::new(false),
+            start_failed: AtomicBool::new(false),
             snapshot: None,
+            container_created_during_start: None,
         }
     }
 
@@ -397,9 +418,13 @@ impl DockerSandbox {
             )));
         }
 
-        let docker_state = self.docker_mut();
-        docker_state.container_id = Some(stdout.clone());
-        docker_state.container_name = Some(container_name);
+        {
+            let docker_state = self.docker_mut();
+            docker_state.container_id = Some(stdout.clone());
+            docker_state.container_name = Some(container_name);
+        }
+        // Only a container this start created may be removed after a failed start.
+        self.container_created_during_start = Some(stdout.clone());
         debug!("[sandbox-docker] Container started: id={stdout}");
         Ok(())
     }
@@ -464,11 +489,9 @@ impl DockerSandbox {
             }
         }
     }
-}
 
-#[async_trait::async_trait]
-impl Sandbox for DockerSandbox {
-    async fn start(&mut self) -> Result<()> {
+    /// Runs the start sequence: backend preparation followed by the workspace-start branches.
+    async fn start_workspace(&mut self) -> Result<()> {
         self.ensure_container_running().await?;
         let spec = self.docker().workspace_spec.clone().unwrap_or_default();
 
@@ -500,7 +523,34 @@ impl Sandbox for DockerSandbox {
         Ok(())
     }
 
+    /// Records a `start()` outcome (Java `AbstractBaseSandbox#start`): a failed attempt flags
+    /// the startup, clears `running`, and returns the original error unwrapped; `stop()` then
+    /// skips snapshot persistence so an uninitialized workspace cannot overwrite an existing
+    /// snapshot.
+    fn record_start_outcome(&mut self, outcome: Result<()>) -> Result<()> {
+        if outcome.is_err() {
+            self.start_failed.store(true, Ordering::SeqCst);
+            self.running.store(false, Ordering::SeqCst);
+        }
+        outcome
+    }
+}
+
+#[async_trait::async_trait]
+impl Sandbox for DockerSandbox {
+    async fn start(&mut self) -> Result<()> {
+        self.start_failed.store(false, Ordering::SeqCst);
+        self.container_created_during_start = None;
+        let outcome = self.start_workspace().await;
+        self.record_start_outcome(outcome)
+    }
+
     async fn stop(&mut self) -> Result<()> {
+        // Java `AbstractBaseSandbox#stop`: a failed `start()` leaves the workspace uninitialized;
+        // skip persist/readiness updates so the existing snapshot is not overwritten.
+        if self.start_failed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let snapshot = self.snapshot.clone();
         if let Some(snapshot) = snapshot {
             // Noop snapshots report persistence disabled; skip the expensive archive step.
@@ -576,6 +626,42 @@ impl Sandbox for DockerSandbox {
         &self.state
     }
 
+    fn is_start_failed(&self) -> bool {
+        self.start_failed.load(Ordering::SeqCst)
+    }
+
+    async fn cleanup_after_start_failure(&mut self) -> Result<()> {
+        // Destroy only the container confirmed to have been created by this start; a pre-existing
+        // retained container stays untouched (Java `DockerSandbox#cleanupAfterStartFailure`).
+        let created = match self.container_created_during_start.clone() {
+            Some(id) => id,
+            None => return Ok(()),
+        };
+        if !self.docker().container_owned {
+            return Ok(());
+        }
+        let stop_arg = format!("--time={CONTAINER_STOP_TIMEOUT_SECONDS}");
+        if let Err(e) = run_docker_cli(
+            CONTAINER_STOP_TIMEOUT_SECONDS * 2,
+            &["stop", &stop_arg, &created],
+        )
+        .await
+        {
+            warn!("[sandbox-docker] Failed to stop container {created}: {e}");
+        }
+        run_docker_cli(30, &["rm", "--force", &created]).await?;
+        self.container_created_during_start = None;
+        self.running.store(false, Ordering::SeqCst);
+        if self.docker().container_id.as_deref() == Some(created.as_str()) {
+            let docker_state = self.docker_mut();
+            docker_state.container_id = None;
+            docker_state.container_name = None;
+            docker_state.workspace_root_ready = false;
+            docker_state.workspace_projection_hash = None;
+        }
+        Ok(())
+    }
+
     async fn exec(
         &self,
         _runtime_context: Option<&RuntimeContext>,
@@ -585,9 +671,12 @@ impl Sandbox for DockerSandbox {
         let container_id = self.container_id()?;
         let root = self.docker().workspace_root.clone();
         let timeout = timeout_seconds.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECONDS);
+        let script = command.as_bytes();
         let mut cli = docker_command();
-        cli.args(["exec", "-w", &root, &container_id, "sh", "-c", command]);
-        let outcome = run_command(cli, timeout, OUTPUT_TRUNCATE_BYTES).await?;
+        cli.args(exec_command_args(&container_id, &root, script.len()));
+        let outcome =
+            run_command_with_stdin(cli, timeout, OUTPUT_TRUNCATE_BYTES, Some(script.to_vec()))
+                .await?;
         Ok(ExecResult {
             stdout: String::from_utf8_lossy(&outcome.stdout).into_owned(),
             stderr: outcome.stderr,
@@ -736,6 +825,25 @@ fn build_docker_run_command(state: &DockerSandboxState, container_name: &str) ->
     args
 }
 
+/// Builds the fixed `docker exec` argv that streams the script over stdin.
+///
+/// The user script never enters the host argv (Windows quoting and command-line length
+/// limits); the wrapper verifies the byte count before running it (#2148).
+fn exec_command_args(container_id: &str, workspace_root: &str, script_bytes: usize) -> Vec<String> {
+    vec![
+        "exec".to_string(),
+        "-i".to_string(),
+        "-w".to_string(),
+        workspace_root.to_string(),
+        container_id.to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        EXEC_WRAPPER.to_string(),
+        "sh".to_string(),
+        script_bytes.to_string(),
+    ]
+}
+
 /// Creates a `docker` CLI command with piped output and no inherited stdin.
 fn docker_command() -> tokio::process::Command {
     let mut command = tokio::process::Command::new("docker");
@@ -782,14 +890,29 @@ where
 /// Runs a `docker` CLI command, draining both pipes concurrently and killing the process
 /// tree on timeout (an orphaned child would otherwise hold the pipes open forever).
 async fn run_command(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout_seconds: u64,
     cap: usize,
 ) -> Result<CliOutcome> {
+    run_command_with_stdin(command, timeout_seconds, cap, None).await
+}
+
+/// Like [`run_command`], optionally streaming `stdin` bytes from a background task so a
+/// large script cannot deadlock on the pipe buffer while the child waits on its output.
+async fn run_command_with_stdin(
+    mut command: tokio::process::Command,
+    timeout_seconds: u64,
+    cap: usize,
+    stdin: Option<Vec<u8>>,
+) -> Result<CliOutcome> {
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command.spawn().map_err(Error::Io)?;
     let pid = child.id().unwrap_or(0);
     let stdout_stream = child.stdout.take();
     let stderr_stream = child.stderr.take();
+    let stdin_stream = child.stdin.take();
 
     let stdout_task = tokio::spawn(async move {
         match stdout_stream {
@@ -806,6 +929,12 @@ async fn run_command(
             None => (String::new(), false),
         }
     });
+    let stdin_task = tokio::spawn(async move {
+        if let (Some(bytes), Some(mut pipe)) = (stdin, stdin_stream) {
+            let _ = pipe.write_all(&bytes).await;
+            let _ = pipe.shutdown().await;
+        }
+    });
 
     let timeout = Duration::from_secs(timeout_seconds.max(1));
     let status = match tokio::time::timeout(timeout, child.wait()).await {
@@ -817,6 +946,7 @@ async fn run_command(
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
+                let _ = stdin_task.await;
             })
             .await;
             return Ok(CliOutcome {
@@ -830,6 +960,7 @@ async fn run_command(
 
     let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
     let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stdin_task).await;
     Ok(CliOutcome {
         exit_code: status.code(),
         stdout,
@@ -1208,6 +1339,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn docker_client_supports_retention() {
+        assert!(DockerSandboxClient::new().supports_retention());
+    }
+
+    #[tokio::test]
+    async fn retained_start_failure_does_not_delete_a_preexisting_container() {
+        // A failed start under RETAIN must only clean up the container this start created; the
+        // retained container keeps its id, name and readiness.
+        let mut state = sample_state();
+        state.container_id = Some("old-container".to_string());
+        state.container_name = Some("agentscope-sandbox-session-1".to_string());
+        state.workspace_root_ready = true;
+        state.workspace_projection_hash = Some("hash".to_string());
+        let mut sandbox = DockerSandbox::new(SandboxState::Docker(state));
+
+        assert!(sandbox
+            .record_start_outcome(Err(Error::Other("start failed".to_string())))
+            .is_err());
+        assert!(sandbox.is_start_failed());
+        // No container was created by this start, so cleanup must not touch anything.
+        sandbox.cleanup_after_start_failure().await.unwrap();
+        assert!(sandbox.container_created_during_start.is_none());
+        assert_eq!(
+            sandbox.docker().container_id.as_deref(),
+            Some("old-container")
+        );
+        assert_eq!(
+            sandbox.docker().container_name.as_deref(),
+            Some("agentscope-sandbox-session-1")
+        );
+        assert!(sandbox.docker().workspace_root_ready);
+        assert_eq!(
+            sandbox.docker().workspace_projection_hash.as_deref(),
+            Some("hash")
+        );
+        assert!(sandbox.docker().container_owned);
+    }
+
     #[tokio::test]
     async fn commands_require_a_container() {
         let sandbox = DockerSandbox::new(SandboxState::Docker(sample_state()));
@@ -1259,5 +1429,115 @@ mod tests {
             .with_snapshot(Arc::new(NoopSandboxSnapshot));
         sandbox.stop().await.unwrap();
         assert!(!sandbox.is_running());
+    }
+
+    /// Snapshot double that records how many times `persist` was called.
+    #[derive(Debug, Default)]
+    struct RecordingSnapshot {
+        persisted: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SandboxSnapshot for RecordingSnapshot {
+        async fn persist(&self, _workspace_archive: &[u8]) -> Result<()> {
+            self.persisted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn restore(&self) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn is_restorable(&self) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn id(&self) -> &str {
+            "recording"
+        }
+
+        fn snapshot_type(&self) -> &str {
+            "recording"
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_after_failed_start_keeps_existing_snapshot_and_readiness() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let snapshot = Arc::new(RecordingSnapshot::default());
+        let mut sandbox = DockerSandbox::new(SandboxState::Docker(sample_state()))
+            .with_snapshot(snapshot.clone());
+
+        // A failed `start()` records the failure, clears `running`, and returns the original
+        // error unwrapped (Java `AbstractBaseSandbox#start`).
+        let err = sandbox
+            .record_start_outcome(Err(Error::Other("docker run failed".to_string())))
+            .expect_err("the original start error must be propagated");
+        assert_eq!(err.to_string(), "docker run failed");
+        assert!(sandbox.is_start_failed());
+        assert!(!sandbox.is_running());
+
+        // Cleanup calls `stop()`: the uninitialized workspace must not overwrite the existing
+        // snapshot nor flip the workspace readiness.
+        sandbox.stop().await.unwrap();
+        assert_eq!(snapshot.persisted.load(Ordering::SeqCst), 0);
+        assert!(!sandbox.state().is_workspace_root_ready());
+        assert!(sandbox.is_start_failed());
+        assert!(!sandbox.is_running());
+    }
+
+    #[test]
+    fn exec_command_args_streams_the_script_over_stdin() {
+        let args = exec_command_args("cid-1", "/workspace", 42);
+        assert_eq!(
+            args,
+            vec![
+                "exec".to_string(),
+                "-i".to_string(),
+                "-w".to_string(),
+                "/workspace".to_string(),
+                "cid-1".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                EXEC_WRAPPER.to_string(),
+                "sh".to_string(),
+                "42".to_string(),
+            ]
+        );
+        // The user script never enters the host argv: the only payload is the byte count.
+        assert!(args.iter().all(|arg| !arg.contains("echo")));
+    }
+
+    #[test]
+    fn exec_wrapper_verifies_byte_count_and_cleans_up() {
+        assert!(EXEC_WRAPPER.contains("trap 'rm -f $tmp' EXIT"));
+        assert!(EXEC_WRAPPER.contains("cat > $tmp"));
+        assert!(EXEC_WRAPPER.contains("wc -c < $tmp"));
+        assert!(EXEC_WRAPPER.contains("exit 125"));
+        assert!(EXEC_WRAPPER.ends_with("sh $tmp"));
+    }
+
+    #[tokio::test]
+    async fn run_command_with_stdin_delivers_the_script_to_the_child() {
+        let mut command = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/c", "findstr", "."]);
+            c
+        } else {
+            tokio::process::Command::new("cat")
+        };
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let outcome =
+            run_command_with_stdin(command, 10, 64 * 1024, Some(b"hello-stdin\n".to_vec()))
+                .await
+                .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(
+            String::from_utf8_lossy(&outcome.stdout).contains("hello-stdin"),
+            "stdout was {:?}",
+            String::from_utf8_lossy(&outcome.stdout)
+        );
     }
 }

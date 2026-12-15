@@ -105,6 +105,28 @@ impl WorkspaceSpec {
         self
     }
 
+    /// Adds several bind mounts at once: `(workspace-relative path, host path)` pairs.
+    pub fn with_bind_mounts<I, S>(mut self, mounts: I) -> Self
+    where
+        I: IntoIterator<Item = (S, S)>,
+        S: Into<String>,
+    {
+        for (path, host_path) in mounts {
+            self.bind_mounts
+                .insert(path.into(), BindMountEntry::new(host_path));
+        }
+        self
+    }
+
+    /// Workspace-relative POSIX paths of every bind mount, in stable order.
+    pub fn bind_mount_relative_paths(&self) -> Vec<String> {
+        self.bind_mounts
+            .keys()
+            .map(|path| path.trim_matches('/').replace('\\', "/"))
+            .filter(|path| !path.is_empty())
+            .collect()
+    }
+
     /// Resolves the full path for a workspace-relative path.
     pub fn resolve(&self, relative: &str) -> PathBuf {
         self.root.join(relative)

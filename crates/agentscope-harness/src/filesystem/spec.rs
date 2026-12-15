@@ -20,8 +20,8 @@ use super::{
     OverlayFilesystem, RemoteFilesystem,
 };
 use crate::agent::sandbox::{
-    LayoutSpec, SandboxClient, SandboxClientOptions, SandboxContext, SandboxSnapshotSpec,
-    WorkspaceProjectionEntry, WorkspaceSpec,
+    LayoutSpec, SandboxClient, SandboxClientOptions, SandboxContext, SandboxReleasePolicy,
+    SandboxSnapshotSpec, WorkspaceProjectionEntry, WorkspaceSpec,
 };
 use crate::agent::IsolationScope;
 
@@ -388,7 +388,8 @@ pub struct SandboxFilesystemSpec {
     isolation_scope: Option<IsolationScope>,
     workspace_projection_enabled: bool,
     workspace_projection_roots: Vec<String>,
-    reuse_on_release: bool,
+    /// Release policy for SDK-managed sandboxes (Java `SandboxFilesystemSpec#releasePolicy`).
+    release_policy: SandboxReleasePolicy,
 }
 
 impl std::fmt::Debug for SandboxFilesystemSpec {
@@ -405,7 +406,7 @@ impl std::fmt::Debug for SandboxFilesystemSpec {
                 "workspace_projection_roots",
                 &self.workspace_projection_roots,
             )
-            .field("reuse_on_release", &self.reuse_on_release)
+            .field("release_policy", &self.release_policy)
             .finish()
     }
 }
@@ -423,7 +424,7 @@ impl SandboxFilesystemSpec {
                 .iter()
                 .map(|root| root.to_string())
                 .collect(),
-            reuse_on_release: false,
+            release_policy: SandboxReleasePolicy::Delete,
         }
     }
 
@@ -456,18 +457,39 @@ impl SandboxFilesystemSpec {
         self.isolation_scope
     }
 
+    /// Sets the per-call release policy (Java `SandboxFilesystemSpec#releasePolicy`).
+    ///
+    /// `Retain` requires a retention-capable backend and a stable isolation key; callers must
+    /// serialize writes to that key.
+    pub fn release_policy(mut self, policy: SandboxReleasePolicy) -> Self {
+        self.release_policy = policy;
+        self
+    }
+
+    /// Returns the release policy for SDK-managed sandboxes (Java `getReleasePolicy`).
+    pub fn get_release_policy(&self) -> SandboxReleasePolicy {
+        self.release_policy
+    }
+
     /// Keeps the sandbox backend (container / K8s claim) alive between calls.
     ///
     /// Without it every call ends with `close()`, i.e. the claim is deleted and the next call
     /// rebuilds the whole sandbox (#2979). Reuse is opt-in because it trades cleanliness for
     /// speed: the resource is only removed by an explicit close or by its expiry.
+    ///
+    /// Compatibility alias for [`release_policy`](SandboxFilesystemSpec::release_policy):
+    /// `true` selects [`SandboxReleasePolicy::Retain`], `false` selects `Delete`.
     pub fn reuse_on_release(mut self, reuse: bool) -> Self {
-        self.reuse_on_release = reuse;
+        self.release_policy = if reuse {
+            SandboxReleasePolicy::Retain
+        } else {
+            SandboxReleasePolicy::Delete
+        };
         self
     }
 
     pub fn get_reuse_on_release(&self) -> bool {
-        self.reuse_on_release
+        self.release_policy == SandboxReleasePolicy::Retain
     }
 
     pub fn workspace_projection_enabled(mut self, enabled: bool) -> Self {
@@ -506,11 +528,11 @@ impl SandboxFilesystemSpec {
     /// Consumes the spec into a [`SandboxContext`] (Java `toSandboxContext`).
     pub fn into_sandbox_context(self, host_workspace_root: Option<&Path>) -> SandboxContext {
         let workspace_spec = self.workspace_spec(host_workspace_root);
-        let reuse_on_release = self.reuse_on_release;
+        let release_policy = self.release_policy;
         let mut builder = SandboxContext::builder()
             .client(self.client)
             .workspace_spec(workspace_spec)
-            .reuse_on_release(reuse_on_release);
+            .release_policy(release_policy);
         if let Some(options) = self.client_options {
             builder = builder.client_options(options);
         }
@@ -825,5 +847,25 @@ mod tests {
         let reusable =
             SandboxFilesystemSpec::new(Box::new(NoopSandboxClient)).reuse_on_release(true);
         assert!(reusable.into_sandbox_context(None).reuse_on_release());
+    }
+
+    #[test]
+    fn sandbox_spec_passes_the_release_policy_into_the_context() {
+        let default_spec = SandboxFilesystemSpec::new(Box::new(NoopSandboxClient));
+        assert_eq!(
+            default_spec.get_release_policy(),
+            SandboxReleasePolicy::Delete
+        );
+        assert_eq!(
+            default_spec.into_sandbox_context(None).release_policy(),
+            SandboxReleasePolicy::Delete
+        );
+
+        let retained = SandboxFilesystemSpec::new(Box::new(NoopSandboxClient))
+            .release_policy(SandboxReleasePolicy::Retain);
+        assert_eq!(retained.get_release_policy(), SandboxReleasePolicy::Retain);
+        let context = retained.into_sandbox_context(None);
+        assert_eq!(context.release_policy(), SandboxReleasePolicy::Retain);
+        assert!(context.reuse_on_release());
     }
 }

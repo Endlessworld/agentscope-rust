@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use agentscope_core::error::{Error, Result};
@@ -376,6 +377,21 @@ pub trait RemoteBackend: Send + Sync + std::fmt::Debug {
         persist_tar(self, handle, root).await
     }
 
+    /// Archives the workspace root with the live [`WorkspaceSpec`] available so a backend can
+    /// exclude bind-mounted paths from the archive (Java
+    /// `KubernetesSandbox#doPersistWorkspace` passes `state.getWorkspaceSpec()` to
+    /// `WorkspaceMountSupport.tarExcludeArgsForBindMounts`).
+    ///
+    /// Defaults to [`Self::persist_workspace_bytes`] for backends that keep no bind mounts.
+    async fn persist_workspace_bytes_for_spec(
+        &self,
+        handle: &RemoteSandboxHandle,
+        root: &str,
+        _workspace_spec: &WorkspaceSpec,
+    ) -> SandboxResult<Vec<u8>> {
+        self.persist_workspace_bytes(handle, root).await
+    }
+
     /// Restores the workspace root from tar bytes (default: base64 chunk upload + extract).
     ///
     /// Returns `Some(handle)` when the backend had to recreate the sandbox (e.g. restoring an
@@ -426,6 +442,46 @@ pub trait RemoteBackend: Send + Sync + std::fmt::Debug {
     async fn on_shutdown(&self, _handle: &RemoteSandboxHandle) -> SandboxResult<()> {
         Ok(())
     }
+
+    /// Whether this backend supports [`agentscope_harness::agent::sandbox::SandboxReleasePolicy::Retain`].
+    ///
+    /// Defaults to `false`; a client wrapping a backend that reports `false` is rejected by the
+    /// manager when the policy is `Retain`.
+    fn supports_retention(&self) -> bool {
+        false
+    }
+
+    /// Whether a [`connect_sandbox`](Self::connect_sandbox) failure definitively means the remote
+    /// sandbox no longer exists (HTTP 404).
+    ///
+    /// Only such a failure may rebuild the sandbox; a transport failure keeps (and reports) the
+    /// existing instance instead of silently replacing it with a fresh one.
+    fn is_not_found(&self, err: &SandboxExtensionError) -> bool {
+        matches!(err, SandboxExtensionError::Http { status: 404, .. })
+    }
+
+    /// Post-stop maintenance under `Retain` (Java `Sandbox#onRetained`), for example pruning
+    /// snapshots that dropped out of the retention window. Must not destroy the retained instance.
+    /// Defaults to a no-op.
+    async fn on_retained(&self, _handle: &RemoteSandboxHandle) -> SandboxResult<()> {
+        Ok(())
+    }
+
+    /// Returns a backend aligned with coordinates persisted in `state`, for backends that store
+    /// durable request coordinates there (AgentRun `data_plane_base_url` / mounts, Java
+    /// `AgentRunSandboxClient#applyPersistedCoordinates`). The default keeps the current backend.
+    fn for_resumed_state(&self, _state: &RemoteSandboxStateData) -> Option<Arc<dyn RemoteBackend>> {
+        None
+    }
+
+    /// Applies the current call's client options to a resumed state's data (Java
+    /// `SandboxClient#resume(state, options)`). Defaults to ignoring them (legacy resume).
+    fn apply_resume_options(
+        &self,
+        _data: &mut RemoteSandboxStateData,
+        _options: &SandboxClientOptions,
+    ) {
+    }
 }
 
 /// Converts an exec output into an error when it exited non-zero.
@@ -435,7 +491,21 @@ pub fn ensure_output_success(context: &str, output: &RemoteExecOutput) -> Sandbo
 
 /// Builds the command that tars the workspace root onto stdout, base64-encoded.
 pub fn build_tar_base64_command(root: &str) -> String {
-    format!("tar -cf - -C {} . | base64 -w0", shell_quote(root))
+    build_tar_base64_command_with_excludes(root, &[])
+}
+
+/// Like [`build_tar_base64_command`], inserting shell-quoted `excludes` (for example
+/// `--exclude=./mount`) before `-cf`.
+pub fn build_tar_base64_command_with_excludes(root: &str, excludes: &[String]) -> String {
+    let mut command = String::from("tar ");
+    for exclude in excludes {
+        command.push_str(&shell_quote(exclude));
+        command.push(' ');
+    }
+    command.push_str("-cf - -C ");
+    command.push_str(&shell_quote(root));
+    command.push_str(" . | base64 -w0");
+    command
 }
 
 /// Builds the command that tars the workspace root onto stdout (binary).
@@ -489,11 +559,22 @@ pub async fn persist_tar<B: RemoteBackend + ?Sized>(
     handle: &RemoteSandboxHandle,
     root: &str,
 ) -> SandboxResult<Vec<u8>> {
+    persist_tar_with_excludes(backend, handle, root, &[]).await
+}
+
+/// Archives `root` into raw tar bytes, passing shell-quoted `excludes` to `tar` (used to skip
+/// bind-mounted paths that must not be copied into the workspace snapshot).
+pub async fn persist_tar_with_excludes<B: RemoteBackend + ?Sized>(
+    backend: &B,
+    handle: &RemoteSandboxHandle,
+    root: &str,
+    excludes: &[String],
+) -> SandboxResult<Vec<u8>> {
     use base64::Engine as _;
     let output = backend
         .exec_in(
             handle,
-            &build_tar_base64_command(root),
+            &build_tar_base64_command_with_excludes(root, excludes),
             None,
             TAR_TIMEOUT_SECONDS,
         )
@@ -552,6 +633,14 @@ pub struct RemoteSandbox {
     /// Native file-transfer adapter for the current handle, refreshed whenever a handle is
     /// (re)established. `None` when the backend has no file API.
     transfer: Option<Arc<dyn SandboxFileTransfer>>,
+    /// Whether the most recent `start()` attempt failed (Java `AbstractBaseSandbox#startFailed`).
+    /// While set, `stop()` is a no-op so an uninitialized workspace cannot overwrite an existing
+    /// snapshot.
+    start_failed: AtomicBool,
+    /// Remote sandbox id allocated by *this* start attempt (Java `sandboxCreatedDuringStart`):
+    /// only this allocation may be destroyed by [`Sandbox::cleanup_after_start_failure`]; a
+    /// pre-existing retained instance is never touched.
+    created_during_start: Option<String>,
 }
 
 impl RemoteSandbox {
@@ -571,6 +660,8 @@ impl RemoteSandbox {
             handle,
             snapshot,
             transfer: None,
+            start_failed: AtomicBool::new(false),
+            created_during_start: None,
         }
     }
 
@@ -603,19 +694,24 @@ impl RemoteSandbox {
             // Reuse an already-created instance when the backend can find one, so a start that
             // was not preceded by an explicit create never issues a second `CreateSandbox`
             // (Java `AgentRunSandboxClient#resolveOrCreate`).
-            let handle = match self
+            let (handle, created) = match self
                 .backend
                 .reuse_sandbox(&self.core.data.session_id)
                 .await?
             {
-                Some(handle) => handle,
-                None => {
+                Some(handle) => (handle, false),
+                None => (
                     self.backend
                         .create_sandbox(&self.core.data.session_id)
-                        .await?
-                }
+                        .await?,
+                    true,
+                ),
             };
+            let created_id = created.then(|| handle.id.clone());
             self.adopt_handle(handle);
+            if let Some(id) = created_id {
+                self.created_during_start = Some(id);
+            }
             self.core.data.workspace_root_ready = false;
             self.core.data.workspace_projection_hash = None;
         } else {
@@ -624,18 +720,35 @@ impl RemoteSandbox {
                 .as_ref()
                 .map(|h| h.id.clone())
                 .unwrap_or_default();
-            if let Err(e) = self.backend.connect_sandbox(&current).await {
-                tracing::warn!(
-                    "sandbox[{}] connect to {current} failed ({e}); recreating",
-                    self.backend.backend_name()
-                );
-                let handle = self
-                    .backend
-                    .create_sandbox(&self.core.data.session_id)
-                    .await?;
-                self.adopt_handle(handle);
-                self.core.data.workspace_root_ready = false;
-                self.core.data.workspace_projection_hash = None;
+            match self.backend.connect_sandbox(&current).await {
+                Ok(handle) => {
+                    // Adopt the connected handle's refreshed fields (domain, tokens, mount
+                    // flags) like Java `applySandboxFields` after connect.
+                    self.adopt_handle(handle);
+                }
+                // Only a definite not-found (HTTP 404) proves the instance is gone; a transport
+                // failure keeps the existing instance and surfaces the error (Java E2B #3413).
+                Err(e) if self.backend.is_not_found(&e) => {
+                    tracing::warn!(
+                        "sandbox[{}] sandbox {current} is gone ({e}); recreating",
+                        self.backend.backend_name()
+                    );
+                    let handle = self
+                        .backend
+                        .create_sandbox(&self.core.data.session_id)
+                        .await?;
+                    self.created_during_start = Some(handle.id.clone());
+                    self.adopt_handle(handle);
+                    self.core.data.workspace_root_ready = false;
+                    self.core.data.workspace_projection_hash = None;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "sandbox[{}] connect to {current} failed ({e}); keeping the existing instance",
+                        self.backend.backend_name()
+                    );
+                    return Err(e.into());
+                }
             }
         }
         self.core.sync();
@@ -679,13 +792,17 @@ impl RemoteSandbox {
                 self.core.data.extra.insert(k.clone(), v.clone());
             }
         }
+        // Backend coordinates learned while creating/connecting the handle (AgentRun data-plane
+        // coordinates/mounts) travel with the state as soon as the handle is adopted.
+        let backend_extra = self.backend.state_extra(&handle);
+        for (k, v) in backend_extra {
+            self.core.data.extra.insert(k, v);
+        }
         self.handle = Some(handle);
     }
-}
 
-#[async_trait::async_trait]
-impl Sandbox for RemoteSandbox {
-    async fn start(&mut self) -> Result<()> {
+    /// Runs the start sequence: handle preparation, snapshot restore, workspace setup.
+    async fn start_workspace(&mut self) -> Result<()> {
         let handle = self.ensure_handle().await?.clone();
         let root = self.core.data.workspace_root.clone();
 
@@ -699,6 +816,10 @@ impl Sandbox for RemoteSandbox {
                         .hydrate_workspace_bytes(&handle, &root, &archive)
                         .await?
                     {
+                        // A native snapshot restore materializes a replacement instance owned by
+                        // this start (Java `createFromSnapshot`): record it so a failed start
+                        // cleans up only the replacement.
+                        self.created_during_start = Some(new_handle.id.clone());
                         self.adopt_handle(new_handle);
                         self.refresh_file_transfer().await;
                     }
@@ -723,13 +844,44 @@ impl Sandbox for RemoteSandbox {
         Ok(())
     }
 
+    /// Records a `start()` outcome (Java `AbstractBaseSandbox#start`): a failed attempt flags
+    /// the startup, clears `running`, and returns the original error unwrapped; `stop()` then
+    /// skips snapshot persistence so an uninitialized workspace cannot overwrite an existing
+    /// snapshot.
+    fn record_start_outcome(&mut self, outcome: Result<()>) -> Result<()> {
+        if outcome.is_err() {
+            self.start_failed.store(true, Ordering::SeqCst);
+            self.core.running = false;
+        }
+        outcome
+    }
+}
+
+#[async_trait::async_trait]
+impl Sandbox for RemoteSandbox {
+    async fn start(&mut self) -> Result<()> {
+        self.start_failed.store(false, Ordering::SeqCst);
+        self.created_during_start = None;
+        let outcome = self.start_workspace().await;
+        self.record_start_outcome(outcome)
+    }
+
     async fn stop(&mut self) -> Result<()> {
+        // Java `AbstractBaseSandbox#stop`: a failed `start()` leaves the workspace uninitialized;
+        // skip the NAS sync/persist so the existing snapshot is not overwritten.
+        if self.start_failed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let handle = self
             .handle
             .clone()
             .ok_or_else(|| self.connection_closed_error())?;
         let root = self.core.data.workspace_root.clone();
-        let archive = self.backend.persist_workspace_bytes(&handle, &root).await?;
+        let spec = self.workspace_spec();
+        let archive = self
+            .backend
+            .persist_workspace_bytes_for_spec(&handle, &root, &spec)
+            .await?;
         if let Some(snapshot) = self.snapshot.clone() {
             snapshot.persist(&archive).await?;
         }
@@ -781,6 +933,53 @@ impl Sandbox for RemoteSandbox {
         self.core.state()
     }
 
+    fn is_start_failed(&self) -> bool {
+        self.start_failed.load(Ordering::SeqCst)
+    }
+
+    async fn on_retained(&mut self) -> Result<()> {
+        // Post-stop maintenance (E2B snapshot pruning) on the retained instance; ownership is
+        // checked here so a caller-managed sandbox is never pruned.
+        if !self.core.data.sandbox_owned {
+            return Ok(());
+        }
+        let Some(handle) = self.handle.clone() else {
+            return Ok(());
+        };
+        self.backend.on_retained(&handle).await?;
+        for (key, value) in self.backend.state_extra(&handle) {
+            self.core.data.extra.insert(key, value);
+        }
+        self.core.sync();
+        Ok(())
+    }
+
+    async fn cleanup_after_start_failure(&mut self) -> Result<()> {
+        // Destroy only the instance allocated by this start; a pre-existing retained instance
+        // must survive (Java `E2bSandbox#cleanupAfterStartFailure`).
+        let created = match self.created_during_start.clone() {
+            Some(id) => id,
+            None => return Ok(()),
+        };
+        if !self.core.data.sandbox_owned {
+            return Ok(());
+        }
+        self.backend.kill_sandbox(&created).await?;
+        self.created_during_start = None;
+        if self.core.data.sandbox_id.as_deref() == Some(created.as_str()) {
+            if let Some(transfer) = self.transfer.take() {
+                transfer.close();
+            }
+            self.handle = None;
+            self.core.data.sandbox_id = None;
+            self.core.data.workspace_root_ready = false;
+            self.core.data.workspace_projection_hash = None;
+            self.core.running = false;
+            self.core.sync();
+        }
+        Ok(())
+    }
+
     async fn exec(
         &self,
         _runtime_context: Option<&agentscope_core::agent::RuntimeContext>,
@@ -814,7 +1013,11 @@ impl Sandbox for RemoteSandbox {
             .as_ref()
             .ok_or_else(|| self.connection_closed_error())?;
         let root = self.core.data.workspace_root.clone();
-        Ok(self.backend.persist_workspace_bytes(handle, &root).await?)
+        let spec = self.workspace_spec();
+        Ok(self
+            .backend
+            .persist_workspace_bytes_for_spec(handle, &root, &spec)
+            .await?)
     }
 
     async fn hydrate_workspace(&self, archive: &[u8]) -> Result<()> {
@@ -893,7 +1096,7 @@ impl RemoteSandboxClient {
 }
 
 /// Trims trailing separators while keeping a filesystem root intact (`"/"` stays `"/"`).
-fn trim_root(root: &str) -> String {
+pub(crate) fn trim_root(root: &str) -> String {
     let mut trimmed = root.replace('\\', "/");
     while trimmed.len() > 1 && trimmed.ends_with('/') {
         trimmed.pop();
@@ -960,7 +1163,21 @@ impl SandboxClient for RemoteSandboxClient {
     }
 
     async fn resume(&self, state: &SandboxState) -> Result<Box<dyn Sandbox>> {
+        self.resume_with_options(state, None).await
+    }
+
+    async fn resume_with_options(
+        &self,
+        state: &SandboxState,
+        options: Option<&SandboxClientOptions>,
+    ) -> Result<Box<dyn Sandbox>> {
         let mut data = RemoteSandboxStateData::from_harness_state(state)?;
+        if let Some(options) = options {
+            // Java `SandboxClient#resume(state, options)`: the current call's options are merged
+            // over the persisted state (Kubernetes). Backends without per-call options ignore
+            // them; a `None` keeps the legacy single-argument resume behavior.
+            self.backend.apply_resume_options(&mut data, options);
+        }
         // The saved execution directory stays authoritative: older states may still carry a
         // manifest root that disagrees, so align the manifest instead of relocating a live
         // workspace (Java `E2bSandbox#alignWorkspaceRoot`, commit `6ff7590af`).
@@ -971,16 +1188,48 @@ impl SandboxClient for RemoteSandboxClient {
         // re-bind it here — otherwise a resumed session silently loses snapshot restore (the
         // Java `deserializeState(json, snapshotSpec)` override exists for the same reason).
         let snapshot = self.rebind_snapshot(&data)?;
-        Ok(Box::new(RemoteSandbox::new(
-            self.backend.clone(),
-            data,
-            snapshot,
-        )))
+        // Backends that persist request coordinates in the state (AgentRun) rebuild an aligned
+        // backend view for this resume; the client itself stays reusable for other states.
+        let backend = self
+            .backend
+            .for_resumed_state(&data)
+            .unwrap_or_else(|| self.backend.clone());
+        Ok(Box::new(RemoteSandbox::new(backend, data, snapshot)))
     }
 
-    async fn delete(&self, _sandbox: &dyn Sandbox) -> Result<()> {
-        // Mirrors the Java clients, which leave deletion to `Sandbox::shutdown`.
+    async fn delete(&self, sandbox: &dyn Sandbox) -> Result<()> {
+        // Explicit deletion destroys an owned remote allocation without persisting a final
+        // workspace snapshot (Java `KubernetesSandboxClient#delete` → `shutdown`, not `close`).
+        // Failures propagate and the caller's state keeps the sandbox id for a retry.
+        let data = RemoteSandboxStateData::from_harness_state(sandbox.state())?;
+        if !data.sandbox_owned {
+            return Ok(());
+        }
+        let id = match data
+            .sandbox_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => return Ok(()),
+        };
+        self.backend.kill_sandbox(&id).await?;
+        // Same post-kill hook as `RemoteSandbox::shutdown` (Java `E2bSandbox#shutdown`): the
+        // kill unlocks snapshot templates, so the backend cleanup (E2B retention pass) runs
+        // afterwards. Best effort: a failed hook never turns a successful delete into an error.
+        let handle = RemoteSandboxHandle::new(id, data.extra);
+        if let Err(e) = self.backend.on_shutdown(&handle).await {
+            tracing::warn!(
+                "sandbox[{}] delete shutdown hook failed: {e}",
+                self.backend.backend_name()
+            );
+        }
         Ok(())
+    }
+
+    fn supports_retention(&self) -> bool {
+        self.backend.supports_retention()
     }
 
     fn serialize_state(&self, state: &SandboxState) -> Result<String> {
@@ -1910,5 +2159,366 @@ mod tests {
             backend.commands.lock().unwrap().is_empty(),
             "an empty archive must not trigger base64 chunk uploads"
         );
+    }
+
+    /// Snapshot double that records how many times `persist` was called.
+    #[derive(Debug, Default)]
+    struct RecordingSnapshot {
+        persisted: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SandboxSnapshot for RecordingSnapshot {
+        async fn persist(&self, _workspace_archive: &[u8]) -> Result<()> {
+            *self.persisted.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        async fn restore(&self) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn is_restorable(&self) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn id(&self) -> &str {
+            "recording"
+        }
+
+        fn snapshot_type(&self) -> &str {
+            "recording"
+        }
+    }
+
+    /// Backend whose workspace setup fails while `fail` is set, so `start()` aborts with the
+    /// workspace uninitialized.
+    #[derive(Debug)]
+    struct FailingStartBackend {
+        fail: Mutex<bool>,
+        commands: Mutex<Vec<String>>,
+    }
+
+    impl FailingStartBackend {
+        fn new(fail: bool) -> Self {
+            Self {
+                fail: Mutex::new(fail),
+                commands: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteBackend for FailingStartBackend {
+        fn backend_name(&self) -> &'static str {
+            "failing"
+        }
+        fn endpoint_base(&self) -> String {
+            "memory://failing".to_string()
+        }
+        fn workspace_root(&self) -> &str {
+            "/workspace"
+        }
+        async fn create_sandbox(&self, _session_id: &str) -> SandboxResult<RemoteSandboxHandle> {
+            Ok(RemoteSandboxHandle::new("failing-1", BTreeMap::new()))
+        }
+        async fn connect_sandbox(&self, sandbox_id: &str) -> SandboxResult<RemoteSandboxHandle> {
+            Ok(RemoteSandboxHandle::new(sandbox_id, BTreeMap::new()))
+        }
+        async fn kill_sandbox(&self, _sandbox_id: &str) -> SandboxResult<()> {
+            Ok(())
+        }
+        async fn exec_in(
+            &self,
+            _handle: &RemoteSandboxHandle,
+            command: &str,
+            _cwd: Option<&str>,
+            _timeout_seconds: u64,
+        ) -> SandboxResult<RemoteExecOutput> {
+            self.commands.lock().unwrap().push(command.to_string());
+            if *self.fail.lock().unwrap() {
+                return Err(SandboxExtensionError::Transport(
+                    "workspace setup failed".to_string(),
+                ));
+            }
+            Ok(RemoteExecOutput::new(0, String::new(), String::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_start_skips_nas_sync_and_snapshot_persist() {
+        let backend = Arc::new(FailingStartBackend::new(true));
+        let snapshot = Arc::new(RecordingSnapshot::default());
+        let mut data = sample_data();
+        data.workspace_root_ready = false;
+        let bound: Arc<dyn SandboxSnapshot> = snapshot.clone();
+        let mut sandbox = RemoteSandbox::new(backend.clone(), data, Some(bound));
+
+        // Workspace setup fails: `start()` propagates the original error unwrapped, clears
+        // `running`, and records the failed startup.
+        let err = sandbox
+            .start()
+            .await
+            .expect_err("workspace setup must fail");
+        assert!(
+            err.to_string().contains("workspace setup failed"),
+            "the original error must be propagated unwrapped: {err}"
+        );
+        assert!(sandbox.is_start_failed());
+        assert!(!sandbox.is_running());
+        assert!(!sandbox.state().is_workspace_root_ready());
+        let setup_calls = backend.commands.lock().unwrap().len();
+        assert_eq!(setup_calls, 1, "start ran the workspace setup once");
+
+        // Cleanup calls `stop()`: a failed start skips the NAS sync (`persist_workspace_bytes`),
+        // the snapshot persist, and the readiness flip.
+        sandbox.stop().await.unwrap();
+        assert_eq!(
+            backend.commands.lock().unwrap().len(),
+            setup_calls,
+            "stop must not issue any archive/sync command after a failed start"
+        );
+        assert_eq!(
+            *snapshot.persisted.lock().unwrap(),
+            0,
+            "the existing snapshot must not be overwritten"
+        );
+        assert!(!sandbox.state().is_workspace_root_ready());
+        assert!(!sandbox.is_running());
+    }
+
+    #[tokio::test]
+    async fn a_successful_start_clears_the_failed_start_marker() {
+        let backend = Arc::new(FailingStartBackend::new(true));
+        let snapshot = Arc::new(RecordingSnapshot::default());
+        let mut data = sample_data();
+        data.workspace_root_ready = false;
+        let bound: Arc<dyn SandboxSnapshot> = snapshot.clone();
+        let mut sandbox = RemoteSandbox::new(backend.clone(), data, Some(bound));
+
+        assert!(sandbox.start().await.is_err());
+        assert!(sandbox.is_start_failed());
+
+        *backend.fail.lock().unwrap() = false;
+        sandbox.start().await.unwrap();
+        assert!(!sandbox.is_start_failed());
+        assert!(sandbox.is_running());
+        assert!(sandbox.state().is_workspace_root_ready());
+
+        // Normal path unchanged: `stop()` archives the workspace and persists the snapshot.
+        sandbox.stop().await.unwrap();
+        assert_eq!(*snapshot.persisted.lock().unwrap(), 1);
+        assert!(!sandbox.is_running());
+    }
+
+    /// Backend whose `connect_sandbox` either reports the sandbox gone (HTTP 404) or succeeds,
+    /// with an optional exec and kill failure — enough to pin the recreate/cleanup policy offline.
+    #[derive(Debug)]
+    struct ReconnectBackend {
+        connect_not_found: bool,
+        fail_exec: bool,
+        fail_kill: bool,
+        creates: Mutex<usize>,
+        killed: Mutex<Vec<String>>,
+        shutdowns: Mutex<Vec<String>>,
+    }
+
+    impl ReconnectBackend {
+        fn new(connect_not_found: bool, fail_exec: bool) -> Self {
+            Self {
+                connect_not_found,
+                fail_exec,
+                fail_kill: false,
+                creates: Mutex::new(0),
+                killed: Mutex::new(Vec::new()),
+                shutdowns: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteBackend for ReconnectBackend {
+        fn backend_name(&self) -> &'static str {
+            "reconnect"
+        }
+        fn endpoint_base(&self) -> String {
+            "memory://reconnect".to_string()
+        }
+        fn workspace_root(&self) -> &str {
+            "/workspace"
+        }
+        async fn create_sandbox(&self, _session_id: &str) -> SandboxResult<RemoteSandboxHandle> {
+            let mut creates = self.creates.lock().unwrap();
+            *creates += 1;
+            Ok(RemoteSandboxHandle::new(
+                format!("new-{}", *creates),
+                BTreeMap::new(),
+            ))
+        }
+        async fn connect_sandbox(&self, sandbox_id: &str) -> SandboxResult<RemoteSandboxHandle> {
+            if self.connect_not_found {
+                Err(SandboxExtensionError::http(404, "sandbox not found"))
+            } else {
+                Ok(RemoteSandboxHandle::new(sandbox_id, BTreeMap::new()))
+            }
+        }
+        async fn kill_sandbox(&self, sandbox_id: &str) -> SandboxResult<()> {
+            if self.fail_kill {
+                return Err(SandboxExtensionError::http(500, "delete failed"));
+            }
+            self.killed.lock().unwrap().push(sandbox_id.to_string());
+            Ok(())
+        }
+        async fn exec_in(
+            &self,
+            _handle: &RemoteSandboxHandle,
+            _command: &str,
+            _cwd: Option<&str>,
+            _timeout_seconds: u64,
+        ) -> SandboxResult<RemoteExecOutput> {
+            if self.fail_exec {
+                return Err(SandboxExtensionError::Transport(
+                    "workspace setup failed".to_string(),
+                ));
+            }
+            Ok(RemoteExecOutput::new(0, String::new(), String::new()))
+        }
+        async fn on_shutdown(&self, handle: &RemoteSandboxHandle) -> SandboxResult<()> {
+            self.shutdowns.lock().unwrap().push(handle.id.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_transport_failure_does_not_recreate() {
+        // A transport failure during connect must not replace (and orphan) the existing remote
+        // sandbox; only a definite 404 may recreate (Java E2B #3413).
+        let backend = Arc::new(FakeBackend {
+            commands: Mutex::new(Vec::new()),
+            alive: Mutex::new(false),
+            native_transfer: false,
+            creates: Mutex::new(0),
+            cwds: Mutex::new(Vec::new()),
+        });
+        let mut sandbox = RemoteSandbox::new(backend.clone(), sample_data(), None);
+        let err = sandbox
+            .start()
+            .await
+            .expect_err("a transport failure must surface");
+        assert!(err.to_string().contains("dead"), "{err}");
+        assert_eq!(
+            *backend.creates.lock().unwrap(),
+            0,
+            "a transport failure must not create a replacement"
+        );
+        let data = RemoteSandboxStateData::from_harness_state(sandbox.state()).unwrap();
+        assert_eq!(data.sandbox_id.as_deref(), Some("sbx-1"));
+        assert!(sandbox.created_during_start.is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_404_recreates_and_marks_created_during_start() {
+        let backend = Arc::new(ReconnectBackend::new(true, false));
+        let mut sandbox = RemoteSandbox::new(backend.clone(), sample_data(), None);
+        sandbox.start().await.unwrap();
+        assert_eq!(*backend.creates.lock().unwrap(), 1);
+        assert_eq!(sandbox.created_during_start.as_deref(), Some("new-1"));
+        let data = RemoteSandboxStateData::from_harness_state(sandbox.state()).unwrap();
+        assert_eq!(data.sandbox_id.as_deref(), Some("new-1"));
+        assert!(sandbox.is_running());
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_start_failure_kills_only_the_new_instance() {
+        // 404 -> replacement allocated -> later start failure: cleanup destroys only the new
+        // sandbox and drops it from the persisted state.
+        let backend = Arc::new(ReconnectBackend::new(true, true));
+        let mut sandbox = RemoteSandbox::new(backend.clone(), sample_data(), None);
+        assert!(sandbox.start().await.is_err());
+        assert_eq!(sandbox.created_during_start.as_deref(), Some("new-1"));
+        sandbox.cleanup_after_start_failure().await.unwrap();
+        assert_eq!(*backend.killed.lock().unwrap(), vec!["new-1".to_string()]);
+        let data = RemoteSandboxStateData::from_harness_state(sandbox.state()).unwrap();
+        assert!(data.sandbox_id.is_none());
+        assert!(!data.workspace_root_ready);
+        assert!(sandbox.handle.is_none());
+
+        // A pre-existing instance is never destroyed by a failed start's cleanup.
+        let backend = Arc::new(ReconnectBackend::new(false, true));
+        let mut existing = RemoteSandbox::new(backend.clone(), sample_data(), None);
+        assert!(existing.start().await.is_err());
+        assert!(existing.created_during_start.is_none());
+        existing.cleanup_after_start_failure().await.unwrap();
+        assert!(backend.killed.lock().unwrap().is_empty());
+        let data = RemoteSandboxStateData::from_harness_state(existing.state()).unwrap();
+        assert_eq!(data.sandbox_id.as_deref(), Some("sbx-1"));
+    }
+
+    #[tokio::test]
+    async fn retain_keeps_failed_start_allocation_out_of_state() {
+        // A fresh allocation created by a failed start is cleaned up and never left in the state
+        // that a Retain release persists.
+        let backend = Arc::new(ReconnectBackend::new(false, true));
+        let mut data = sample_data();
+        data.sandbox_id = None;
+        data.workspace_root_ready = false;
+        data.workspace_projection_hash = None;
+        let mut sandbox = RemoteSandbox::new(backend.clone(), data, None);
+        assert!(sandbox.start().await.is_err());
+        assert_eq!(sandbox.created_during_start.as_deref(), Some("new-1"));
+        sandbox.cleanup_after_start_failure().await.unwrap();
+        assert_eq!(*backend.killed.lock().unwrap(), vec!["new-1".to_string()]);
+        let data = RemoteSandboxStateData::from_harness_state(sandbox.state()).unwrap();
+        assert!(data.sandbox_id.is_none());
+        assert!(!data.workspace_root_ready);
+    }
+
+    #[tokio::test]
+    async fn delete_kills_an_owned_sandbox_and_preserves_the_id_on_failure() {
+        // Explicit deletion destroys the owned allocation without a final snapshot; a failure
+        // propagates and the caller's state keeps the sandbox id for a retry.
+        let backend = Arc::new(ReconnectBackend::new(false, false));
+        let client = RemoteSandboxClient::new(backend.clone());
+        let sandbox = client
+            .resume(&sample_data().to_harness_state())
+            .await
+            .unwrap();
+        client.delete(sandbox.as_ref()).await.unwrap();
+        assert_eq!(*backend.killed.lock().unwrap(), vec!["sbx-1".to_string()]);
+        assert_eq!(
+            *backend.shutdowns.lock().unwrap(),
+            vec!["sbx-1".to_string()],
+            "delete must run the post-kill cleanup hook"
+        );
+
+        // A caller-managed (unowned) sandbox is never destroyed.
+        let backend = Arc::new(ReconnectBackend::new(false, false));
+        let client = RemoteSandboxClient::new(backend.clone());
+        let mut unowned = sample_data();
+        unowned.sandbox_owned = false;
+        let sandbox = client.resume(&unowned.to_harness_state()).await.unwrap();
+        client.delete(sandbox.as_ref()).await.unwrap();
+        assert!(backend.killed.lock().unwrap().is_empty());
+        assert!(backend.shutdowns.lock().unwrap().is_empty());
+
+        // A failed delete propagates and the state still names the id.
+        let backend = Arc::new(ReconnectBackend {
+            connect_not_found: false,
+            fail_exec: false,
+            fail_kill: true,
+            creates: Mutex::new(0),
+            killed: Mutex::new(Vec::new()),
+            shutdowns: Mutex::new(Vec::new()),
+        });
+        let client = RemoteSandboxClient::new(backend.clone());
+        let state = sample_data().to_harness_state();
+        let sandbox = client.resume(&state).await.unwrap();
+        assert!(client.delete(sandbox.as_ref()).await.is_err());
+        assert!(
+            backend.shutdowns.lock().unwrap().is_empty(),
+            "a failed kill must not run the shutdown hook"
+        );
+        let data = RemoteSandboxStateData::from_harness_state(sandbox.state()).unwrap();
+        assert_eq!(data.sandbox_id.as_deref(), Some("sbx-1"));
     }
 }
