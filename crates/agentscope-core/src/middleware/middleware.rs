@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::active_points::ActivePointsResolver;
+use super::final_answer::{FinalAnswerDecision, FinalAnswerInput};
 use super::input::{ActingInput, AgentInput, EventStream, ModelCallInput, ReasoningInput};
 use crate::agent::RuntimeContext;
 use crate::message::Msg;
@@ -147,27 +148,53 @@ pub trait Middleware: Send + Sync {
     ) {
     }
 
+    /// Decides what becomes this call's final answer (the "gate" hook).
+    ///
+    /// Consulted only when this middleware explicitly declares
+    /// [`ExtensionPoint::OnFinalAnswer`] in [`Middleware::active_points`]; that point is
+    /// excluded from the default participation set because participating switches the call
+    /// to certified delivery (mirrors Java, where a gate is recognized only when the class
+    /// factually implements the hook). Returning `None` counts as a plain
+    /// [`FinalAnswerDecision::Accept`]. A decision breaking the role rules (a replacement
+    /// must be `Assistant`, retry feedback must be `User`) fails the call closed.
+    ///
+    /// This hook is unrelated to [`super::FinalAnswerFilterMiddleware`], which is an
+    /// `OnReasoning` stream filter (see [`super::final_answer_filter`]).
+    async fn on_final_answer(
+        &self,
+        _ctx: &RuntimeContext,
+        _input: FinalAnswerInput,
+    ) -> Option<FinalAnswerDecision> {
+        None
+    }
+
     /// The extension points where this middleware is active.
     ///
     /// This is a **participation switch**, not a statement about which methods are
     /// overridden: a point declared active but not overridden simply runs its
     /// default (pass-through / no-op), and a point omitted is never invoked — even
-    /// if overridden. The default is active at every point (including ones added in
-    /// future releases), so middlewares that do not override this keep today's
-    /// behaviour. An empty set disables the middleware at every point while keeping
-    /// its registration.
+    /// if overridden. The default is active at every point except
+    /// [`ExtensionPoint::OnFinalAnswer`] (an opt-in gate point; declaring it switches the
+    /// call to certified delivery) and any points added in future releases, so middlewares
+    /// that do not override this keep today's behaviour. An empty set disables the
+    /// middleware at every point while keeping its registration.
     ///
     /// Every implementation should declare exactly the points its hooks cover. Java's
     /// `MiddlewareBase.activePoints()` returns `null` by default and then infers the
-    /// points from the hook methods the class implements; Rust cannot inspect which
-    /// hook methods a type overrides, so an undeclared middleware keeps the default
-    /// (every point) instead of being narrowed.
+    /// points from the hook methods the class implements (dropping `ON_FINAL_ANSWER` from a
+    /// declaration whose class does not implement it); Rust cannot inspect which hook
+    /// methods a type overrides, so the default keeps every point except `OnFinalAnswer`
+    /// instead — a gate must declare `OnFinalAnswer` explicitly.
     ///
     /// Activation is decided once, when the agent's middleware chain is built; a
     /// later change to the returned set has no effect on an already-built agent.
     /// Mirrors Java `MiddlewareBase.activePoints()`.
     fn active_points(&self) -> Vec<ExtensionPoint> {
-        ExtensionPoint::ALL.to_vec()
+        ExtensionPoint::ALL
+            .iter()
+            .copied()
+            .filter(|point| *point != ExtensionPoint::OnFinalAnswer)
+            .collect()
     }
 }
 
@@ -189,11 +216,14 @@ pub enum ExtensionPoint {
     OnSystemPrompt,
     OnPreCall,
     OnAgentStateReady,
+    /// `Middleware::on_final_answer` — the final-answer gate (Java `ON_FINAL_ANSWER`).
+    /// Excluded from the default [`Middleware::active_points`]; a gate declares it.
+    OnFinalAnswer,
 }
 
 impl ExtensionPoint {
     /// Every extension point, in declaration order.
-    pub const ALL: [ExtensionPoint; 9] = [
+    pub const ALL: [ExtensionPoint; 10] = [
         ExtensionPoint::OnAgent,
         ExtensionPoint::OnReasoning,
         ExtensionPoint::OnReasoningResult,
@@ -203,6 +233,7 @@ impl ExtensionPoint {
         ExtensionPoint::OnSystemPrompt,
         ExtensionPoint::OnPreCall,
         ExtensionPoint::OnAgentStateReady,
+        ExtensionPoint::OnFinalAnswer,
     ];
 
     /// Number of extension points, i.e. the length of [`ExtensionPoint::ALL`].
@@ -473,6 +504,45 @@ mod tests {
             .map(|point| point.index())
             .collect();
         assert_eq!(indexes, (0..ExtensionPoint::COUNT).collect::<Vec<_>>());
+    }
+
+    /// Declares nothing and overrides no hook.
+    struct Undeclared;
+
+    impl Middleware for Undeclared {}
+
+    /// Implements only the final-answer hook and declares nothing: the default
+    /// participation set must keep it out of the gate.
+    struct UndeclaredGate;
+
+    #[async_trait::async_trait]
+    impl Middleware for UndeclaredGate {
+        async fn on_final_answer(
+            &self,
+            _ctx: &RuntimeContext,
+            _input: FinalAnswerInput,
+        ) -> Option<FinalAnswerDecision> {
+            Some(FinalAnswerDecision::Retry(Vec::new()))
+        }
+    }
+
+    #[test]
+    fn the_default_participation_excludes_the_final_answer_gate() {
+        // `ALL` lists the point, but the trait default drops it (R3): an undeclared
+        // middleware — even one overriding `on_final_answer` — never becomes a gate.
+        assert!(ExtensionPoint::ALL.contains(&ExtensionPoint::OnFinalAnswer));
+        let default_points = ActivePointsResolver::resolve(&Undeclared);
+        assert!(!default_points.contains(&ExtensionPoint::OnFinalAnswer));
+        assert_eq!(
+            default_points,
+            ExtensionPoint::ALL
+                .iter()
+                .copied()
+                .filter(|point| *point != ExtensionPoint::OnFinalAnswer)
+                .collect::<Vec<_>>()
+        );
+        assert!(!ActivePointsResolver::resolve(&UndeclaredGate)
+            .contains(&ExtensionPoint::OnFinalAnswer));
     }
 
     #[test]

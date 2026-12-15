@@ -26,6 +26,15 @@ pub struct AgentState {
     pub reply_id: String,
     #[serde(default)]
     pub cur_iter: i32,
+    /// Pending final-answer gate retry transcript: execution state, never conversation.
+    ///
+    /// `None` when no retry is pending; absent from the serialized form in that case.
+    #[serde(
+        rename = "final_answer_retry",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub final_answer_retry: Option<Vec<Msg>>,
     #[serde(default)]
     pub shutdown_interrupted: bool,
     #[serde(rename = "permission_context", default)]
@@ -64,6 +73,7 @@ impl Default for AgentState {
             context: Arc::new(Vec::new()),
             reply_id: new_hex(),
             cur_iter: 0,
+            final_answer_retry: None,
             shutdown_interrupted: false,
             permission_context: Arc::new(PermissionContextState::default()),
             tool_context: Arc::new(ToolContextState::new()),
@@ -91,12 +101,15 @@ impl AgentState {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut out = serializer.serialize_struct("AgentState", 10)?;
+        let mut out = serializer.serialize_struct("AgentState", 11)?;
         out.serialize_field("session_id", &self.session_id)?;
         out.serialize_field("user_id", &self.user_id)?;
         out.serialize_field("summary", &self.summary)?;
         out.serialize_field("reply_id", &self.reply_id)?;
         out.serialize_field("cur_iter", &self.cur_iter)?;
+        if let Some(transcript) = &self.final_answer_retry {
+            out.serialize_field("final_answer_retry", transcript)?;
+        }
         out.serialize_field("shutdown_interrupted", &self.shutdown_interrupted)?;
         out.serialize_field("permission_context", &self.permission_context)?;
         out.serialize_field("tool_context", &self.tool_context)?;
@@ -134,6 +147,14 @@ impl AgentState {
     }
     pub fn set_cur_iter(&mut self, v: i32) {
         self.cur_iter = v;
+    }
+    /// The pending final-answer gate retry transcript, if any.
+    pub fn final_answer_retry(&self) -> Option<&[Msg]> {
+        self.final_answer_retry.as_deref()
+    }
+    /// Sets (or clears) the pending final-answer gate retry transcript.
+    pub fn set_final_answer_retry(&mut self, transcript: Option<Vec<Msg>>) {
+        self.final_answer_retry = transcript;
     }
     pub fn shutdown_interrupted(&self) -> bool {
         self.shutdown_interrupted
@@ -183,6 +204,7 @@ pub struct AgentStateBuilder {
     context: Option<Arc<Vec<Msg>>>,
     reply_id: Option<String>,
     cur_iter: i32,
+    final_answer_retry: Option<Vec<Msg>>,
     shutdown_interrupted: bool,
     permission_context: Option<Arc<PermissionContextState>>,
     tool_context: Option<Arc<ToolContextState>>,
@@ -222,6 +244,10 @@ impl AgentStateBuilder {
         self.cur_iter = v;
         self
     }
+    pub fn final_answer_retry(mut self, transcript: Option<Vec<Msg>>) -> Self {
+        self.final_answer_retry = transcript;
+        self
+    }
     pub fn shutdown_interrupted(mut self, v: bool) -> Self {
         self.shutdown_interrupted = v;
         self
@@ -251,6 +277,7 @@ impl AgentStateBuilder {
             context: self.context.unwrap_or(def.context),
             reply_id: self.reply_id.unwrap_or(def.reply_id),
             cur_iter: self.cur_iter,
+            final_answer_retry: self.final_answer_retry,
             shutdown_interrupted: self.shutdown_interrupted,
             permission_context: self.permission_context.unwrap_or(def.permission_context),
             tool_context: self.tool_context.unwrap_or(def.tool_context),
@@ -288,5 +315,32 @@ mod tests {
         // The conversation is the one thing missing, and it is not empty in the full form.
         assert!(full.get("context").is_some());
         assert!(without.get("context").is_none());
+    }
+
+    #[test]
+    fn final_answer_retry_round_trips_and_stays_absent_when_none() {
+        let transcript = vec![Msg::assistant("draft"), Msg::user("fix it")];
+        let pending = AgentState::builder()
+            .final_answer_retry(Some(transcript.clone()))
+            .build();
+        let json = pending.to_json().expect("json");
+        assert!(
+            json.contains("\"final_answer_retry\""),
+            "the serde key is final_answer_retry: {json}"
+        );
+        let restored = AgentState::from_json_str(&json).expect("restore");
+        assert_eq!(restored, pending);
+        assert_eq!(restored.final_answer_retry(), Some(transcript.as_slice()));
+        // The checkpoint form leaves out only the conversation, never this field.
+        let sans = serde_json::to_value(SansContext(&pending)).expect("sans context");
+        assert!(sans.get("final_answer_retry").is_some());
+
+        let idle = AgentState::default();
+        assert!(idle.final_answer_retry().is_none());
+        let idle_json = idle.to_json().expect("json");
+        assert!(
+            !idle_json.contains("final_answer_retry"),
+            "an absent transcript must be omitted: {idle_json}"
+        );
     }
 }

@@ -37,7 +37,9 @@ use crate::message::{
     ToolErrorKind, ToolResultBlock, ToolResultState, ToolUseBlock,
 };
 use crate::middleware::{
-    ActingInput, ActingResultsHandle, AgentInput, EventStream, ExtensionPoint, MiddlewareChain,
+    append_pending_retry, is_gate_error, observe_rejected, pending_transcript, retries_honored,
+    retry_event, reviewing_event, ActingInput, ActingResultsHandle, AgentInput, EventStream,
+    ExtensionPoint, FinalAnswerGate, FinalAnswerVerdict, FinishReason, MiddlewareChain,
     ModelCallInput, Next, ReasoningInput,
 };
 use crate::model::{ExecutionConfig, GenerateOptions, Model, ModelUtils};
@@ -689,7 +691,9 @@ impl ReActAgent {
     /// creating a new session, mirroring `ReActAgent#clearContext`. The session id
     /// and persisted state metadata are preserved; only the message history is reset.
     pub fn clear_context(&self) {
-        self.core.state.lock().unwrap().context_mut().clear();
+        let mut state = self.core.state.lock().unwrap();
+        state.context_mut().clear();
+        state.set_final_answer_retry(None);
     }
 
     /// Clears the model-visible context for the session identified by `session_id`.
@@ -700,6 +704,7 @@ impl ReActAgent {
             return false;
         }
         state.context_mut().clear();
+        state.set_final_answer_retry(None);
         true
     }
 
@@ -1312,6 +1317,13 @@ impl ReActAgent {
                 .await
             {
                 Ok(reply) => Ok(reply),
+                // A gate-raised failure (consultation error, tripped fuse, or a replacement
+                // breaking the JSON contract) fails the call: the fallback re-runs the model,
+                // which would silently overturn the gate's verdict. A pause is control flow and
+                // propagates too (Java `doStructuredCall`).
+                Err(error) if is_gate_error(&error) || matches!(error, Error::HostPaused) => {
+                    Err(error)
+                }
                 Err(e) => {
                     // A rejected native response (transport error, empty/invalid JSON or
                     // schema-invalid) falls back to the synthetic tool path; the rejected
@@ -1417,115 +1429,339 @@ impl ReActAgent {
         // Number of retries spent steering the model toward `generate_response` without a
         // tool call. Capped at 3 (Java `soForceToolChoiceCount`) to avoid an endless loop.
         let mut force_retries = 0u32;
-        for _ in 0..self.core.max_iters {
-            let mut msgs = self.core.state.lock().unwrap().context().to_vec();
-            // Append the transient reminder to the request-local copy only.
-            msgs.push(so_reminder.clone());
-            let model = self.core.model.lock().unwrap().clone();
-            let mut options = GenerateOptions::builder()
-                .model_name(model.model_name())
-                .build();
-            // From the first retry on, force the tool when the provider supports it.
-            if force_retries > 0 && model.supports_tool_choice_specific() {
-                options.tool_choice = Some(crate::model::ToolChoice::specific(
-                    STRUCTURED_OUTPUT_TOOL_NAME,
-                ));
-            }
-            let input = ModelCallInput::new(msgs, tools.clone(), options, Arc::clone(&model));
-            // The reminder and the `generate_response` schema travel *into* preparation,
-            // so the prepared request is the one the provider actually receives
-            // (Java 51a74e2ef: append reminder/schema -> prepare -> model).
-            let msg = model_call_through_chain(&self.core, &ctx, input).await?;
-            self.core
-                .state
-                .lock()
-                .unwrap()
-                .context_mut()
-                .push(msg.clone());
-
-            let mut gen_called = false;
-            for tc in msg.tool_use_blocks() {
-                if tc.name == STRUCTURED_OUTPUT_TOOL_NAME {
-                    // No delta channel here: the structured-output retry path is not
-                    // streamed, so the emitter (still carrying the call id) discards.
-                    let tctx =
-                        tool_execution_context(tc, Default::default(), &None, None, "", None);
-                    if let Ok(rb) = toolkit.call_tool(tc, tctx).await {
-                        // Bind the call id/name like the acting path does: the cleanup that
-                        // follows the structured reply identifies these results by name.
-                        let bound = bind_result(tc, rb);
-                        self.core.state.lock().unwrap().context_mut().push(
-                            Msg::builder()
-                                .role(MsgRole::Tool)
-                                .content(vec![ContentBlock::ToolResult(bound)])
-                                .build(),
-                        );
-                    }
-                    gen_called = true;
+        // The per-call final-answer gate chain (certified delivery for the fallback completion).
+        let gate = FinalAnswerGate::from_chain(&self.core.middleware_chain);
+        let mut reply: Option<Msg> = None;
+        let mut iterations_left = self.core.max_iters;
+        'certify: loop {
+            while iterations_left > 0 {
+                iterations_left -= 1;
+                let mut msgs = self.core.state.lock().unwrap().context().to_vec();
+                // Append the transient reminder to the request-local copy only.
+                msgs.push(so_reminder.clone());
+                let model = self.core.model.lock().unwrap().clone();
+                let mut options = GenerateOptions::builder()
+                    .model_name(model.model_name())
+                    .build();
+                // From the first retry on, force the tool when the provider supports it.
+                if force_retries > 0 && model.supports_tool_choice_specific() {
+                    options.tool_choice = Some(crate::model::ToolChoice::specific(
+                        STRUCTURED_OUTPUT_TOOL_NAME,
+                    ));
                 }
-            }
-            if gen_called {
-                so_reply = Some(msg.clone());
-                break;
-            }
-            // The model finished without calling `generate_response`.
-            // Keep the first non-empty text seen so a lenient final parse is still possible
-            // (existing behaviour), then force a retry (up to 3) with a forced tool choice.
-            if last_text.is_empty() {
-                last_text = msg.text_content();
-            }
-            if msg.tool_use_blocks().next().is_none() {
-                force_retries += 1;
-                if force_retries > MAX_STRUCTURED_OUTPUT_FORCE_RETRIES {
-                    tracing::warn!(
+                let input = ModelCallInput::new(msgs, tools.clone(), options, Arc::clone(&model));
+                // The reminder and the `generate_response` schema travel *into* preparation,
+                // so the prepared request is the one the provider actually receives
+                // (Java 51a74e2ef: append reminder/schema -> prepare -> model).
+                let msg = model_call_through_chain(&self.core, &ctx, input).await?;
+                self.core
+                    .state
+                    .lock()
+                    .unwrap()
+                    .context_mut()
+                    .push(msg.clone());
+
+                let mut gen_called = false;
+                for tc in msg.tool_use_blocks() {
+                    if tc.name == STRUCTURED_OUTPUT_TOOL_NAME {
+                        // No delta channel here: the structured-output retry path is not
+                        // streamed, so the emitter (still carrying the call id) discards.
+                        let tctx =
+                            tool_execution_context(tc, Default::default(), &None, None, "", None);
+                        if let Ok(rb) = toolkit.call_tool(tc, tctx).await {
+                            // Bind the call id/name like the acting path does: the cleanup that
+                            // follows the structured reply identifies these results by name.
+                            let bound = bind_result(tc, rb);
+                            self.core.state.lock().unwrap().context_mut().push(
+                                Msg::builder()
+                                    .role(MsgRole::Tool)
+                                    .content(vec![ContentBlock::ToolResult(bound)])
+                                    .build(),
+                            );
+                        }
+                        gen_called = true;
+                    }
+                }
+                if gen_called {
+                    so_reply = Some(msg.clone());
+                    // Build the completion candidate from the `generate_response` payload, carrying
+                    // the identity and token accounting of the round that produced it.
+                    let structured = captured.lock().unwrap().clone();
+                    let text = match &structured {
+                        Some(value) => serde_json::to_string(value).unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let mut builder = Msg::builder()
+                        .role(MsgRole::Assistant)
+                        .content(vec![ContentBlock::Text(TextBlock::new(text))]);
+                    if let Some(src) = &so_reply {
+                        builder = builder.id(src.id()).timestamp(src.timestamp());
+                        if let Some(usage) = src.usage() {
+                            builder = builder.usage(*usage);
+                        }
+                    }
+                    let mut candidate = builder.build();
+                    if let Some(value) = structured {
+                        candidate = candidate.with_structured_data(value);
+                    }
+                    // The `generate_response` scaffolding is internal: drop it from the conversation
+                    // before the gate decides (Java `compressStructuredOutputContext`).
+                    {
+                        let mut state = self.core.state.lock().unwrap();
+                        compress_structured_output_context(&mut state);
+                    }
+                    if !gate.active() {
+                        let mut state = self.core.state.lock().unwrap();
+                        state.context_mut().push(candidate.clone());
+                        reply = Some(candidate);
+                        break;
+                    }
+                    // Certified delivery: the completed structured answer passes the final-answer
+                    // gate before delivery. A veto re-enters reasoning, so the session keeps only
+                    // the certified answer (Java `certifyFallbackCompletion`).
+                    emit_public(&ctx, reviewing_event());
+                    let retry_count = {
+                        let state = self.core.state.lock().unwrap();
+                        retries_honored(state.final_answer_retry())
+                    };
+                    let verdict = match gate
+                        .consult(&ctx, &candidate, retry_count, FinishReason::FinalAnswer)
+                        .await
+                    {
+                        Ok(verdict) => verdict,
+                        Err(error) => {
+                            // Fail closed: the retry transcript does not outlive a failed gate (a
+                            // host pause keeps it for the resumed invocation).
+                            if !matches!(error, Error::HostPaused) {
+                                self.core.state.lock().unwrap().set_final_answer_retry(None);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    match verdict {
+                        FinalAnswerVerdict::Accept(accepted) => {
+                            let mut state = self.core.state.lock().unwrap();
+                            state.set_final_answer_retry(None);
+                            state.context_mut().push(accepted.clone());
+                            reply = Some(accepted);
+                            break;
+                        }
+                        FinalAnswerVerdict::AcceptReplacement(replacement) => {
+                            // A replacement breaking the JSON contract fails closed before landing.
+                            let parsed = validate_structured_replacement(
+                                &replacement,
+                                &schema,
+                                self.core.validate_structured_output,
+                            )
+                            .and_then(|()| {
+                                serde_json::from_str(&replacement.text_content()).map_err(|error| {
+                                    format!("Structured output is not valid JSON: {error}")
+                                })
+                            });
+                            let parsed = match parsed {
+                                Ok(parsed) => parsed,
+                                Err(message) => {
+                                    self.core.state.lock().unwrap().set_final_answer_retry(None);
+                                    return Err(Error::Agent(format!(
+                                    "Final-answer gate replacement breaks the structured-output \
+                                     contract: {message}"
+                                )));
+                                }
+                            };
+                            let landed = replacement.with_structured_data(parsed);
+                            let mut state = self.core.state.lock().unwrap();
+                            state.set_final_answer_retry(None);
+                            state.context_mut().push(landed.clone());
+                            reply = Some(landed);
+                            break;
+                        }
+                        FinalAnswerVerdict::Retry(feedback) => {
+                            let retry = retry_count + 1;
+                            emit_public(&ctx, retry_event(retry, FinishReason::FinalAnswer));
+                            observe_rejected(&ctx, &candidate, retry)?;
+                            let pending = self
+                                .core
+                                .state
+                                .lock()
+                                .unwrap()
+                                .final_answer_retry()
+                                .map(|pending| pending.to_vec());
+                            let transcript =
+                                pending_transcript(pending.as_deref(), &candidate, &feedback);
+                            self.core
+                                .state
+                                .lock()
+                                .unwrap()
+                                .set_final_answer_retry(Some(transcript));
+                            // A vetoed round must call `generate_response` again on the retry; the
+                            // retry round is not cut short by `max_iters`.
+                            *captured.lock().unwrap() = None;
+                            so_reply = None;
+                            last_text.clear();
+                            force_retries = 0;
+                            iterations_left += 1;
+                            continue;
+                        }
+                    }
+                }
+                // The model finished without calling `generate_response`.
+                // Keep the first non-empty text seen so a lenient final parse is still possible
+                // (existing behaviour), then force a retry (up to 3) with a forced tool choice.
+                if last_text.is_empty() {
+                    last_text = msg.text_content();
+                }
+                if msg.tool_use_blocks().next().is_none() {
+                    force_retries += 1;
+                    if force_retries > MAX_STRUCTURED_OUTPUT_FORCE_RETRIES {
+                        tracing::warn!(
                         "structured output: model did not call `generate_response` after {} forced retries; returning unstructured reply",
                         MAX_STRUCTURED_OUTPUT_FORCE_RETRIES
                     );
-                    break;
+                        break;
+                    }
+                }
+                // Other (non-structured) tool calls: keep looping, bounded by `max_iters`.
+            }
+
+            // A gate-certified (or gate-inactive) completion landed inside the loop.
+            if let Some(reply) = reply.take() {
+                return Ok(reply);
+            }
+
+            let structured = captured.lock().unwrap().clone().or_else(|| {
+                let t = last_text.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str(t).ok()
+                }
+            });
+            let text = match &structured {
+                Some(v) => serde_json::to_string(v).unwrap_or_default(),
+                None => last_text.clone(),
+            };
+            let mut builder = Msg::builder()
+                .role(MsgRole::Assistant)
+                .content(vec![ContentBlock::Text(TextBlock::new(text))]);
+            // Rebuilding the reply must not mint a fresh id/timestamp nor drop the token
+            // usage: those belong to the original reply (Java `extractResponseData`, commit
+            // c2ff087ca). Only reached once the `generate_response` tool actually ran
+            // (Java's `soCompleted` guard).
+            if let Some(src) = &so_reply {
+                builder = builder.id(src.id()).timestamp(src.timestamp());
+                if let Some(usage) = src.usage() {
+                    builder = builder.usage(*usage);
                 }
             }
-            // Other (non-structured) tool calls: keep looping, bounded by `max_iters`.
-        }
+            let mut final_reply = builder.build();
+            if let Some(s) = structured {
+                final_reply = final_reply.with_structured_data(s);
+            }
 
-        let structured = captured.lock().unwrap().clone().or_else(|| {
-            let t = last_text.trim();
-            if t.is_empty() {
-                None
-            } else {
-                serde_json::from_str(t).ok()
+            // A lenient fallback completion (the model never called `generate_response`) is still
+            // a delivered final answer: certify it through the same gate before landing.
+            if gate.active() {
+                emit_public(&ctx, reviewing_event());
+                let retry_count = {
+                    let state = self.core.state.lock().unwrap();
+                    retries_honored(state.final_answer_retry())
+                };
+                let verdict = match gate
+                    .consult(&ctx, &final_reply, retry_count, FinishReason::FinalAnswer)
+                    .await
+                {
+                    Ok(verdict) => verdict,
+                    Err(error) => {
+                        // Fail closed: the retry transcript does not outlive a failed gate (a
+                        // host pause keeps it for the resumed invocation).
+                        if !matches!(error, Error::HostPaused) {
+                            self.core.state.lock().unwrap().set_final_answer_retry(None);
+                        }
+                        return Err(error);
+                    }
+                };
+                match verdict {
+                    FinalAnswerVerdict::Accept(accepted) => {
+                        self.core.state.lock().unwrap().set_final_answer_retry(None);
+                        if so_reply.is_some() {
+                            let mut state = self.core.state.lock().unwrap();
+                            compress_structured_output_context(&mut state);
+                            state.context_mut().push(accepted.clone());
+                        }
+                        return Ok(accepted);
+                    }
+                    FinalAnswerVerdict::AcceptReplacement(replacement) => {
+                        let parsed = validate_structured_replacement(
+                            &replacement,
+                            &schema,
+                            self.core.validate_structured_output,
+                        )
+                        .and_then(|()| {
+                            serde_json::from_str::<serde_json::Value>(&replacement.text_content())
+                                .map_err(|error| {
+                                    format!("Structured output is not valid JSON: {error}")
+                                })
+                        });
+                        let parsed = match parsed {
+                            Ok(parsed) => parsed,
+                            Err(message) => {
+                                self.core.state.lock().unwrap().set_final_answer_retry(None);
+                                return Err(Error::Agent(format!(
+                                    "Final-answer gate replacement breaks the structured-output \
+                                 contract: {message}"
+                                )));
+                            }
+                        };
+                        let landed = replacement.with_structured_data(parsed);
+                        self.core.state.lock().unwrap().set_final_answer_retry(None);
+                        if so_reply.is_some() {
+                            let mut state = self.core.state.lock().unwrap();
+                            compress_structured_output_context(&mut state);
+                            state.context_mut().push(landed.clone());
+                        }
+                        return Ok(landed);
+                    }
+                    FinalAnswerVerdict::Retry(feedback) => {
+                        let retry = retry_count + 1;
+                        emit_public(&ctx, retry_event(retry, FinishReason::FinalAnswer));
+                        observe_rejected(&ctx, &final_reply, retry)?;
+                        let pending = self
+                            .core
+                            .state
+                            .lock()
+                            .unwrap()
+                            .final_answer_retry()
+                            .map(|pending| pending.to_vec());
+                        let transcript =
+                            pending_transcript(pending.as_deref(), &final_reply, &feedback);
+                        self.core
+                            .state
+                            .lock()
+                            .unwrap()
+                            .set_final_answer_retry(Some(transcript));
+                        // A vetoed lenient completion re-enters the fallback loop; the retry round
+                        // is not cut short by `max_iters`.
+                        *captured.lock().unwrap() = None;
+                        so_reply = None;
+                        last_text.clear();
+                        force_retries = 0;
+                        iterations_left += 1;
+                        continue 'certify;
+                    }
+                }
             }
-        });
-        let text = match &structured {
-            Some(v) => serde_json::to_string(v).unwrap_or_default(),
-            None => last_text,
-        };
-        let mut builder = Msg::builder()
-            .role(MsgRole::Assistant)
-            .content(vec![ContentBlock::Text(TextBlock::new(text))]);
-        // Rebuilding the reply must not mint a fresh id/timestamp nor drop the token
-        // usage: those belong to the original reply (Java `extractResponseData`, commit
-        // c2ff087ca). Only reached once the `generate_response` tool actually ran
-        // (Java's `soCompleted` guard).
-        if let Some(src) = &so_reply {
-            builder = builder.id(src.id()).timestamp(src.timestamp());
-            if let Some(usage) = src.usage() {
-                builder = builder.usage(*usage);
+
+            if so_reply.is_some() {
+                // The `generate_response` scaffolding is internal: drop it from the conversation
+                // and keep only what the next turn must see. Mixed messages keep their business
+                // tool calls, otherwise their results are left without the call that produced
+                // them (Java `compressStructuredOutputContext` + appending the final reply).
+                let mut state = self.core.state.lock().unwrap();
+                compress_structured_output_context(&mut state);
+                state.context_mut().push(final_reply.clone());
             }
+            return Ok(final_reply);
         }
-        let mut reply = builder.build();
-        if let Some(s) = structured {
-            reply = reply.with_structured_data(s);
-        }
-        if so_reply.is_some() {
-            // The `generate_response` scaffolding is internal: drop it from the conversation
-            // and keep only what the next turn must see. Mixed messages keep their business
-            // tool calls, otherwise their results are left without the call that produced
-            // them (Java `compressStructuredOutputContext` + appending the final reply).
-            let mut state = self.core.state.lock().unwrap();
-            compress_structured_output_context(&mut state);
-            state.context_mut().push(reply.clone());
-        }
-        Ok(reply)
     }
 
     fn new_context(&self, input: &AgentInput) -> crate::agent::RuntimeContext {
@@ -2080,6 +2316,13 @@ async fn run_agent_loop(
     core.middleware_chain
         .notify_agent_state_ready(ctx, &mut state, &mut messages);
 
+    // A user message starts a fresh turn: a retry transcript an earlier call left pending
+    // belonged to the previous one (Java `opensNewUserTurn`). Tool results and confirmations
+    // go on with the turn instead.
+    if opens_new_user_turn(&messages) {
+        state.set_final_answer_retry(None);
+    }
+
     // Mirrors Java `doCallInner`: when the previous turn left unresolved tool calls,
     // decide how to proceed *before* appending the new input. Three of Java's four
     // branches are ported — recovery (patch orphans), the fail-fast guard below, and
@@ -2171,6 +2414,9 @@ async fn run_agent_loop(
     // Snapshot plan mode so a plan-control tool's direct write to the shared state can
     // be detected and carried over (the loop otherwise runs on a private clone).
     let plan_mode_at_start = state.plan_mode_context.clone();
+    // The call's `OnFinalAnswer` gate chain and its per-call usage accumulation (Java
+    // `FinalAnswerGateEngine`), frozen from the built middleware chain.
+    let mut final_answer_gate = FinalAnswerGate::from_chain(&core.middleware_chain);
     let mut result = match execute_iteration(
         core,
         ctx,
@@ -2178,6 +2424,7 @@ async fn run_agent_loop(
         entry_iter,
         system_msg.as_ref(),
         continue_acting,
+        &mut final_answer_gate,
     )
     .await
     {
@@ -2194,8 +2441,16 @@ async fn run_agent_loop(
     // close that follows.
     while session_continues(ctx, &result).await? {
         let next = state.cur_iter() + 1;
-        result = match execute_iteration(core, ctx, &mut state, next, system_msg.as_ref(), false)
-            .await
+        result = match execute_iteration(
+            core,
+            ctx,
+            &mut state,
+            next,
+            system_msg.as_ref(),
+            false,
+            &mut final_answer_gate,
+        )
+        .await
         {
             Err(Error::Interrupted(_)) => Ok(reconcile_interrupted(&mut state)),
             other => other,
@@ -2323,11 +2578,19 @@ async fn execute_iteration(
     mut iter: i32,
     system_msg: Option<&Msg>,
     mut continue_acting: bool,
+    gate: &mut FinalAnswerGate,
 ) -> Result<Msg> {
     // Whether a provider-side "unknown tool" rejection was already answered and retried in this
     // pass. One retry is enough to break the loop: a second identical rejection is a real
     // configuration error, not a bad model choice (#3102).
     let mut unknown_tool_retried = false;
+    // Set when a gate veto re-enters reasoning: the retried reasoning step must not be cut
+    // short by the iteration budget (Java `ReasoningStep(iter, ignoreMaxIters = true)`). The
+    // retry does not consume an iteration; steps after a tool call are bounded again.
+    let mut ignore_max_iters = false;
+    // Whether certified delivery is on for this call (some middleware participates at
+    // `OnFinalAnswer`); it does not change during the call, so read it once.
+    let gate_active = gate.active();
     loop {
         // A resumed invocation enters in the acting phase (Java `resumeAgent`): the last
         // assistant message already carries the calls the previous turn never ran, and the
@@ -2339,7 +2602,18 @@ async fn execute_iteration(
             Vec::new()
         };
         let (msg, has_tool_calls, round_calls) = if resumed.is_empty() {
-            let msg = match reasoning_phase(core, ctx, state, iter, system_msg).await {
+            let retry_ignores_max_iters = std::mem::take(&mut ignore_max_iters);
+            let msg = match reasoning_phase(
+                core,
+                ctx,
+                state,
+                iter,
+                system_msg,
+                retry_ignores_max_iters,
+                gate_active,
+            )
+            .await
+            {
                 Ok(msg) => msg,
                 // A provider that refuses the request because the call it was asked to run names
                 // a tool it does not know is reporting a bad tool call, not an outage. Answer it
@@ -2375,28 +2649,58 @@ async fn execute_iteration(
                 resumed,
             )
         };
+        // Cumulative usage over this call's attempts (Java `accumulateUsage`), handed to
+        // every gate consultation.
+        gate.accumulate_usage(msg.chat_usage());
         let reason = msg.generate_reason();
         let outcome = match reason {
             GenerateReason::ModelStop | GenerateReason::ToolCalls => {
                 if has_tool_calls {
-                    let outcome = acting_phase(core, ctx, state).await?;
+                    let outcome = acting_phase(core, ctx, state, gate_active).await?;
                     iter += 1;
                     outcome
                 } else {
-                    return Ok(msg);
+                    match settle_final_answer(
+                        core,
+                        ctx,
+                        state,
+                        gate,
+                        msg,
+                        FinishReason::FinalAnswer,
+                    )
+                    .await?
+                    {
+                        Settled::Accepted(final_msg) => return Ok(final_msg),
+                        Settled::Retry => {
+                            ignore_max_iters = true;
+                            continue;
+                        }
+                    }
                 }
             }
             // A stop requested by a hook/middleware ends the turn here: acting on the
             // message would keep running exactly the work the stop asked to abandon.
             GenerateReason::ReasoningStopRequested
             | GenerateReason::ActingStopRequested
-            | GenerateReason::MiddlewareStopRequested
-            | GenerateReason::MaxIterations => {
+            | GenerateReason::MiddlewareStopRequested => {
                 return Ok(msg);
+            }
+            // Iterations exhausted: the forced summary is a final-answer exit and passes the
+            // gate (a retry re-enters reasoning without consuming the budget).
+            GenerateReason::MaxIterations => {
+                match settle_final_answer(core, ctx, state, gate, msg, FinishReason::MaxIterations)
+                    .await?
+                {
+                    Settled::Accepted(final_msg) => return Ok(final_msg),
+                    Settled::Retry => {
+                        ignore_max_iters = true;
+                        continue;
+                    }
+                }
             }
             _ => {
                 if has_tool_calls {
-                    let outcome = acting_phase(core, ctx, state).await?;
+                    let outcome = acting_phase(core, ctx, state, gate_active).await?;
                     iter += 1;
                     outcome
                 } else {
@@ -2435,13 +2739,222 @@ async fn execute_iteration(
             // external-resume path.
             let closing = build_return_direct_result(ctx, &outcome.results);
             state.context_mut().push(closing.clone());
-            publish_return_direct_text_events(ctx, &closing);
-            return Ok(closing);
+            match settle_final_answer(core, ctx, state, gate, closing, FinishReason::ReturnDirect)
+                .await?
+            {
+                // The closing text is projected by `settle_final_answer` (post-gate for
+                // returnDirect, gate or not).
+                Settled::Accepted(final_msg) => return Ok(final_msg),
+                Settled::Retry => {
+                    ignore_max_iters = true;
+                    continue;
+                }
+            }
         }
         if outcome.suspended {
             return Ok(msg.with_generate_reason(GenerateReason::ToolSuspended));
         }
     }
+}
+
+/// The outcome of consulting the `OnFinalAnswer` chain about a terminal candidate.
+enum Settled {
+    /// The certified answer (the candidate or a gate replacement).
+    Accepted(Msg),
+    /// The candidate was vetoed: the pending transcript is on the state and reasoning
+    /// re-enters.
+    Retry,
+}
+
+/// Settles one terminal final-answer candidate through the `OnFinalAnswer` gate chain.
+///
+/// Mirrors the parts of Java `FinalAnswerGateEngine.gate`/`land`/`applyRetry` that C2 owns:
+/// - no middleware declared `OnFinalAnswer` → the candidate is accepted unchanged;
+/// - accepted → the retry transcript (if any) is cleared and the certified message (possibly
+///   replaced) takes the candidate's place in `state.context`, stamped for the exit it came
+///   from (the `returnDirect` closing marks, the `MaxIterations` reason);
+/// - vetoed → the rejected candidate stays out of the conversation, the pending transcript
+///   (previous rounds + rejected draft + merged feedback, all request-only synthetic) is stored
+///   in `state.final_answer_retry`, and the caller re-enters reasoning;
+/// - a gate error or the tripped retry fuse fails the call closed (the pending transcript is
+///   cleared unless the host paused the invocation).
+async fn settle_final_answer(
+    core: &Arc<AgentCore>,
+    ctx: &crate::agent::RuntimeContext,
+    state: &mut AgentState,
+    gate: &FinalAnswerGate,
+    candidate: Msg,
+    finish_reason: FinishReason,
+) -> Result<Settled> {
+    if !gate.active() {
+        // Without a gate the live stream already delivered the answer; the returnDirect
+        // closing message is the one exit whose text was never streamed live, so it is
+        // projected here (Java `projectLanded`).
+        if finish_reason == FinishReason::ReturnDirect {
+            project_certified(ctx, &candidate, true);
+        }
+        return Ok(Settled::Accepted(candidate));
+    }
+    // The reasoning phase appended the candidate to the conversation; the gate judges it
+    // before it becomes history (Java adds it only in `land`). Take it back out while
+    // consulting, keeping the shared state the gates may inspect in step.
+    if state
+        .context()
+        .last()
+        .is_some_and(|message| message.id == candidate.id)
+    {
+        state.context_mut().pop();
+        publish_context(core, state);
+    }
+    // Certified delivery: the public stream sees a reviewing placeholder before the verdict
+    // (Java `FinalAnswerGateEngine.ask`).
+    emit_public(ctx, reviewing_event());
+    let retry_count = retries_honored(state.final_answer_retry());
+    match gate
+        .consult(ctx, &candidate, retry_count, finish_reason)
+        .await
+    {
+        Ok(FinalAnswerVerdict::Accept(accepted)) => {
+            land_final_answer(core, ctx, state, accepted, finish_reason)
+        }
+        Ok(FinalAnswerVerdict::AcceptReplacement(replacement)) => {
+            // A replacement breaking the structured-output contract fails closed: this is the
+            // accept transform of Java `gate`, whose failure on a replacement is a gate error
+            // (no fallback re-run, nothing lands). The turn's retry transcript does not outlive
+            // the failed gate.
+            if let Some(schema) = ctx
+                .response_format
+                .as_ref()
+                .and_then(|format| format.json_schema.as_ref())
+            {
+                if let Err(message) = validate_structured_replacement(
+                    &replacement,
+                    schema,
+                    core.validate_structured_output,
+                ) {
+                    state.set_final_answer_retry(None);
+                    publish_final_answer_retry(core, state);
+                    return Err(Error::Agent(format!(
+                        "Final-answer gate replacement breaks the structured-output contract: \
+                         {message}"
+                    )));
+                }
+            }
+            land_final_answer(core, ctx, state, replacement, finish_reason)
+        }
+        Ok(FinalAnswerVerdict::Retry(feedback)) => {
+            let retry = retry_count + 1;
+            // Observation event first, then the journal-only audit of the rejected draft
+            // (Java `FinalAnswerGateEngine.applyRetry`).
+            emit_public(ctx, retry_event(retry, finish_reason));
+            observe_rejected(ctx, &candidate, retry)?;
+            let transcript = pending_transcript(state.final_answer_retry(), &candidate, &feedback);
+            state.set_final_answer_retry(Some(transcript));
+            publish_context(core, state);
+            publish_final_answer_retry(core, state);
+            Ok(Settled::Retry)
+        }
+        Err(error) => {
+            // Fail closed: the turn's retry transcript does not outlive the failed gate. A
+            // host pause is a suspension and keeps it for the resumed invocation.
+            if !matches!(error, Error::HostPaused) {
+                state.set_final_answer_retry(None);
+                publish_final_answer_retry(core, state);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Lands an accepted (possibly replaced) final-answer candidate: stamps the exit's
+/// `GenerateReason`, clears the pending retry transcript, memorizes the message, and projects
+/// the certified content when live streaming was withheld. Mirrors Java
+/// `FinalAnswerGateEngine.land` + `projectLanded`.
+fn land_final_answer(
+    core: &Arc<AgentCore>,
+    ctx: &crate::agent::RuntimeContext,
+    state: &mut AgentState,
+    accepted: Msg,
+    finish_reason: FinishReason,
+) -> Result<Settled> {
+    let accepted = match finish_reason {
+        FinishReason::ReturnDirect => as_return_direct_close(accepted),
+        FinishReason::MaxIterations => accepted.with_generate_reason(GenerateReason::MaxIterations),
+        FinishReason::FinalAnswer => accepted,
+    };
+    state.set_final_answer_retry(None);
+    state.context_mut().push(accepted.clone());
+    publish_context(core, state);
+    publish_final_answer_retry(core, state);
+    // The gate withheld the live answer content of every round: project the certified content
+    // now. A returnDirect closing (replacement or not) always keeps the audit marker.
+    project_certified(ctx, &accepted, finish_reason == FinishReason::ReturnDirect);
+    Ok(Settled::Accepted(accepted))
+}
+
+/// Validates a gate replacement against the call's structured-output schema: the replacement
+/// text must be valid JSON (and schema-valid when validation is enabled). A plain-text
+/// replacement must never ship as a typed result (Java `wrapStructuredResult`).
+fn validate_structured_replacement(
+    replacement: &Msg,
+    schema: &JsonSchema,
+    validate: bool,
+) -> std::result::Result<(), String> {
+    let text = replacement.text_content();
+    if text.trim().is_empty() {
+        return Err("Structured output is empty".to_string());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("Structured output is not valid JSON: {error}"))?;
+    if validate {
+        if let Some(error) =
+            crate::tool::ToolValidator::validate_json_output(&parsed, &schema.schema)
+        {
+            return Err(format!(
+                "Structured output failed schema validation: {error}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Forwards one event to the public stream through the delta channel (if the call streams).
+fn emit_public(ctx: &crate::agent::RuntimeContext, event: AgentEvent) {
+    if let Some(tx) = &ctx.delta_tx {
+        let _ = tx.unbounded_send(Ok(event));
+    }
+}
+
+/// Keeps a message at the `returnDirect` exit within its contract: the closing message
+/// always carries `GenerateReason::ToolReturnDirect` and the marker metadata. Mirrors Java
+/// `asReturnDirectClose`.
+fn as_return_direct_close(mut replacement: Msg) -> Msg {
+    replacement.metadata.insert(
+        crate::message::metadata_keys::TOOL_RETURN_DIRECT.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    replacement.with_generate_reason(GenerateReason::ToolReturnDirect)
+}
+
+/// Mirrors the loop's pending final-answer retry transcript to the shared state so a gate
+/// consulting `ctx.state` sees the same bookkeeping the loop does.
+fn publish_final_answer_retry(core: &Arc<AgentCore>, state: &AgentState) {
+    let mut shared = core.state.lock().unwrap();
+    if shared.final_answer_retry != state.final_answer_retry {
+        shared.final_answer_retry = state.final_answer_retry.clone();
+    }
+}
+
+/// Whether any input message starts a fresh user turn (Java `CallExecution.opensNewUserTurn`):
+/// a user message that is not a tool-result carrier or a confirmation answer.
+fn opens_new_user_turn(messages: &[Msg]) -> bool {
+    messages.iter().any(|message| {
+        message.role() == MsgRole::User
+            && message.tool_result_blocks().next().is_none()
+            && !message
+                .metadata()
+                .contains_key(crate::message::metadata_keys::CONFIRM_RESULTS)
+    })
 }
 
 /// The result of one acting phase.
@@ -2494,79 +3007,105 @@ fn build_return_direct_result(
     builder.build()
 }
 
-/// Emits the standard text-block lifecycle (`TextBlockStart` → `TextBlockDelta` →
-/// `TextBlockEnd`) for a `returnDirect` closing message, so event-stream consumers
-/// (AG-UI, A2A, ...) see the same projection as for a model-generated final answer.
+/// Projects a certified message's content — thinking blocks first, then text blocks, each as
+/// a complete block lifecycle — into the public stream (Java
+/// `FinalAnswerGateEngine.project`).
 ///
-/// The delta carries the `generate_reason` metadata key set to `TOOL_RETURN_DIRECT`,
-/// letting observers distinguish "the model said this" from "a tool result was
-/// substituted for the model's final answer". Non-text blocks emit nothing and still
-/// travel via the message-level result event.
-fn publish_return_direct_text_events(ctx: &crate::agent::RuntimeContext, closing: &Msg) {
-    let reply_id = closing.id().to_string();
-    for block in closing.content() {
-        let ContentBlock::Text(t) = block else {
-            continue;
-        };
-        let block_id = uuid::Uuid::new_v4().to_string().replace('-', "");
-        let mut start = JsonMap::new();
-        start.insert(
-            "reply_id".to_string(),
-            serde_json::Value::String(reply_id.clone()),
-        );
-        start.insert(
-            "block_id".to_string(),
-            serde_json::Value::String(block_id.clone()),
-        );
-        start.insert(
-            "block_type".to_string(),
-            serde_json::Value::String("text".to_string()),
-        );
-        emit_delta(
-            &ctx.delta_tx,
-            AgentEvent::with_fields(AgentEventType::TextBlockStart, start),
-        );
-
-        let mut delta = JsonMap::new();
-        delta.insert(
-            "reply_id".to_string(),
-            serde_json::Value::String(reply_id.clone()),
-        );
-        delta.insert(
-            "block_id".to_string(),
-            serde_json::Value::String(block_id.clone()),
-        );
-        delta.insert(
-            "block_type".to_string(),
-            serde_json::Value::String("text".to_string()),
-        );
-        delta.insert(
-            "delta".to_string(),
-            serde_json::Value::String(t.text.clone()),
-        );
-        emit_delta(
-            &ctx.delta_tx,
-            AgentEvent::with_fields(AgentEventType::TextBlockDelta, delta).with_metadata(
-                crate::message::metadata_keys::EVENT_GENERATE_REASON,
-                serde_json::Value::String("TOOL_RETURN_DIRECT".to_string()),
-            ),
-        );
-
-        let mut end = JsonMap::new();
-        end.insert(
-            "reply_id".to_string(),
-            serde_json::Value::String(reply_id.clone()),
-        );
-        end.insert("block_id".to_string(), serde_json::Value::String(block_id));
-        end.insert(
-            "block_type".to_string(),
-            serde_json::Value::String("text".to_string()),
-        );
-        emit_delta(
-            &ctx.delta_tx,
-            AgentEvent::with_fields(AgentEventType::TextBlockEnd, end),
-        );
+/// Published straight to the delta channel, bypassing the live-content guard: this IS the
+/// certified content. Under `returnDirect` each delta carries the `generate_reason` metadata
+/// key set to `TOOL_RETURN_DIRECT`, letting observers distinguish "the model said this" from
+/// "a tool result was substituted for the model's final answer". Non-text blocks emit nothing
+/// and still travel via the message-level result event.
+fn project_certified(ctx: &crate::agent::RuntimeContext, certified: &Msg, return_direct: bool) {
+    let reply_id = certified.id().to_string();
+    let delta_reason = return_direct.then_some("TOOL_RETURN_DIRECT");
+    for block in certified.content() {
+        if let ContentBlock::Thinking(thinking) = block {
+            project_block(ctx, &reply_id, "thinking", &thinking.thinking, delta_reason);
+        }
     }
+    for block in certified.content() {
+        if let ContentBlock::Text(text) = block {
+            project_block(ctx, &reply_id, "text", &text.text, delta_reason);
+        }
+    }
+}
+
+/// Emits one complete block lifecycle (`Start` → `Delta` → `End`) for a certified block.
+fn project_block(
+    ctx: &crate::agent::RuntimeContext,
+    reply_id: &str,
+    block_type: &str,
+    content: &str,
+    delta_reason: Option<&str>,
+) {
+    let (start_type, delta_type, end_type) = if block_type == "thinking" {
+        (
+            AgentEventType::ThinkingBlockStart,
+            AgentEventType::ThinkingBlockDelta,
+            AgentEventType::ThinkingBlockEnd,
+        )
+    } else {
+        (
+            AgentEventType::TextBlockStart,
+            AgentEventType::TextBlockDelta,
+            AgentEventType::TextBlockEnd,
+        )
+    };
+    let block_id = uuid::Uuid::new_v4().to_string().replace('-', "");
+    let mut start = JsonMap::new();
+    start.insert(
+        "reply_id".to_string(),
+        serde_json::Value::String(reply_id.to_string()),
+    );
+    start.insert(
+        "block_id".to_string(),
+        serde_json::Value::String(block_id.clone()),
+    );
+    start.insert(
+        "block_type".to_string(),
+        serde_json::Value::String(block_type.to_string()),
+    );
+    emit_public(ctx, AgentEvent::with_fields(start_type, start));
+
+    let mut delta = JsonMap::new();
+    delta.insert(
+        "reply_id".to_string(),
+        serde_json::Value::String(reply_id.to_string()),
+    );
+    delta.insert(
+        "block_id".to_string(),
+        serde_json::Value::String(block_id.clone()),
+    );
+    delta.insert(
+        "block_type".to_string(),
+        serde_json::Value::String(block_type.to_string()),
+    );
+    delta.insert(
+        "delta".to_string(),
+        serde_json::Value::String(content.to_string()),
+    );
+    let event = AgentEvent::with_fields(delta_type, delta);
+    let event = match delta_reason {
+        Some(reason) => event.with_metadata(
+            crate::message::metadata_keys::EVENT_GENERATE_REASON,
+            serde_json::Value::String(reason.to_string()),
+        ),
+        None => event,
+    };
+    emit_public(ctx, event);
+
+    let mut end = JsonMap::new();
+    end.insert(
+        "reply_id".to_string(),
+        serde_json::Value::String(reply_id.to_string()),
+    );
+    end.insert("block_id".to_string(), serde_json::Value::String(block_id));
+    end.insert(
+        "block_type".to_string(),
+        serde_json::Value::String(block_type.to_string()),
+    );
+    emit_public(ctx, AgentEvent::with_fields(end_type, end));
 }
 
 /// Whether a tool result may participate in the `returnDirect` short-circuit: the
@@ -2616,6 +3155,8 @@ async fn reasoning_phase(
     state: &mut AgentState,
     iter: i32,
     system_msg: Option<&Msg>,
+    ignore_max_iters: bool,
+    gate_active: bool,
 ) -> Result<Msg> {
     // `ExecutionBoundary::Reasoning`: a host applies persistent input here, before this
     // iteration publishes the state and builds its model request.
@@ -2650,8 +3191,10 @@ async fn reasoning_phase(
     }
     crate::diag::mark("step:published");
     // The summarizing path is not a step: Java checks `maxIters` before `step(iter)`, so an
-    // over-budget iteration never opens a step boundary nor folds in guidance.
-    if iter >= core.max_iters {
+    // over-budget iteration never opens a step boundary nor folds in guidance. A reasoning
+    // step re-entered by a final-answer gate retry ignores the budget (Java
+    // `ReasoningStep(iter, ignoreMaxIters = true)`).
+    if !ignore_max_iters && iter >= core.max_iters {
         return summarizing(core, ctx, state).await;
     }
     // Step boundary plus mid-run guidance (Java `reasoning`): the recorder marks the step and
@@ -2730,7 +3273,7 @@ async fn reasoning_phase(
     // `ExecutionBoundary::Model`: the request is already built, so a hook that rewrites the
     // state here reaches the *next* iteration's request, exactly like Java's `MODEL` boundary.
     host_boundary(ctx, state, crate::agent::ExecutionBoundary::Model).await?;
-    let reasoning = run_reasoning(core, &call_ctx, input, Arc::clone(&model)).await;
+    let reasoning = run_reasoning(core, &call_ctx, input, Arc::clone(&model), gate_active).await;
     crate::diag::mark("step:reasoning_done");
     let final_msg = match reasoning {
         Ok(msg) => msg,
@@ -2913,6 +3456,8 @@ async fn model_call_through_chain(
             let core = Arc::clone(&core);
             let ctx = ctx.clone();
             let fut = async move {
+                // A pending final-answer retry transcript rides on the request only.
+                let mc_input = append_pending_retry(&ctx, mc_input);
                 // This path is not streamed, so nothing is emitted to a consumer and
                 // the retries stay allowed.
                 let msg = model_call_impl(&core, Some(&ctx), mc_input, false, |_| {}).await;
@@ -2985,6 +3530,7 @@ async fn run_reasoning(
     ctx: &crate::agent::RuntimeContext,
     input: ReasoningInput,
     model: Arc<dyn Model>,
+    suppress_live_answer: bool,
 ) -> Result<Msg> {
     let slot: Arc<Mutex<Option<Result<Msg>>>> = Arc::new(Mutex::new(None));
     let chain = Arc::clone(&core.middleware_chain);
@@ -2994,6 +3540,7 @@ async fn run_reasoning(
         let slot = Arc::clone(&slot);
         let core = Arc::clone(core);
         let delta_tx = delta_tx.clone();
+        let suppress_live_answer = suppress_live_answer;
         // The call context is cloned in: the model call runs on a `'static` future, so it
         // cannot borrow the caller's context.
         let ctx = ctx.clone();
@@ -3003,10 +3550,26 @@ async fn run_reasoning(
             let delta_tx = delta_tx.clone();
             let fut = async move {
                 crate::diag::mark("reasoning:provider");
+                // A pending final-answer retry transcript is request-only and appended here,
+                // at the innermost model call, so no middleware sees it and the already-sent
+                // prefix stays byte-identical (Java `appendPendingRetry`).
+                let mc_input = append_pending_retry(&ctx, mc_input);
                 // Deltas only reach a consumer when the agent-level stream has a
                 // channel; without one nothing is visible, so retries stay allowed.
                 let msg = model_call_impl(&core, Some(&ctx), mc_input, delta_tx.is_some(), |ev| {
                     if let Some(tx) = &delta_tx {
+                        // Certified delivery: while a gate is active, the live
+                        // answer content (text/thinking block lifecycles) of every
+                        // round is dropped, not buffered. The certified content is
+                        // projected after the verdict (Java
+                        // `FinalAnswerGateEngine.withheld`).
+                        if suppress_live_answer {
+                            if let Ok(event) = &ev {
+                                if is_live_answer_content(event.event_type()) {
+                                    return;
+                                }
+                            }
+                        }
                         let _ = tx.unbounded_send(ev);
                     }
                 })
@@ -3092,6 +3655,21 @@ async fn run_reasoning(
     }
     result
 }
+/// Whether the event is live answer content — a text/thinking block lifecycle event — the
+/// kinds certified delivery withholds from the public stream while the gate is active (Java
+/// `FinalAnswerGateEngine.isLiveAnswerContent`).
+fn is_live_answer_content(event_type: AgentEventType) -> bool {
+    matches!(
+        event_type,
+        AgentEventType::TextBlockStart
+            | AgentEventType::TextBlockDelta
+            | AgentEventType::TextBlockEnd
+            | AgentEventType::ThinkingBlockStart
+            | AgentEventType::ThinkingBlockDelta
+            | AgentEventType::ThinkingBlockEnd
+    )
+}
+
 /// Helper: emit an agent event through the delta_tx channel if available.
 fn emit_delta(
     delta_tx: &Option<futures::channel::mpsc::UnboundedSender<crate::error::Result<AgentEvent>>>,
@@ -3986,6 +4564,7 @@ async fn acting_phase(
     core: &Arc<AgentCore>,
     ctx: &crate::agent::RuntimeContext,
     state: &mut AgentState,
+    gate_active: bool,
 ) -> Result<ActingOutcome> {
     // `ExecutionBoundary::Acting`: the host sees the assistant message with its tool calls
     // before any tool runs, so input applied here cannot strand a dispatched call.
@@ -4009,6 +4588,22 @@ async fn acting_phase(
         .collect();
     let results = ActingResultsHandle::new();
 
+    // Certified delivery: a batch whose every call targets a returnDirect-declared tool can
+    // short-circuit into the final answer, so its tool output is candidate content — withhold
+    // the content events while a gate is active (lifecycle events still stream; the accept
+    // landing projects the certified text after the verdict). Decided by declaration upfront,
+    // since success is known only after execution (Java `withholdCandidateContent`).
+    let withhold_content = gate_active
+        && !pending.is_empty()
+        && plan_denied.iter().all(|(_, denied)| !denied)
+        && pending.iter().all(|call| {
+            is_return_direct_declaration(core, call)
+                && !matches!(
+                    evaluate_permission(core, call).behavior,
+                    PermissionBehavior::Ask
+                )
+        });
+
     // A tool execution is the one boundary where a crash must never be recovered by replaying
     // the tool: the side effects may already have happened. Checkpoint the assistant message
     // that carries the tool calls *before* running them, and record every dispatch as an
@@ -4026,6 +4621,7 @@ async fn acting_phase(
                     &serde_json::json!({
                         "toolCallId": call.id,
                         "toolName": call.name,
+                        "returnDirect": is_return_direct_declaration(core, call),
                     }),
                 )
                 .await
@@ -4052,6 +4648,7 @@ async fn acting_phase(
             plan_denied: &plan_denied,
             cancel: None,
             output_limit_reached,
+            withhold_content,
         };
         run_acting_calls(batch, &pending, &results).await?;
     } else {
@@ -4065,6 +4662,7 @@ async fn acting_phase(
                 &runtime,
                 &plan_denied,
                 output_limit_reached,
+                withhold_content,
             ),
         );
         while let Some(item) = stream.next().await {
@@ -4257,6 +4855,7 @@ fn acting_stream_core(
     runtime: &JsonMap,
     plan_denied: &[(String, bool)],
     output_limit_reached: bool,
+    withhold_content: bool,
 ) -> Box<dyn FnOnce(ActingInput) -> EventStream + Send> {
     let core = Arc::clone(core);
     let ctx = ctx.clone();
@@ -4285,6 +4884,7 @@ fn acting_stream_core(
                 plan_denied: &plan_denied,
                 cancel: Some(&task_cancel),
                 output_limit_reached,
+                withhold_content,
             };
             if let Err(e) = run_acting_calls(batch, &calls, &results).await {
                 results.fail(e.to_string());
@@ -4309,6 +4909,9 @@ struct ActingBatch<'a> {
     /// Whether the assistant message that requested these calls stopped at the
     /// output-token limit (selects the rejection text for malformed calls).
     output_limit_reached: bool,
+    /// Whether certified delivery withholds this batch's tool content events until the
+    /// final-answer gate decides (the lifecycle events still stream).
+    withhold_content: bool,
 }
 
 impl ActingBatch<'_> {
@@ -4363,6 +4966,37 @@ impl ActingBatch<'_> {
             PermissionBehavior::Allow | PermissionBehavior::Passthrough
         )
     }
+
+    /// Emits a `ToolResultTextDelta` for this call unless certified delivery withholds this
+    /// batch's content while the final-answer gate decides (Java `withholdContent`).
+    fn emit_tool_result_text_delta(&self, tool_call_id: &str, tool_name: &str, delta: &str) {
+        if self.withhold_content {
+            return;
+        }
+        emit_tool_result_text_delta(&self.ctx.delta_tx, tool_call_id, tool_name, delta);
+    }
+
+    /// The delta channel handed to a tool's execution context: `None` while certified delivery
+    /// withholds this batch's content, so a streaming tool's progress never leaks ahead of
+    /// the verdict.
+    fn tool_delta_tx(
+        &self,
+    ) -> Option<futures::channel::mpsc::UnboundedSender<crate::error::Result<AgentEvent>>> {
+        if self.withhold_content {
+            None
+        } else {
+            self.ctx.delta_tx.clone()
+        }
+    }
+}
+
+/// Whether `call` targets a tool that declares `returnDirect`, regardless of how the call
+/// turns out (Java `isReturnDirectDeclaration`).
+fn is_return_direct_declaration(core: &Arc<AgentCore>, call: &ToolUseBlock) -> bool {
+    core.toolkit
+        .get_tool(&call.name)
+        .map(|tool| tool.is_return_direct())
+        .unwrap_or(false)
 }
 
 /// Executes the pending tool calls and records every result into `results`.
@@ -4402,7 +5036,7 @@ async fn run_acting_calls(
                 INVALID_TOOL_ARGUMENTS
             };
             emit_tool_result_start(&run.ctx.delta_tx, &call.id, &call.name);
-            emit_tool_result_text_delta(&run.ctx.delta_tx, &call.id, &call.name, message);
+            run.emit_tool_result_text_delta(&call.id, &call.name, message);
             results.record(error_result(call, message), false);
             emit_tool_result_end(
                 &run.ctx.delta_tx,
@@ -4423,12 +5057,7 @@ async fn run_acting_calls(
             .any(|(id, denied)| id == &call.id && *denied);
         if denied_by_plan {
             emit_tool_result_start(&run.ctx.delta_tx, &call.id, &call.name);
-            emit_tool_result_text_delta(
-                &run.ctx.delta_tx,
-                &call.id,
-                &call.name,
-                PLAN_MODE_DENY_MESSAGE,
-            );
+            run.emit_tool_result_text_delta(&call.id, &call.name, PLAN_MODE_DENY_MESSAGE);
             results.record(denied_result(call, PLAN_MODE_DENY_MESSAGE), false);
             emit_tool_result_end(
                 &run.ctx.delta_tx,
@@ -4446,7 +5075,7 @@ async fn run_acting_calls(
                 // Emit ToolResultStart → TextDelta → End for denied calls.
                 emit_tool_result_start(&run.ctx.delta_tx, &call.id, &call.name);
                 let denied_text = "Permission denied by rules";
-                emit_tool_result_text_delta(&run.ctx.delta_tx, &call.id, &call.name, denied_text);
+                run.emit_tool_result_text_delta(&call.id, &call.name, denied_text);
                 results.record(denied_result(call, &decision.message), false);
                 emit_tool_result_end(
                     &run.ctx.delta_tx,
@@ -4478,10 +5107,11 @@ async fn run_acting_calls(
                 }
                 // Emit ToolResultStart for this tool execution.
                 emit_tool_result_start(&run.ctx.delta_tx, &call.id, &call.name);
+                let tool_delta_tx = run.tool_delta_tx();
                 let tctx = tool_execution_context(
                     call,
                     run.runtime.clone(),
-                    &run.ctx.delta_tx,
+                    &tool_delta_tx,
                     tool_request_config(run.ctx),
                     run.reply_id,
                     run_processes(run.ctx),
@@ -4510,12 +5140,7 @@ async fn run_acting_calls(
                             }
                         }
                         if !result_text.trim().is_empty() {
-                            emit_tool_result_text_delta(
-                                &run.ctx.delta_tx,
-                                &call.id,
-                                &call.name,
-                                &result_text,
-                            );
+                            run.emit_tool_result_text_delta(&call.id, &call.name, &result_text);
                         }
                         // Java #3435: a suspended call must not fabricate a result — no
                         // ToolResultEnd event is emitted (the external-execution requirement
@@ -4579,12 +5204,7 @@ async fn run_acting_calls(
                         }
                         let metadata = failed.metadata.clone();
                         results.record(failed, false);
-                        emit_tool_result_text_delta(
-                            &run.ctx.delta_tx,
-                            &call.id,
-                            &call.name,
-                            &err_msg,
-                        );
+                        run.emit_tool_result_text_delta(&call.id, &call.name, &err_msg);
                         emit_tool_result_end(
                             &run.ctx.delta_tx,
                             &call.id,
@@ -4603,7 +5223,7 @@ async fn run_acting_calls(
                 // tool error and keep the batch moving.
                 if let Some(invalid) = invalid_call_input(run.core, run.ctx, call) {
                     emit_tool_result_start(&run.ctx.delta_tx, &call.id, &call.name);
-                    emit_tool_result_text_delta(&run.ctx.delta_tx, &call.id, &call.name, &invalid);
+                    run.emit_tool_result_text_delta(&call.id, &call.name, &invalid);
                     results.record(
                         // The domain already names the tool in the signature; a scope would
                         // only repeat it (`read_file|invalid_argument|read_file`).
@@ -4658,10 +5278,11 @@ async fn run_acting_calls(
                             &effective_call.id,
                             &effective_call.name,
                         );
+                        let tool_delta_tx = run.tool_delta_tx();
                         let tctx = tool_execution_context(
                             effective_call,
                             run.runtime.clone(),
-                            &run.ctx.delta_tx,
+                            &tool_delta_tx,
                             tool_request_config(run.ctx),
                             run.reply_id,
                             run_processes(run.ctx),
@@ -4686,8 +5307,7 @@ async fn run_acting_calls(
                                     }
                                 }
                                 if !result_text.trim().is_empty() {
-                                    emit_tool_result_text_delta(
-                                        &run.ctx.delta_tx,
+                                    run.emit_tool_result_text_delta(
                                         &effective_call.id,
                                         &effective_call.name,
                                         &result_text,
@@ -4738,8 +5358,7 @@ async fn run_acting_calls(
                                     );
                                     return Err(e);
                                 }
-                                emit_tool_result_text_delta(
-                                    &run.ctx.delta_tx,
+                                run.emit_tool_result_text_delta(
                                     &effective_call.id,
                                     &effective_call.name,
                                     &err_msg,
@@ -4762,12 +5381,7 @@ async fn run_acting_calls(
                     } else {
                         // User denied the tool call.
                         let denied_text = &confirm_result.message;
-                        emit_tool_result_text_delta(
-                            &run.ctx.delta_tx,
-                            &call.id,
-                            &call.name,
-                            denied_text,
-                        );
+                        run.emit_tool_result_text_delta(&call.id, &call.name, denied_text);
                         results.record(denied_result(call, denied_text), false);
                         emit_tool_result_end(
                             &run.ctx.delta_tx,
@@ -4810,10 +5424,11 @@ async fn run_parallel_batch(
         // Start is emitted immediately before the invocation itself (Java
         // `ToolExecutionCallback.onStart`), never at batch admission.
         emit_tool_result_start(&run.ctx.delta_tx, &call.id, &call.name);
+        let tool_delta_tx = run.tool_delta_tx();
         let tctx = tool_execution_context(
             call,
             run.runtime.clone(),
-            &run.ctx.delta_tx,
+            &tool_delta_tx,
             tool_request_config(run.ctx),
             run.reply_id,
             run_processes(run.ctx),
@@ -4847,7 +5462,7 @@ async fn run_parallel_batch(
             Err(error) => {
                 let message = error.to_string();
                 if !matches!(error, Error::ActionObservation(_)) {
-                    emit_tool_result_text_delta(&run.ctx.delta_tx, &call.id, &call.name, &message);
+                    run.emit_tool_result_text_delta(&call.id, &call.name, &message);
                 }
                 emit_tool_result_end(
                     &run.ctx.delta_tx,
@@ -4908,7 +5523,7 @@ fn emit_result_text_delta(run: &ActingBatch<'_>, call: &ToolUseBlock, rb: &ToolR
         }
     }
     if !result_text.trim().is_empty() {
-        emit_tool_result_text_delta(&run.ctx.delta_tx, &call.id, &call.name, &result_text);
+        run.emit_tool_result_text_delta(&call.id, &call.name, &result_text);
     }
 }
 
@@ -4950,6 +5565,7 @@ async fn summarize_at_iteration_limit(
     options.execution_config = Some(config);
 
     let input = ModelCallInput::new(messages, Vec::new(), options, model);
+    let input = append_pending_retry(ctx, input);
     let reply = model_call_impl(core, Some(ctx), input, false, |_| {})
         .await
         .ok()?;
@@ -5882,7 +6498,7 @@ fn record_interrupted_call(
         "Tool execution was interrupted before it finished. Tool: {}",
         call.name
     );
-    emit_tool_result_text_delta(&run.ctx.delta_tx, &call.id, &call.name, &message);
+    run.emit_tool_result_text_delta(&call.id, &call.name, &message);
     results.record(interrupted_result(call, &message), false);
     emit_tool_result_end(
         &run.ctx.delta_tx,

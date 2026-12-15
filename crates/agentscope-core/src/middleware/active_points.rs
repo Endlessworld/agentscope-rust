@@ -9,12 +9,14 @@ use super::middleware::{ExtensionPoint, Middleware, PointParticipants};
 ///
 /// The declaration returned by [`Middleware::active_points`] is the single source of a
 /// middleware's participation set: an explicit narrow set wins, an empty set keeps the
-/// middleware registered but inactive, and the trait default (every point) means the
-/// middleware was not declared.
+/// middleware registered but inactive, and the trait default (every point except
+/// [`ExtensionPoint::OnFinalAnswer`]) means the middleware was not declared.
 ///
 /// Java additionally infers an undeclared (`null`) middleware's set from the hook methods
-/// its class implements. Rust cannot inspect which hook methods a type overrides, so that
-/// tier does not exist here: middlewares declare, and the default stays "every point".
+/// its class implements, and drops `ON_FINAL_ANSWER` from a declaration whose class does
+/// not implement the hook. Rust cannot inspect which hook methods a type overrides, so that
+/// tier does not exist here: middlewares declare, the default covers every point except the
+/// opt-in `OnFinalAnswer` gate, and a gate declares that point explicitly (R3).
 pub struct ActivePointsResolver;
 
 impl ActivePointsResolver {

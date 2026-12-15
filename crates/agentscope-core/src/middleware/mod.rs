@@ -22,7 +22,9 @@
 use crate::message::{JsonMap, Msg, MsgRole};
 
 pub mod active_points;
+pub mod final_answer;
 pub mod final_answer_filter;
+pub mod final_answer_gate;
 pub mod input;
 pub mod input_dedup;
 pub mod middleware;
@@ -30,7 +32,13 @@ pub mod repeated_failure_guard;
 pub mod task_context_projection;
 
 pub use active_points::ActivePointsResolver;
+pub use final_answer::{FinalAnswerDecision, FinalAnswerInput, FinishReason};
 pub use final_answer_filter::FinalAnswerFilterMiddleware;
+pub use final_answer_gate::{
+    append_pending_retry, is_gate_error, observe_rejected, pending_transcript, retries_honored,
+    retry_event, reviewing_event, FinalAnswerGate, FinalAnswerVerdict, MAX_FINAL_ANSWER_RETRIES,
+    REJECTED_EVENT, RETRY_EVENT, REVIEWING_EVENT,
+};
 pub use input::{
     ActingInput, ActingResultsHandle, ActingResultsSnapshot, AgentInput, EventStream,
     HistoryCompaction, ModelCallInput, ReasoningInput,

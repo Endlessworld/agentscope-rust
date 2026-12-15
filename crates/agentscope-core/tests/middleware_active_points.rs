@@ -163,17 +163,26 @@ async fn an_explicit_declaration_decides_where_the_middleware_runs() {
 #[tokio::test]
 async fn an_undeclared_middleware_keeps_the_default_participation() {
     let middleware = UndeclaredAgentHook;
+    let default_points: Vec<ExtensionPoint> = ExtensionPoint::ALL
+        .iter()
+        .copied()
+        .filter(|point| *point != ExtensionPoint::OnFinalAnswer)
+        .collect();
     assert_eq!(
         ActivePointsResolver::resolve(&middleware),
-        ExtensionPoint::ALL.to_vec(),
-        "an undeclared middleware participates everywhere (Java omits the declaration only \
-         by inferring the implemented hooks)"
+        default_points,
+        "an undeclared middleware participates everywhere except the opt-in OnFinalAnswer gate \
+         (Java omits the declaration only by inferring the implemented hooks)"
     );
 
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(UndeclaredAgentHook));
     assert_eq!(chain.participants(ExtensionPoint::OnAgent).len(), 1);
     assert_eq!(chain.participants(ExtensionPoint::OnActing).len(), 1);
+    assert!(
+        chain.participants(ExtensionPoint::OnFinalAnswer).is_empty(),
+        "the default participation set excludes the final-answer gate"
+    );
     agent_with(chain).call(vec![Msg::user("hi")]).await.unwrap();
 }
 

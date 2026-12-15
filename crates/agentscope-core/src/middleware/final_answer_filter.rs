@@ -1,5 +1,10 @@
 //! Final-answer text filtering, mirroring
 //! `io.agentscope.core.middleware.FinalAnswerFilterMiddleware`.
+//!
+//! **Not the `OnFinalAnswer` gate**: this middleware is an `OnReasoning` stream filter that
+//! shows only the last round's text; it never vetoes, replaces or retries a candidate. The
+//! `OnFinalAnswer` gate contract lives in [`super::final_answer`] and
+//! [`super::final_answer_gate`].
 
 use futures::StreamExt;
 

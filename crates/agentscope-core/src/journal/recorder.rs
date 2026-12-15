@@ -2303,6 +2303,35 @@ impl InvocationRecorder {
                     &serde_json::json!({ "event": "REQUEST_STOP" }),
                 )?;
             }
+            AgentEvent::Custom(data) => {
+                // In-band markers: mirror Java's `InvocationRecorder.observe`, which routes a
+                // `CustomEvent` by its name. A harness marker keyed by `kind` (compaction, …)
+                // carries no `name` and stays unobserved here.
+                let name = data
+                    .fields
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
+                match name {
+                    "" | "action_observation" => {}
+                    "context_build" => {
+                        self.append("context/build", &serde_json::json!({ "event": event }))?;
+                    }
+                    "task_verification" => {
+                        self.append(
+                            "verification/result",
+                            &serde_json::json!({ "event": event }),
+                        )?;
+                    }
+                    other => {
+                        self.append_required(
+                            &format!("extension/{other}"),
+                            &serde_json::json!({ "event": event }),
+                            false,
+                        )?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -2563,6 +2592,41 @@ mod tests {
         // Only growth past the ceiling is refused.
         assert!(!admits_bytes(state, 0, state + 1));
         assert!(!admits_bytes(0, state * 2, 1));
+    }
+
+    /// C4: `stateDigest` covers only the conversation (which a prefix checkpoint leaves out and
+    /// a replay rebuilds). The pending final-answer retry transcript is execution state carried
+    /// verbatim in the checkpoint's `stateJson`, so it must not move the digest while a
+    /// conversation change still does.
+    #[test]
+    fn state_digest_ignores_the_pending_final_answer_retry_but_covers_the_conversation() {
+        let mut state = crate::state::AgentState::builder()
+            .context(vec![Msg::user("hi"), Msg::assistant("draft")])
+            .build();
+        let base = state_digest(&state).expect("digest");
+        state.set_final_answer_retry(Some(vec![Msg::assistant("rejected"), Msg::user("fix it")]));
+        assert_eq!(state_digest(&state).expect("digest"), base);
+
+        let payload = checkpoint_payload(&state, "run_completed", 0, false).expect("payload");
+        let value: serde_json::Value = serde_json::from_str(&payload).expect("payload json");
+        let state_json = value
+            .get("stateJson")
+            .and_then(|value| value.as_str())
+            .expect("the prefix frame carries its stateJson");
+        assert!(
+            state_json.contains("final_answer_retry"),
+            "the checkpoint state keeps the pending transcript: {state_json}"
+        );
+        let restored =
+            crate::state::AgentState::from_json_str(state_json).expect("restore the state");
+        assert_eq!(
+            restored.final_answer_retry(),
+            state.final_answer_retry(),
+            "the pending transcript survives a checkpoint round trip"
+        );
+
+        state.context_mut().push(Msg::user("more"));
+        assert_ne!(state_digest(&state).expect("digest"), base);
     }
 
     /// The event payloads that used to be built with `json!` are written by structs now.
