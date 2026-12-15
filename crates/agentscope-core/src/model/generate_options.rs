@@ -64,10 +64,20 @@ impl GenerateOptions {
         b.stream = primary.stream.or(fallback.stream);
         b.temperature = primary.temperature.or(fallback.temperature);
         b.top_p = primary.top_p.or(fallback.top_p);
-        b.max_tokens = primary.max_tokens.or(fallback.max_tokens);
-        b.max_completion_tokens = primary
-            .max_completion_tokens
-            .or(fallback.max_completion_tokens);
+        // `max_tokens` and `max_completion_tokens` are one override group: a primary value in
+        // either field replaces both inherited limits (mirrors Java #4564).
+        let output_override =
+            primary.max_tokens.is_some() || primary.max_completion_tokens.is_some();
+        b.max_tokens = if output_override {
+            primary.max_tokens
+        } else {
+            fallback.max_tokens
+        };
+        b.max_completion_tokens = if output_override {
+            primary.max_completion_tokens
+        } else {
+            fallback.max_completion_tokens
+        };
         b.frequency_penalty = primary.frequency_penalty.or(fallback.frequency_penalty);
         b.presence_penalty = primary.presence_penalty.or(fallback.presence_penalty);
         b.thinking_budget = primary.thinking_budget.or(fallback.thinking_budget);

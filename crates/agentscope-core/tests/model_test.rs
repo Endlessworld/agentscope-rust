@@ -109,6 +109,41 @@ fn generate_options_merge_precedence() {
 }
 
 #[test]
+fn generate_options_request_output_limit_replaces_inherited_limits() {
+    let primary = GenerateOptions::builder().max_tokens(64).build();
+    let fallback = GenerateOptions::builder()
+        .max_completion_tokens(16_000)
+        .build();
+    let merged = GenerateOptions::merge_options(&primary, &fallback);
+    assert_eq!(merged.max_tokens, Some(64));
+    assert_eq!(merged.max_completion_tokens, None);
+
+    let primary = GenerateOptions::builder().max_completion_tokens(64).build();
+    let fallback = GenerateOptions::builder().max_tokens(16_000).build();
+    let merged = GenerateOptions::merge_options(&primary, &fallback);
+    assert_eq!(merged.max_completion_tokens, Some(64));
+    assert_eq!(merged.max_tokens, None);
+
+    let primary = GenerateOptions::builder().temperature(0.1).build();
+    let fallback = GenerateOptions::builder()
+        .max_completion_tokens(16_000)
+        .build();
+    let merged = GenerateOptions::merge_options(&primary, &fallback);
+    assert_eq!(merged.max_completion_tokens, Some(16_000));
+    assert_eq!(merged.max_tokens, None);
+    assert_eq!(merged.temperature, Some(0.1));
+
+    let primary = GenerateOptions::builder()
+        .max_tokens(64)
+        .max_completion_tokens(128)
+        .build();
+    let fallback = GenerateOptions::builder().max_tokens(16_000).build();
+    let merged = GenerateOptions::merge_options(&primary, &fallback);
+    assert_eq!(merged.max_tokens, Some(64));
+    assert_eq!(merged.max_completion_tokens, Some(128));
+}
+
+#[test]
 fn execution_config_merge() {
     let primary = ExecutionConfig::builder()
         .timeout(std::time::Duration::from_secs(30))
