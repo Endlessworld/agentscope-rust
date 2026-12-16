@@ -10,7 +10,7 @@ use agentscope_core::tool::{Tool, ToolExecutionContext, Toolkit};
 use async_trait::async_trait;
 
 use super::output_compact::CompactConfig;
-use crate::filesystem::Filesystem;
+use crate::filesystem::{FileInfo, Filesystem};
 
 /// Metadata key carrying ACP file diffs (`[{path, old_text, new_text}]`) produced by
 /// a write/edit tool, so the ACP event mapper can emit `ToolCallContent::Diff` for
@@ -263,7 +263,7 @@ impl FilesystemTool {
         Self {
             fs,
             name: "read_file".into(),
-            description: "Read file content with line numbers. Accepts a batch of absolute paths; supports pagination via offset and limit.".into(),
+            description: "Read file content with line numbers. Accepts a batch of absolute paths; supports pagination via offset and limit. A directory path returns a listing of its subdirectories (with recursive file counts) and files (with line, character and byte counts) instead of content.".into(),
             read_only: true,
             schema: serde_json::json!({
                 "type": "object",
@@ -458,6 +458,88 @@ fn opt_str_arg(args: &JsonMap, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Addresses one immediate entry of `dir` by joining the entry's name onto the
+/// caller-supplied directory path.
+///
+/// `ls` spells entry paths in the backend's display form (`/a/b` for local/remote,
+/// relative for the sandbox), which does not necessarily resolve back the same way the
+/// caller spelled the directory (`src`, `.`, `/`, ...). Rebuilding the child as
+/// `<dir>/<name>` keeps the caller's spelling so every backend resolves it to the same
+/// directory the listing came from.
+fn child_path(dir: &str, entry_path: &str) -> String {
+    let name = entry_path
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(entry_path);
+    let base = dir.trim_end_matches(['/', '\\']);
+    if base.is_empty() || base == "." {
+        name.to_string()
+    } else {
+        format!("{base}/{name}")
+    }
+}
+
+/// Per-file details for a directory listing: line / character / byte counts for text,
+/// or the decoded byte size for binary. Read through the same filesystem so every
+/// backend reports the content it would serve to `read_file`.
+async fn file_details(fs: &Arc<dyn Filesystem>, rt: &RuntimeContext, path: &str) -> String {
+    match fs.read(rt, path, 0, 0).await {
+        Ok(data) if data.encoding == "base64" => {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data.content.as_bytes())
+                .map(|decoded| decoded.len())
+                .unwrap_or(data.content.len());
+            format!("binary, bytes: {bytes}")
+        }
+        Ok(data) => format!(
+            "lines: {}, chars: {}, bytes: {}",
+            data.content.lines().count(),
+            data.content.chars().count(),
+            data.content.len()
+        ),
+        Err(e) => format!("unreadable: {e}"),
+    }
+}
+
+/// Renders a directory listing for `read_file`: subdirectories (with how many files
+/// live beneath each, via the same `glob("**")` recursion `glob_files` uses) followed
+/// by the files with their content statistics.
+async fn render_directory(
+    fs: &Arc<dyn Filesystem>,
+    rt: &RuntimeContext,
+    dir: &str,
+    entries: Vec<FileInfo>,
+) -> String {
+    let mut dirs: Vec<&FileInfo> = entries.iter().filter(|e| e.is_directory).collect();
+    let mut files: Vec<&FileInfo> = entries.iter().filter(|e| !e.is_directory).collect();
+    dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if dirs.is_empty() && files.is_empty() {
+        return format!("Empty directory: {dir}");
+    }
+    let mut lines = vec![format!(
+        "Directory: {dir} ({} subdirectories, {} files)",
+        dirs.len(),
+        files.len()
+    )];
+    for entry in dirs {
+        let path = child_path(dir, &entry.path);
+        let display = entry.path.trim_end_matches(['/', '\\']);
+        let count = match fs.glob(rt, "**", &path).await {
+            Ok(found) => format!("{} files", found.iter().filter(|f| !f.is_directory).count()),
+            Err(_) => "file count unavailable".to_string(),
+        };
+        lines.push(format!("[DIR]  {display}/ ({count})"));
+    }
+    for entry in files {
+        let path = child_path(dir, &entry.path);
+        let details = file_details(fs, rt, &path).await;
+        lines.push(format!("[FILE] {} ({details})", entry.path));
+    }
+    lines.join("\n")
+}
+
 /// Resolves a search-tool `limit` argument: missing → `default_limit`, present →
 /// clamped to `max_limit`. Returns an error when the caller passes a value < 1.
 fn search_limit(
@@ -525,7 +607,24 @@ impl Tool for FilesystemTool {
                 for path in &params.file_paths {
                     match self.fs.read(&rt, path, offset, limit).await {
                         Ok(d) => outputs.push(format!("### {path}\n{}", d.content)),
-                        Err(e) => outputs.push(format!("### {path}\nERROR: {e}")),
+                        Err(e) => {
+                            // A directory cannot be read as a file: list it instead. An empty
+                            // `ls` only proves a directory when the path also exists (remote
+                            // and overlay backends return an empty listing for missing paths).
+                            let listing = match self.fs.ls(&rt, path).await {
+                                Ok(entries)
+                                    if !entries.is_empty()
+                                        || self.fs.exists(&rt, path).await.unwrap_or(false) =>
+                                {
+                                    Some(render_directory(&self.fs, &rt, path, entries).await)
+                                }
+                                _ => None,
+                            };
+                            match listing {
+                                Some(listing) => outputs.push(format!("### {path}\n{listing}")),
+                                None => outputs.push(format!("### {path}\nERROR: {e}")),
+                            }
+                        }
                     }
                 }
                 if outputs.is_empty() {
@@ -814,6 +913,130 @@ mod tests {
             other.text_content().contains("ERROR"),
             "bob must not read alice's file: {}",
             other.text_content()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_lists_a_directory_with_subdirectory_counts_and_file_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "fs_tool_read_dir_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("sub/nested")).unwrap();
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\nworld").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("sub/nested/c.txt"), "c").unwrap();
+        std::fs::write(dir.join("bin.dat"), "ab\0cd").unwrap();
+        let fs: Arc<dyn Filesystem> = Arc::new(crate::filesystem::LocalFilesystem::sandboxed(&dir));
+        let tool = FilesystemTool::read_file(fs);
+
+        let out = tool
+            .call(
+                args(serde_json::json!({"filePath": "/"})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read dir");
+        assert_eq!(
+            out.text_content(),
+            "### /\nDirectory: / (2 subdirectories, 2 files)\n\
+             [DIR]  /empty/ (0 files)\n\
+             [DIR]  /sub/ (2 files)\n\
+             [FILE] /a.txt (lines: 2, chars: 11, bytes: 11)\n\
+             [FILE] /bin.dat (binary, bytes: 5)"
+        );
+
+        // A relative directory path keeps the caller's spelling while addressing children.
+        let relative = tool
+            .call(
+                args(serde_json::json!({"filePath": "sub"})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read relative dir");
+        assert_eq!(
+            relative.text_content(),
+            "### sub\nDirectory: sub (1 subdirectories, 1 files)\n\
+             [DIR]  /sub/nested/ (1 files)\n\
+             [FILE] /sub/b.txt (lines: 3, chars: 14, bytes: 14)"
+        );
+
+        // An empty directory is still a directory listing.
+        let empty = tool
+            .call(
+                args(serde_json::json!({"filePath": "/empty"})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read empty dir");
+        assert_eq!(empty.text_content(), "### /empty\nEmpty directory: /empty");
+
+        // A missing path keeps the pre-directory error shape.
+        let missing = tool
+            .call(
+                args(serde_json::json!({"filePath": "/nope"})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read missing");
+        assert!(
+            missing.text_content().starts_with("### /nope\nERROR: "),
+            "{}",
+            missing.text_content()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn read_file_lists_a_remote_directory() {
+        let fs: Arc<dyn Filesystem> = Arc::new(RemoteFilesystem::new(
+            Arc::new(InMemoryStore::new()),
+            Arc::new(UserNamespace),
+        ));
+        let write = FilesystemTool::write_file(fs.clone());
+        let read = FilesystemTool::read_file(fs);
+        write
+            .call(
+                args(serde_json::json!({
+                    "operations": [
+                        {"path": "/notes/a.md", "content": "line1\nline2"},
+                        {"path": "/notes/sub/b.md", "content": "x"}
+                    ]
+                })),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("write");
+
+        let out = read
+            .call(
+                args(serde_json::json!({"filePath": ["/notes"]})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read remote dir");
+        assert_eq!(
+            out.text_content(),
+            "### /notes\nDirectory: /notes (1 subdirectories, 1 files)\n\
+             [DIR]  /notes/sub/ (1 files)\n\
+             [FILE] /notes/a.md (lines: 2, chars: 11, bytes: 11)"
+        );
+
+        // A missing remote path has no store entry and no children: it must stay an ERROR,
+        // not be mistaken for an empty virtual directory.
+        let missing = read
+            .call(
+                args(serde_json::json!({"filePath": ["/missing"]})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read missing remote path");
+        assert!(
+            missing.text_content().starts_with("### /missing\nERROR: "),
+            "{}",
+            missing.text_content()
         );
     }
 }
