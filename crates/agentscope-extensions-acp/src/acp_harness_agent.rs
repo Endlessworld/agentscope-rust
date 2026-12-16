@@ -131,7 +131,8 @@ use agentscope_extensions_acp::config::ModelChoice;
 use agentscope_extensions_acp::model_config::{mask_secret, ModelConfig};
 use agentscope_extensions_acp::setup::{self, SetupIo};
 use agentscope_extensions_acp::{
-    config::default_modes, AcpAgentSession, AcpCodingAgent, ImageSupport,
+    coding_agent::AuthAccountInfo, config::default_modes, AcpAgentSession, AcpCodingAgent,
+    ImageSupport,
 };
 use agentscope_extensions_acp::{AskUserTool, SessionBuild};
 use agentscope_harness::agent::context::TaskContextOptions;
@@ -933,6 +934,40 @@ fn serve_agent() -> AcpCodingAgent {
             } else {
                 AuthState::Unauthenticated
             }
+        })
+        .auth_accounts_probe(|| {
+            let config = ModelConfig::load_or_create_with_env();
+            config
+                .sorted_keys()
+                .into_iter()
+                .filter_map(|id| {
+                    let provider = config.providers.get(&id)?;
+                    if provider.disabled {
+                        return None;
+                    }
+                    let from_env = provider.env_var.is_some();
+                    if !from_env && provider.api_key.trim().is_empty() {
+                        return None;
+                    }
+                    let label = provider
+                        .label
+                        .clone()
+                        .filter(|label| !label.trim().is_empty())
+                        .unwrap_or_else(|| id.clone());
+                    let description = if let Some(var) = &provider.env_var {
+                        format!("environment variable {var}")
+                    } else if provider.api_key.trim() == "public" {
+                        "public endpoint".to_string()
+                    } else {
+                        "API key".to_string()
+                    };
+                    Some(AuthAccountInfo {
+                        label,
+                        description: Some(description),
+                        active: Some(id == config.default_provider),
+                    })
+                })
+                .collect()
         })
         .build()
         // 这个 builder 没有可失败的一步；真失配了就在启动时炸出来，而不是半截服务。

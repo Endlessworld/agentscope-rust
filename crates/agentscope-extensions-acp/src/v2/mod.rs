@@ -56,6 +56,8 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
     let a_providers_set = Arc::clone(&agent);
     let a_providers_disable = Arc::clone(&agent);
     let a_auth = Arc::clone(&agent);
+    let a_auth_login = Arc::clone(&agent);
+    let a_auth_logout = Arc::clone(&agent);
     // `_acp_extends/*` handlers are shared with the v1 graph; each registration only needs its
     // own clone of the agent.
     let a_respond = Arc::clone(&agent);
@@ -825,7 +827,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
             .on_receive_request(
                 async move |req: v2::SetProviderRequest,
                             responder: Responder<v2::SetProviderResponse>,
-                            _cx: ConnectionTo<Client>| {
+                            cx: ConnectionTo<Client>| {
                     let id = req.provider_id.to_string();
                     let headers: std::collections::HashMap<String, String> =
                         req.headers.into_iter().collect();
@@ -840,7 +842,10 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     .headers(headers.into_iter().collect())
                     .meta(req.meta);
                     match crate::providers_admin::apply_set(&a_providers_set, request).await {
-                        Ok(()) => responder.respond(v2::SetProviderResponse::new()),
+                        Ok(()) => {
+                            send_auth_status_update(&cx, &a_providers_set);
+                            responder.respond(v2::SetProviderResponse::new())
+                        }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
                             responder.respond_with_error(convert::invalid_params(error))
                         }
@@ -856,10 +861,13 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
             .on_receive_request(
                 async move |req: v2::DisableProviderRequest,
                             responder: Responder<v2::DisableProviderResponse>,
-                            _cx: ConnectionTo<Client>| {
+                            cx: ConnectionTo<Client>| {
                     let id = req.provider_id.to_string();
                     match crate::providers_admin::apply_disable(&a_providers_disable, &id).await {
-                        Ok(()) => responder.respond(v2::DisableProviderResponse::new()),
+                        Ok(()) => {
+                            send_auth_status_update(&cx, &a_providers_disable);
+                            responder.respond(v2::DisableProviderResponse::new())
+                        }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
                             responder.respond_with_error(convert::invalid_params(error))
                         }
@@ -875,20 +883,24 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
             .on_receive_request(
                 async move |_req: v2::LoginAuthRequest,
                             responder: Responder<v2::LoginAuthResponse>,
-                            _cx: ConnectionTo<Client>| {
+                            cx: ConnectionTo<Client>| {
                     // The only advertised method is `terminal`, which the client runs itself;
                     // there is nothing left for the agent to do here.
-                    responder.respond(v2::LoginAuthResponse::new())
+                    let result = responder.respond(v2::LoginAuthResponse::new());
+                    send_auth_status_update(&cx, &a_auth_login);
+                    result
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
                 async move |_req: v2::LogoutAuthRequest,
                             responder: Responder<v2::LogoutAuthResponse>,
-                            _cx: ConnectionTo<Client>| {
+                            cx: ConnectionTo<Client>| {
                     // Credentials live in `models.json`, which only `providers/disable` and the
                     // setup flow change; logout has nothing of its own to revoke here.
-                    responder.respond(v2::LogoutAuthResponse::new())
+                    let result = responder.respond(v2::LogoutAuthResponse::new());
+                    send_auth_status_update(&cx, &a_auth_logout);
+                    result
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -896,9 +908,12 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                 async move |_req: v2::AuthStatusRequest,
                             responder: Responder<v2::AuthStatusResponse>,
                             _cx: ConnectionTo<Client>| {
-                    responder.respond(v2::AuthStatusResponse::new(convert::auth_state_from_v1(
-                        a_auth.auth_state(),
-                    )))
+                    responder.respond(
+                        v2::AuthStatusResponse::new(convert::auth_state_from_v1(
+                            a_auth.auth_state(),
+                        ))
+                        .accounts(auth_accounts_v2(&a_auth)),
+                    )
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -1033,17 +1048,50 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |req: crate::providers_admin::ProvidersExtRequest, responder, _cx| {
-                    super::coding_agent::handle_providers_ext(
+                async move |req: crate::providers_admin::ProvidersExtRequest, responder, cx| {
+                    let mutated = matches!(
+                        req.method_name(),
+                        crate::providers_admin::REMOVE_METHOD
+                            | crate::providers_admin::DEFAULT_METHOD
+                    );
+                    let result = super::coding_agent::handle_providers_ext(
                         a_providers_ext.clone(),
                         req,
                         responder,
                     )
-                    .await
+                    .await;
+                    if mutated && result.is_ok() {
+                        send_auth_status_update(&cx, &a_providers_ext);
+                    }
+                    result
                 },
                 agent_client_protocol::on_receive_request!(),
             ),
     )
+}
+
+fn auth_accounts_v2(agent: &AcpCodingAgent) -> Vec<v2::AuthAccount> {
+    agent
+        .auth_accounts()
+        .into_iter()
+        .map(|account| {
+            let mut out = v2::AuthAccount::new(account.label);
+            if let Some(description) = account.description {
+                out = out.description(description);
+            }
+            if let Some(active) = account.active {
+                out = out.active(active);
+            }
+            out
+        })
+        .collect()
+}
+
+fn send_auth_status_update(cx: &ConnectionTo<Client>, agent: &AcpCodingAgent) {
+    let _ = cx.send_notification(
+        v2::AuthStatusUpdateNotification::new(convert::auth_state_from_v1(agent.auth_state()))
+            .accounts(auth_accounts_v2(agent)),
+    );
 }
 
 /// Converts a v2 session id into the v1 id the session registry is keyed by.

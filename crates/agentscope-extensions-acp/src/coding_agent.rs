@@ -282,6 +282,14 @@ pub struct SessionBuild {
 
 /// An ACP CodingAgent with a session registry and a factory for building the
 /// underlying [`HarnessAgent`] per session.
+/// 用于 auth/status 展示的账户摘要（不含任何密钥）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthAccountInfo {
+    pub label: String,
+    pub description: Option<String>,
+    pub active: Option<bool>,
+}
+
 pub struct AcpCodingAgent {
     name: String,
     model_factory: Arc<dyn Fn(PathBuf, &str) -> HarnessAgent + Send + Sync>,
@@ -329,6 +337,8 @@ pub struct AcpCodingAgent {
     /// default answer is `not_required`; a host that owns the credentials (the ACP
     /// binary reads `~/.agentscope/models.json`) supplies the honest state.
     auth_probe: Arc<dyn Fn() -> AuthState + Send + Sync>,
+    /// 用于 auth/status 展示的账户（供应商凭据，不含密钥）。
+    auth_accounts_probe: Arc<dyn Fn() -> Vec<AuthAccountInfo> + Send + Sync>,
     /// Child session id → the ACP session that spawned it.
     ///
     /// A child session is not a registered session: a client cancels it by sending
@@ -446,6 +456,7 @@ impl AcpCodingAgent {
             known_workspaces: Mutex::new(Vec::new()),
             image_support: ImageSupport::default(),
             auth_probe: Arc::new(|| AuthState::NotRequired),
+            auth_accounts_probe: Arc::new(Vec::new),
             subagent_children: Arc::new(Mutex::new(HashMap::new())),
             subagent_nesting: 1,
         }
@@ -463,6 +474,37 @@ impl AcpCodingAgent {
     /// The current authentication state reported by `auth/status`.
     pub fn auth_state(&self) -> AuthState {
         (self.auth_probe)()
+    }
+
+    /// Overrides the accounts reported by auth/status (display only; never secrets).
+    pub fn with_auth_accounts_probe(
+        mut self,
+        probe: impl Fn() -> Vec<AuthAccountInfo> + Send + Sync + 'static,
+    ) -> Self {
+        self.auth_accounts_probe = Arc::new(probe);
+        self
+    }
+
+    /// The current accounts reported by auth/status.
+    pub fn auth_accounts(&self) -> Vec<AuthAccountInfo> {
+        (self.auth_accounts_probe)()
+    }
+
+    /// v1 auth/status and auth/status_update accounts.
+    pub fn auth_accounts_v1(&self) -> Vec<agent_client_protocol::v1::schema::AuthAccount> {
+        self.auth_accounts()
+            .into_iter()
+            .map(|account| {
+                let mut out = agent_client_protocol::v1::schema::AuthAccount::new(account.label);
+                if let Some(description) = account.description {
+                    out = out.description(description);
+                }
+                if let Some(active) = account.active {
+                    out = out.active(active);
+                }
+                out
+            })
+            .collect()
     }
 
     /// Overrides the agent display name.
@@ -1877,7 +1919,10 @@ impl AcpCodingAgent {
                     // The protocol forbids using `auth/status` to *demand* authentication, so
                     // this only reports what the host says: credentials present -> `authenticated`,
                     // none at all -> `unauthenticated` (the client may then offer `--setup`).
-                    responder.respond(AuthStatusResponse::new(a_auth.auth_state()))
+                    responder.respond(
+                        AuthStatusResponse::new(a_auth.auth_state())
+                            .accounts(a_auth.auth_accounts_v1()),
+                    )
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -1889,10 +1934,18 @@ impl AcpCodingAgent {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |req: SetProviderRequest, responder, _cx| {
+                async move |req: SetProviderRequest, responder, cx| {
                     let id = req.provider_id.to_string();
                     match crate::providers_admin::apply_set(&a_providers_set, req).await {
-                        Ok(()) => responder.respond(SetProviderResponse::new()),
+                        Ok(()) => {
+                            let _ = cx.send_notification(
+                                agent_client_protocol::v1::schema::AuthStatusUpdateNotification::new(
+                                    a_providers_set.auth_state(),
+                                )
+                                .accounts(a_providers_set.auth_accounts_v1()),
+                            );
+                            responder.respond(SetProviderResponse::new())
+                        }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
                             responder.respond_with_error(
                                 agent_client_protocol::Error::invalid_params().data(error),
@@ -1909,10 +1962,18 @@ impl AcpCodingAgent {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |req: DisableProviderRequest, responder, _cx| {
+                async move |req: DisableProviderRequest, responder, cx| {
                     let id = req.provider_id.to_string();
                     match crate::providers_admin::apply_disable(&a_providers_disable, &id).await {
-                        Ok(()) => responder.respond(DisableProviderResponse::new()),
+                        Ok(()) => {
+                            let _ = cx.send_notification(
+                                agent_client_protocol::v1::schema::AuthStatusUpdateNotification::new(
+                                    a_providers_disable.auth_state(),
+                                )
+                                .accounts(a_providers_disable.auth_accounts_v1()),
+                            );
+                            responder.respond(DisableProviderResponse::new())
+                        }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
                             responder.respond_with_error(
                                 agent_client_protocol::Error::invalid_params().data(error),
@@ -1930,8 +1991,23 @@ impl AcpCodingAgent {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |req: crate::providers_admin::ProvidersExtRequest, responder, _cx| {
-                    handle_providers_ext(a_providers_ext.clone(), req, responder).await
+                async move |req: crate::providers_admin::ProvidersExtRequest, responder, cx| {
+                    let mutated = matches!(
+                        req.method_name(),
+                        crate::providers_admin::REMOVE_METHOD
+                            | crate::providers_admin::DEFAULT_METHOD
+                    );
+                    let result =
+                        handle_providers_ext(a_providers_ext.clone(), req, responder).await;
+                    if mutated && result.is_ok() {
+                        let _ = cx.send_notification(
+                            agent_client_protocol::v1::schema::AuthStatusUpdateNotification::new(
+                                a_providers_ext.auth_state(),
+                            )
+                            .accounts(a_providers_ext.auth_accounts_v1()),
+                        );
+                    }
+                    result
                 },
                 agent_client_protocol::on_receive_request!(),
             ),
@@ -2429,6 +2505,7 @@ pub struct AcpCodingAgentBuilder {
     max_sessions: Option<usize>,
     model_builder: Option<Arc<dyn Fn(&str, &str) -> Result<Arc<dyn Model>, String> + Send + Sync>>,
     auth_probe: Option<Arc<dyn Fn() -> AuthState + Send + Sync>>,
+    auth_accounts_probe: Option<Arc<dyn Fn() -> Vec<AuthAccountInfo> + Send + Sync>>,
     manage_providers: bool,
 }
 
@@ -2513,6 +2590,15 @@ impl AcpCodingAgentBuilder {
         self
     }
 
+    /// Installs the accounts reported by auth/status (display only; never secrets).
+    pub fn auth_accounts_probe(
+        mut self,
+        probe: impl Fn() -> Vec<AuthAccountInfo> + Send + Sync + 'static,
+    ) -> Self {
+        self.auth_accounts_probe = Some(Arc::new(probe));
+        self
+    }
+
     /// Builds the [`AcpCodingAgent`].
     pub fn build(self) -> Result<AcpCodingAgent, Box<dyn std::error::Error>> {
         let factory = self
@@ -2531,6 +2617,9 @@ impl AcpCodingAgentBuilder {
         }
         if let Some(probe) = self.auth_probe {
             agent = agent.with_auth_probe(move || probe());
+        }
+        if let Some(probe) = self.auth_accounts_probe {
+            agent = agent.with_auth_accounts_probe(move || probe());
         }
         agent.manage_providers = self.manage_providers;
         Ok(agent)
