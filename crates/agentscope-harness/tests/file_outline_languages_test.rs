@@ -46,9 +46,9 @@ fn rust_outline_lists_items_and_ignores_attributes_and_comments() {
         "/src/lib.rs",
         content,
         &[
-            "L3: struct Foo",
-            "L6: fn bar",
-            "L9: impl fmt::Display for Foo<u32>",
+            "L3-5: struct Foo",
+            "L6-8: fn bar",
+            "L9-11: impl fmt::Display for Foo<u32>",
             "L10: fn fmt",
             "L12: enum Kind",
             "L13: trait T",
@@ -92,11 +92,11 @@ fn go_outline_lists_types_and_functions() {
         "/main.go",
         content,
         &[
-            "L5: type Config struct",
+            "L5-7: type Config struct",
             "L9: type ID",
-            "L11: type Handler interface",
-            "L15: func Handle",
-            "L19: func main",
+            "L11-13: type Handler interface",
+            "L15-17: func Handle",
+            "L19-21: func main",
         ],
     );
 }
@@ -126,10 +126,10 @@ fn zig_outline_lists_structs_enums_and_functions() {
         "/src/main.zig",
         content,
         &[
-            "L3: type Point",
+            "L3-5: type Point",
             "L7: type Color",
-            "L9: fn main",
-            "L13: fn helper",
+            "L9-11: fn main",
+            "L13-15: fn helper",
         ],
     );
 }
@@ -174,17 +174,17 @@ fn graphql_outline_lists_types_fields_and_directives() {
         "/schema.graphql",
         content,
         &[
-            "L7: type Query",
+            "L7-11: type Query",
             "L8: field user",
             "L9: field users",
             "L10: field posts",
-            "L13: type Query",
+            "L13-15: type Query",
             "L14: field health",
-            "L17: enum Role",
+            "L17-20: enum Role",
             "L22: directive auth",
-            "L24: interface Node",
+            "L24-26: interface Node",
             "L25: field id",
-            "L28: input UserFilter",
+            "L28-30: input UserFilter",
             "L29: field name",
         ],
     );
@@ -217,14 +217,14 @@ fn objc_outline_lists_protocols_interfaces_methods_and_implementations() {
         "/Canvas.m",
         content,
         &[
-            "L3: protocol Drawable",
+            "L3-5: protocol Drawable",
             "L4: method draw",
-            "L7: interface Canvas",
+            "L7-10: interface Canvas",
             "L8: method draw",
             "L9: method canvasWithWidth",
-            "L12: implementation Canvas",
-            "L13: method helper",
-            "L15: method draw",
+            "L12-17: implementation Canvas",
+            "L13-14: method helper",
+            "L15-16: method draw",
         ],
     );
 }
@@ -252,10 +252,10 @@ fn matlab_outline_lists_functions_and_classes() {
         "/Account.m",
         content,
         &[
-            "L1: function double_it",
-            "L4: function pair",
-            "L8: class Account",
-            "L12: function Account",
+            "L1-3: function double_it",
+            "L4-6: function pair",
+            "L8-15: class Account",
+            "L12-14: function Account",
         ],
     );
 }
@@ -289,11 +289,11 @@ fn lua_outline_lists_functions_and_skips_block_comments() {
         "/mod.lua",
         content,
         &[
-            "L2: function greet",
-            "L5: function helper",
-            "L9: function M.run",
-            "L12: function M:stop",
-            "L18: function visible",
+            "L2-4: function greet",
+            "L5-7: function helper",
+            "L9-10: function M.run",
+            "L12-13: function M:stop",
+            "L18-19: function visible",
         ],
     );
 }
@@ -322,7 +322,7 @@ fn r_outline_lists_functions_classes_and_generics() {
         "/analysis.R",
         content,
         &[
-            "L2: fn add",
+            "L2-4: fn add",
             "L6: fn mul",
             "L8: class Acc",
             "L10: class Person",
@@ -370,10 +370,10 @@ fn julia_outline_lists_modules_types_functions_and_short_forms() {
             "L2: module Geometry",
             "L4: abstract type Shape",
             "L5: primitive type Int8",
-            "L7: struct Point",
-            "L11: struct Rect",
-            "L15: function area",
-            "L19: function Base.show",
+            "L7-9: struct Point",
+            "L11-13: struct Rect",
+            "L15-17: function area",
+            "L19-20: function Base.show",
             "L23: fn square",
         ],
     );
@@ -407,12 +407,12 @@ fn nim_outline_lists_routines_and_types() {
         "/mod.nim",
         content,
         &[
-            "L4: proc add",
+            "L4-5: proc add",
             "L7: func square",
-            "L9: method speak",
-            "L12: template withLock",
-            "L15: type Point",
-            "L17: type Color",
+            "L9-10: method speak",
+            "L12-13: template withLock",
+            "L15-16: type Point",
+            "L17-18: type Color",
         ],
     );
 }
@@ -445,12 +445,12 @@ fn haskell_outline_lists_top_level_declarations() {
         "/Sample.hs",
         content,
         &[
-            "L2: module Data.Sample",
+            "L2-18: module Data.Sample",
             "L4: data Color",
             "L5: newtype Wrapper",
             "L6: type Name",
-            "L8: class Describable",
-            "L11: instance Describable Color",
+            "L8-9: class Describable",
+            "L11-12: instance Describable Color",
             "L14: fn main",
             "L17: fn helper",
         ],
@@ -498,11 +498,11 @@ fn ocaml_outline_lists_top_level_bindings_types_and_modules() {
             "L6: fn add",
             "L8: type tree",
             "L10: type map",
-            "L12: module SIG",
-            "L16: module Impl",
+            "L12-14: module SIG",
+            "L16-18: module Impl",
             "L20: external c_add",
             "L22: exception Not_found",
-            "L24: class shape",
+            "L24-25: class shape",
         ],
     );
 }
@@ -530,11 +530,11 @@ fn fsharp_outline_lists_namespaces_types_and_members() {
         "/api.fs",
         content,
         &[
-            "L1: namespace Demo.Api",
-            "L4: type User",
+            "L1-15: namespace Demo.Api",
+            "L4-6: type User",
             "L7: type Internal",
-            "L8: module Helpers",
-            "L11: type Calculator",
+            "L8-15: module Helpers",
+            "L11-15: type Calculator",
             "L12: member Add",
             "L13: member Create",
             "L14: member Name",
@@ -570,10 +570,10 @@ fn clojure_outline_lists_forms() {
         "/core.clj",
         content,
         &[
-            "L1: ns my.app.core",
-            "L4: defn greet",
+            "L1-2: ns my.app.core",
+            "L4-5: defn greet",
             "L7: defn- helper",
-            "L9: defprotocol Shape",
+            "L9-10: defprotocol Shape",
             "L12: defrecord Point",
             "L14: defmulti render",
             "L16: defmethod render",
@@ -601,9 +601,9 @@ fn scheme_outline_lists_define_forms() {
         content,
         &[
             "L2: define square",
-            "L4: define cube",
-            "L6: define-syntax swap!",
-            "L8: define-record-type <point>",
+            "L4-5: define cube",
+            "L6-7: define-syntax swap!",
+            "L8-9: define-record-type <point>",
             "L11: define pi",
         ],
     );
@@ -622,7 +622,7 @@ fn emacs_lisp_outline_lists_defun_and_defvar() {
     assert_outline(
         "/demo.el",
         content,
-        &["L2: defun my-command", "L5: defvar my-var"],
+        &["L2-4: defun my-command", "L5: defvar my-var"],
     );
 }
 
@@ -648,8 +648,8 @@ fn erlang_outline_lists_module_records_and_functions() {
         &[
             "L1: module demo",
             "L4: record user",
-            "L6: fn start",
-            "L9: fn add",
+            "L6-7: fn start",
+            "L9-10: fn add",
         ],
     );
 }
@@ -677,8 +677,8 @@ fn sql_outline_lists_tables_views_indexes_functions_and_types() {
         "/schema.sql",
         content,
         &[
-            "L2: table users",
-            "L6: view active_users",
+            "L2-5: table users",
+            "L6-7: view active_users",
             "L8: index idx_users_email",
             "L9: materialized view mv_stats",
             "L10: function my_schema.calc_tax",
@@ -720,10 +720,10 @@ fn shell_outline_lists_keyword_and_definition_functions() {
         "/deploy.sh",
         content,
         &[
-            "L4: fn deploy",
-            "L7: fn cleanup",
-            "L11: fn build",
-            "L15: fn report",
+            "L4-6: fn deploy",
+            "L7-9: fn cleanup",
+            "L11-13: fn build",
+            "L15-17: fn report",
         ],
     );
 }
@@ -805,13 +805,13 @@ fn verilog_outline_lists_design_units_and_subroutines() {
         "/counter.sv",
         content,
         &[
-            "L2: module counter",
-            "L7: interface bus_if",
+            "L2-4: module counter",
+            "L7-8: interface bus_if",
             "L10: class Base",
-            "L11: function run",
-            "L14: package pkg",
-            "L15: function add",
-            "L20: task reset",
+            "L11-12: function run",
+            "L14-18: package pkg",
+            "L15-17: function add",
+            "L20-21: task reset",
         ],
     );
 }
@@ -853,12 +853,12 @@ fn vhdl_outline_lists_design_units_subprograms_and_components() {
         "/counter.vhd",
         content,
         &[
-            "L5: entity counter",
-            "L9: architecture rtl",
-            "L13: package util",
-            "L14: function add",
-            "L20: function inc",
-            "L25: component sub_block",
+            "L5-7: entity counter",
+            "L9-11: architecture rtl",
+            "L13-18: package util",
+            "L14-17: function add",
+            "L20-23: function inc",
+            "L25-27: component sub_block",
         ],
     );
 }
@@ -900,13 +900,13 @@ fn fortran_outline_lists_programs_modules_and_subprograms() {
         "/math.f90",
         content,
         &[
-            "L2: program main",
-            "L6: module math_mod",
-            "L9: subroutine walk",
-            "L12: function double_it",
-            "L17: function area",
-            "L21: subroutine module_proc",
-            "L25: type point",
+            "L2-4: program main",
+            "L6-15: module math_mod",
+            "L9-11: subroutine walk",
+            "L12-14: function double_it",
+            "L17-19: function area",
+            "L21-23: subroutine module_proc",
+            "L25-27: type point",
         ],
     );
 }
@@ -946,14 +946,14 @@ fn vb_outline_lists_namespaces_types_and_members() {
         "/demo.vb",
         content,
         &[
-            "L4: namespace Demo",
-            "L5: class Greeter",
-            "L8: sub New",
-            "L12: function Greet",
+            "L4-16: namespace Demo",
+            "L5-15: class Greeter",
+            "L8-10: sub New",
+            "L12-14: function Greet",
             "L18: interface IRunner",
-            "L19: sub Run",
-            "L22: module Program",
-            "L23: sub Main",
+            "L19-20: sub Run",
+            "L22-25: module Program",
+            "L23-24: sub Main",
         ],
     );
 }
@@ -999,13 +999,13 @@ fn pascal_outline_lists_program_types_and_routines() {
         "/demo.pas",
         content,
         &[
-            "L1: program Demo",
-            "L5: type TPoint",
-            "L10: type TShape",
+            "L1-31: program Demo",
+            "L5-7: type TPoint",
+            "L10-13: type TShape",
             "L12: procedure Draw",
-            "L15: procedure TShape.Draw",
-            "L24: constructor TPoint.Create",
-            "L28: function Sum",
+            "L15-22: procedure TShape.Draw",
+            "L24-26: constructor TPoint.Create",
+            "L28-31: function Sum",
         ],
     );
 }
@@ -1045,14 +1045,14 @@ fn python_outline_lists_classes_and_functions_and_skips_async_prefix() {
         "/app.py",
         content,
         &[
-            "L4: class Base",
-            "L6: def __init__",
-            "L9: class Child",
-            "L11: def fetch",
-            "L14: def helper",
-            "L17: def main",
-            "L20: class Empty",
-            "L24: def decorated",
+            "L4-7: class Base",
+            "L6-7: def __init__",
+            "L9-12: class Child",
+            "L11-12: def fetch",
+            "L14-15: def helper",
+            "L17-18: def main",
+            "L20-21: class Empty",
+            "L24-25: def decorated",
         ],
     );
 }
@@ -1060,7 +1060,7 @@ fn python_outline_lists_classes_and_functions_and_skips_async_prefix() {
 #[test]
 fn python_outline_accepts_non_ascii_identifiers() {
     let content = "def 計算():\n    pass\n";
-    assert_outline("/u.py", content, &["L1: def 計算"]);
+    assert_outline("/u.py", content, &["L1-2: def 計算"]);
 }
 
 #[test]
@@ -1096,14 +1096,14 @@ fn ruby_outline_lists_modules_classes_and_methods_including_punctuation() {
         "/user.rb",
         content,
         &[
-            "L2: module App",
-            "L3: class User",
-            "L4: def initialize",
-            "L8: def self.build",
-            "L12: def valid?",
-            "L18: module Helpers",
-            "L19: def self.included",
-            "L22: def create!",
+            "L2-16: module App",
+            "L3-15: class User",
+            "L4-6: def initialize",
+            "L8-10: def self.build",
+            "L12-14: def valid?",
+            "L18-25: module Helpers",
+            "L19-20: def self.included",
+            "L22-24: def create!",
         ],
     );
 }
@@ -1142,14 +1142,14 @@ fn elixir_outline_lists_defmodule_and_its_def_variants() {
         "/account.ex",
         content,
         &[
-            "L1: defmodule MyApp.Account",
+            "L1-18: defmodule MyApp.Account",
             "L7: def new",
-            "L9: defp assign_id",
-            "L13: def valid?",
+            "L9-11: defp assign_id",
+            "L13-15: def valid?",
             "L17: defmacro debug",
-            "L20: defprotocol Printable",
+            "L20-22: defprotocol Printable",
             "L21: def print",
-            "L24: defimpl Printable",
+            "L24-26: defimpl Printable",
             "L25: def print",
         ],
     );
@@ -1183,10 +1183,10 @@ fn perl_outline_lists_packages_and_subroutines() {
         content,
         &[
             "L4: package My::App",
-            "L6: sub new",
-            "L11: sub helper_1",
+            "L6-9: sub new",
+            "L11-13: sub helper_1",
             "L15: package My::Util",
-            "L16: sub trim",
+            "L16-19: sub trim",
         ],
     );
 }
@@ -1212,7 +1212,11 @@ fn tcl_outline_lists_procedures_including_namespaced_names() {
     assert_outline(
         "/app.tcl",
         content,
-        &["L2: proc greet", "L6: proc ::app::run", "L11: proc helper"],
+        &[
+            "L2-4: proc greet",
+            "L6-8: proc ::app::run",
+            "L11-13: proc helper",
+        ],
     );
 }
 
@@ -1233,7 +1237,7 @@ fn awk_outline_lists_functions() {
     assert_outline(
         "/app.awk",
         content,
-        &["L2: function greet", "L6: function sum"],
+        &["L2-4: function greet", "L6-8: function sum"],
     );
 }
 
@@ -1268,11 +1272,11 @@ fn powershell_outline_lists_functions_with_scopes_and_types() {
         "/script.ps1",
         content,
         &[
-            "L2: function Get-Item",
-            "L6: function Invoke-Task",
-            "L10: function global:Start-Job",
-            "L14: class Logger",
-            "L20: enum LogLevel",
+            "L2-4: function Get-Item",
+            "L6-8: function Invoke-Task",
+            "L10-12: function global:Start-Job",
+            "L14-18: class Logger",
+            "L20-23: enum LogLevel",
         ],
     );
 }
@@ -1300,9 +1304,9 @@ fn vim_outline_lists_function_and_vim9_def_including_bang() {
         "/vimrc.vim",
         content,
         &[
-            "L2: function s:LoadConfig",
-            "L6: function g:GlobalFunc",
-            "L10: def Vim9Func",
+            "L2-4: function s:LoadConfig",
+            "L6-8: function g:GlobalFunc",
+            "L10-12: def Vim9Func",
         ],
     );
 }
@@ -1351,13 +1355,13 @@ fn java_outline_lists_types_constructors_methods_and_records() {
         "/Greeter.java",
         content,
         &[
-            "L5: class Greeter",
-            "L8: Greeter",
-            "L13: toString",
-            "L17: class Builder",
-            "L18: named",
-            "L22: build",
-            "L27: interface Listener",
+            "L5-34: class Greeter",
+            "L8-10: Greeter",
+            "L13-15: toString",
+            "L17-25: class Builder",
+            "L18-20: named",
+            "L22-24: build",
+            "L27-29: interface Listener",
             "L31: enum State",
             "L33: record Pair",
         ],
@@ -1404,16 +1408,16 @@ fn cpp_outline_lists_namespaces_types_methods_and_free_functions() {
         content,
         &[
             "L2: namespace app",
-            "L4: class Widget",
+            "L4-12: class Widget",
             "L6: Widget",
             "L8: value",
-            "L14: struct Point",
+            "L14-17: struct Point",
             "L19: enum Color",
             "L20: union Data",
-            "L22: class Box",
+            "L22-27: class Box",
             "L24: Box",
             "L25: get",
-            "L29: free_function",
+            "L29-31: free_function",
         ],
     );
 }
@@ -1449,12 +1453,12 @@ fn csharp_outline_lists_namespaces_records_interfaces_structs_and_methods() {
         "/Service.cs",
         content,
         &[
-            "L3: namespace Demo.Api",
+            "L3-23: namespace Demo.Api",
             "L5: record User",
-            "L6: interface IRepository",
-            "L11: class Service",
+            "L6-9: interface IRepository",
+            "L11-19: class Service",
             "L12: Service",
-            "L14: FindAsync",
+            "L14-16: FindAsync",
             "L18: Find",
             "L21: struct Point",
             "L22: enum Role",
@@ -1488,9 +1492,9 @@ fn kotlin_outline_lists_types_functions_objects_and_typealiases() {
         &[
             "L3: class Shape",
             "L4: class Point",
-            "L5: object Registry",
+            "L5-7: object Registry",
             "L6: fun register",
-            "L9: interface Drawable",
+            "L9-11: interface Drawable",
             "L10: fun draw",
             "L13: typealias Callback",
             "L14: fun topLevel",
@@ -1529,12 +1533,12 @@ fn swift_outline_lists_protocols_structs_extensions_and_functions() {
         "/Shape.swift",
         content,
         &[
-            "L3: protocol Drawable",
+            "L3-5: protocol Drawable",
             "L4: func draw",
-            "L7: struct Point",
-            "L12: extension Point",
+            "L7-10: struct Point",
+            "L12-14: extension Point",
             "L13: func draw",
-            "L16: class Canvas",
+            "L16-19: class Canvas",
             "L18: func make",
             "L21: enum Shape",
             "L22: typealias Handler",
@@ -1566,10 +1570,10 @@ fn scala_outline_lists_traits_classes_objects_and_defs() {
         &[
             "L3: trait Shape",
             "L4: class Circle",
-            "L5: object Shape",
+            "L5-7: object Shape",
             "L6: def area",
             "L9: object Empty",
-            "L10: object Main",
+            "L10-13: object Main",
             "L11: def helper",
             "L12: def main",
             "L14: type Alias",
@@ -1598,10 +1602,10 @@ fn groovy_outline_lists_classes_methods_and_tasks() {
         "/build.groovy",
         content,
         &[
-            "L1: class BuildTool",
-            "L2: main",
-            "L6: def helper",
-            "L12: task cleanTask",
+            "L1-10: class BuildTool",
+            "L2-4: main",
+            "L6-8: def helper",
+            "L12-13: task cleanTask",
         ],
     );
 }
@@ -1637,11 +1641,11 @@ fn dart_outline_lists_mixins_classes_extensions_typedefs_and_methods() {
         "/app.dart",
         content,
         &[
-            "L3: mixin Logger",
+            "L3-5: mixin Logger",
             "L4: log",
-            "L7: class App",
-            "L11: run",
-            "L16: extension StringExt",
+            "L7-14: class App",
+            "L11-13: run",
+            "L16-18: extension StringExt",
             "L20: class Repository",
             "L22: enum Status",
             "L23: typedef Handler",
@@ -1682,13 +1686,13 @@ fn d_outline_lists_classes_types_templates_and_methods() {
         "/engine.d",
         content,
         &[
-            "L5: class Engine",
+            "L5-7: class Engine",
             "L6: start",
-            "L9: struct Config",
+            "L9-11: struct Config",
             "L13: enum Mode",
             "L14: union Value",
-            "L15: interface Runnable",
-            "L19: template Box",
+            "L15-17: interface Runnable",
+            "L19-21: template Box",
             "L23: topLevel",
             "L25: hidden",
         ],
@@ -1716,11 +1720,11 @@ fn haxe_outline_lists_types_interfaces_typedefs_and_abstracts() {
         "/Main.hx",
         content,
         &[
-            "L1: class Main",
+            "L1-5: class Main",
             "L2: function main",
             "L3: function new",
             "L4: function update",
-            "L7: interface IUpdatable",
+            "L7-9: interface IUpdatable",
             "L8: function update",
             "L11: enum Color",
             "L12: typedef Point",
@@ -1774,17 +1778,17 @@ fn php_outline_lists_namespaces_types_and_functions() {
         content,
         &[
             "L2: namespace App",
-            "L6: interface Repository",
+            "L6-8: interface Repository",
             "L7: function find",
-            "L10: trait Loggable",
-            "L11: function log",
-            "L16: class UserService",
+            "L10-14: trait Loggable",
+            "L11-13: function log",
+            "L16-24: class UserService",
             "L17: function __construct",
-            "L18: function find",
-            "L21: function instance",
-            "L26: function helper",
-            "L30: enum Status",
-            "L34: class Base",
+            "L18-20: function find",
+            "L21-23: function instance",
+            "L26-28: function helper",
+            "L30-32: enum Status",
+            "L34-36: class Base",
             "L35: function run",
         ],
     );
@@ -1820,12 +1824,12 @@ fn protobuf_outline_lists_messages_enums_services_and_rpcs() {
         "/user.proto",
         content,
         &[
-            "L5: message User",
-            "L8: oneof contact",
-            "L13: enum Role",
-            "L17: service UserService",
+            "L5-11: message User",
+            "L8-10: oneof contact",
+            "L13-15: enum Role",
+            "L17-22: service UserService",
             "L18: rpc GetUser",
-            "L19: rpc Stream",
+            "L19-21: rpc Stream",
         ],
     );
 }
@@ -1861,15 +1865,15 @@ fn solidity_outline_lists_contracts_events_errors_modifiers_and_functions() {
         "/Token.sol",
         content,
         &[
-            "L4: interface IERC20",
+            "L4-6: interface IERC20",
             "L5: function transfer",
-            "L8: contract Token",
+            "L8-23: contract Token",
             "L9: event Transfer",
             "L10: error InsufficientBalance",
-            "L11: modifier onlyOwner",
-            "L14: constructor",
-            "L17: function transfer",
-            "L20: function balanceOf",
+            "L11-13: modifier onlyOwner",
+            "L14-16: constructor",
+            "L17-19: function transfer",
+            "L20-22: function balanceOf",
         ],
     );
 }
@@ -1905,11 +1909,11 @@ fn thrift_outline_lists_structs_services_enums_exceptions_and_unions() {
         "/user.thrift",
         content,
         &[
-            "L5: struct User",
-            "L9: service UserService",
-            "L13: enum Role",
-            "L17: exception NotFound",
-            "L21: union Result",
+            "L5-7: struct User",
+            "L9-11: service UserService",
+            "L13-15: enum Role",
+            "L17-19: exception NotFound",
+            "L21-23: union Result",
         ],
     );
 }
@@ -1955,16 +1959,16 @@ fn ts_outline_lists_interfaces_types_arrows_classes_and_methods() {
         "/engine.ts",
         content,
         &[
-            "L3: interface Options",
+            "L3-5: interface Options",
             "L7: type Id",
             "L9: fn make",
-            "L11: function helper",
-            "L15: class Engine",
+            "L11-13: function helper",
+            "L15-29: class Engine",
             "L16: constructor",
-            "L18: start",
-            "L22: stop",
-            "L26: running",
-            "L31: namespace Utils",
+            "L18-20: start",
+            "L22-24: stop",
+            "L26-28: running",
+            "L31-33: namespace Utils",
             "L32: fn later",
         ],
     );
@@ -1985,7 +1989,7 @@ fn wgsl_outline_lists_structs_and_functions() {
     assert_outline(
         "/shader.wgsl",
         content,
-        &["L1: struct VertexOutput", "L6: fn main"],
+        &["L1-4: struct VertexOutput", "L6-8: fn main"],
     );
 }
 
@@ -2051,5 +2055,5 @@ fn outline_handles_crlf_and_windows_paths() {
     let content = "fn a() {\r\nfn b() {\r\n";
     assert_outline("C:\\repo\\src\\main.rs", content, &["L1: fn a", "L2: fn b"]);
     let md = "# Title\r\n\r\n## Sub\r\n";
-    assert_outline("D:\\docs\\README.MD", md, &["L1: # Title", "L3: ## Sub"]);
+    assert_outline("D:\\docs\\README.MD", md, &["L1-3: # Title", "L3: ## Sub"]);
 }

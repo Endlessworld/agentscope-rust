@@ -114,7 +114,7 @@ async fn read_file_tool_accepts_single_path_and_clamps_paging() {
         )
         .await
         .unwrap();
-    assert_eq!(tool_text(&out), "### /a.txt\nl1\nl2");
+    assert_eq!(tool_text(&out), "### /a.txt\nL1: l1\nL2: l2");
 
     // offset past the end reads to the end of the file instead of erroring.
     let out = tool

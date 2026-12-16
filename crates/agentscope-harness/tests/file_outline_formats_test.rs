@@ -187,20 +187,20 @@ fn markdown_outline_lists_headings_and_skips_non_headings() {
     assert_outline(
         "/doc.md",
         content,
-        &["L4: # Title", "L12: ## Section", "L14: ### Deep"],
+        &["L4-18: # Title", "L12-18: ## Section", "L14-18: ### Deep"],
     );
 }
 
 #[test]
 fn markdown_outline_handles_tilde_fences_crlf_and_unclosed_fences() {
     let tilde = "# A\n~~~\n# B\n~~~\n## C\n";
-    assert_outline("/a.md", tilde, &["L1: # A", "L5: ## C"]);
+    assert_outline("/a.md", tilde, &["L1-5: # A", "L5: ## C"]);
 
     let unclosed = "# A\n```\n# B\n## C\n";
-    assert_outline("/b.md", unclosed, &["L1: # A"]);
+    assert_outline("/b.md", unclosed, &["L1-4: # A"]);
 
     let crlf = "# Title\r\n## Sub\r\n";
-    assert_outline("/c.md", crlf, &["L1: # Title", "L2: ## Sub"]);
+    assert_outline("/c.md", crlf, &["L1-2: # Title", "L2: ## Sub"]);
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn rst_outline_handles_underline_and_overline_headings() {
     assert_outline(
         "/doc.rst",
         content,
-        &["L2: H1 Title", "L5: H2 Section", "L8: H3 Sub"],
+        &["L2-11: H1 Title", "L5-11: H2 Section", "L8-11: H3 Sub"],
     );
 }
 
@@ -251,7 +251,11 @@ fn asciidoc_outline_skips_listing_blocks() {
     assert_outline(
         "/doc.adoc",
         content,
-        &["L1: = Document Title", "L3: == Section One", "L11: === Sub"],
+        &[
+            "L1-11: = Document Title",
+            "L3-11: == Section One",
+            "L11: === Sub",
+        ],
     );
 }
 
@@ -269,7 +273,7 @@ fn org_outline_skips_source_blocks() {
     assert_outline(
         "/notes.org",
         content,
-        &["L3: * Heading One", "L4: ** Sub", "L10: *** Deep"],
+        &["L3-10: * Heading One", "L4-10: ** Sub", "L10: *** Deep"],
     );
 }
 
@@ -287,9 +291,9 @@ fn latex_outline_lists_section_commands_and_ignores_comments_and_unknown_cmds() 
         "/paper.tex",
         content,
         &[
-            "L3: \\section{Intro}",
-            "L4: \\subsection{Starred}",
-            "L5: \\subsubsection{Long Title}",
+            "L3-6: \\section{Intro}",
+            "L4-6: \\subsection{Starred}",
+            "L5-6: \\subsubsection{Long Title}",
         ],
     );
 }
@@ -374,8 +378,8 @@ fn json_outline_lists_top_level_keys_only() {
         &[
             "L2: key name",
             "L3: key version",
-            "L4: key nested",
-            "L8: key list",
+            "L4-7: key nested",
+            "L8-11: key list",
             "L12: key escaped \"quote\"",
             "L13: key 数组键",
         ],
@@ -410,9 +414,9 @@ fn yaml_outline_lists_top_level_keys() {
         content,
         &[
             "L2: key name",
-            "L3: key services",
+            "L3-5: key services",
             "L6: key quoted: key",
-            "L7: key list",
+            "L7-9: key list",
             "L11: key second",
         ],
     );
@@ -444,9 +448,9 @@ fn toml_outline_lists_tables_and_leading_top_level_keys() {
             "L2: key title",
             "L3: key owner.name",
             "L4: key version",
-            "L6: table [package]",
-            "L12: table [dependencies]",
-            "L14: table [[bin]]",
+            "L6-10: table [package]",
+            "L12-13: table [dependencies]",
+            "L14-15: table [[bin]]",
         ],
     );
 }
@@ -469,10 +473,10 @@ fn ini_outline_lists_sections_and_keys() {
         "/app.ini",
         content,
         &[
-            "L2: section server",
+            "L2-5: section server",
             "L3: key host",
             "L4: key port",
-            "L6: section db",
+            "L6-8: section db",
             "L7: key url",
             "L8: key enabled",
         ],
@@ -504,7 +508,7 @@ fn makefile_outline_lists_targets_and_skips_assignments_and_recipes() {
         "/repo/Makefile",
         content,
         &[
-            "L3: target all",
+            "L3-5: target all",
             "L6: target build",
             "L7: target test",
             "L8: target .PHONY",
@@ -532,8 +536,8 @@ fn cmake_outline_lists_commands() {
             "L2: project demo",
             "L3: add_executable app",
             "L4: add_library core",
-            "L6: function setup_defaults",
-            "L8: macro print_var",
+            "L6-7: function setup_defaults",
+            "L8-9: macro print_var",
         ],
     );
     assert!(supports("/repo/helper.cmake"));
@@ -554,8 +558,8 @@ fn dockerfile_outline_lists_stages() {
         "/repo/Dockerfile",
         content,
         &[
-            "L2: FROM rust:1.80 AS builder",
-            "L5: FROM debian:bookworm-slim",
+            "L2-4: FROM rust:1.80 AS builder",
+            "L5-7: FROM debian:bookworm-slim",
         ],
     );
     assert!(supports("/repo/web.dockerfile"));
@@ -595,14 +599,14 @@ fn terraform_outline_lists_blocks() {
         "/main.tf",
         content,
         &[
-            "L1: terraform",
-            "L4: resource aws_s3_bucket.logs",
+            "L1-3: terraform",
+            "L4-6: resource aws_s3_bucket.logs",
             "L7: data aws_caller_identity.current",
-            "L8: variable region",
-            "L11: output bucket_id",
-            "L14: module network",
-            "L17: provider aws",
-            "L20: locals",
+            "L8-10: variable region",
+            "L11-13: output bucket_id",
+            "L14-16: module network",
+            "L17-19: provider aws",
+            "L20-22: locals",
         ],
     );
 }
@@ -630,10 +634,10 @@ fn vue_outline_lists_blocks_and_script_declarations_with_absolute_lines() {
         "/App.vue",
         content,
         &[
-            "L1: template",
-            "L5: script setup lang=\"ts\"",
-            "L8: function inc",
-            "L13: style scoped",
+            "L1-3: template",
+            "L5-11: script setup lang=\"ts\"",
+            "L8-10: function inc",
+            "L13-15: style scoped",
         ],
     );
 }
@@ -654,6 +658,281 @@ fn svelte_outline_lists_script_and_style_blocks() {
     assert_outline(
         "/App.svelte",
         content,
-        &["L1: script lang=\"ts\"", "L3: function greet", "L8: style"],
+        &[
+            "L1-6: script lang=\"ts\"",
+            "L3-5: function greet",
+            "L8-10: style",
+        ],
+    );
+}
+
+// ------------------------------------------------------- Range regressions --
+
+#[test]
+fn markdown_outline_heading_ranges_stop_at_same_or_higher_levels() {
+    let content = concat!(
+        "# Top\n",
+        "## Sub\n",
+        "\n",
+        "### Deep\n",
+        "text\n",
+        "## Next\n",
+        "# Other\n",
+        "tail\n"
+    );
+    assert_outline(
+        "/ranges.md",
+        content,
+        &[
+            "L1-6: # Top",
+            "L2-5: ## Sub",
+            "L4-5: ### Deep",
+            "L6: ## Next",
+            "L7-8: # Other",
+        ],
+    );
+}
+
+#[test]
+fn markdown_outline_heading_ranges_trim_trailing_blanks_and_reach_eof() {
+    // Trailing blanks are trimmed back to the heading line itself.
+    assert_outline("/solo.md", "# Solo\n\n\n", &["L1: # Solo"]);
+
+    let content = concat!("# A\n", "## B\n", "\n", "# C\n", "\n", "body\n");
+    assert_outline("/trim.md", content, &["L1-2: # A", "L2: ## B", "L4-6: # C"]);
+}
+
+#[test]
+fn json_outline_ranges_follow_multiline_values_and_keep_inline_objects_single_line() {
+    let content = concat!(
+        "{\n",
+        "  \"a\": {\n",
+        "    \"b\": {\n",
+        "      \"c\": [1, 2]\n",
+        "    }\n",
+        "  },\n",
+        "  \"d\": [\n",
+        "    {\"x\": 1}\n",
+        "  ],\n",
+        "  \"e\": {\"inline\": true},\n",
+        "  \"f\": \"scalar\"\n",
+        "}\n"
+    );
+    assert_outline(
+        "/ranges.json",
+        content,
+        &["L2-6: key a", "L7-9: key d", "L10: key e", "L11: key f"],
+    );
+}
+
+#[test]
+fn yaml_outline_key_ranges_stop_at_next_key_or_document_marker() {
+    let content = concat!(
+        "first: 1\n",
+        "second:\n",
+        "  nested: true\n",
+        "  more: 2\n",
+        "\n",
+        "third:\n",
+        "- a\n",
+        "- b\n",
+        "---\n",
+        "doc: after\n"
+    );
+    assert_outline(
+        "/ranges.yaml",
+        content,
+        &[
+            "L1: key first",
+            "L2-4: key second",
+            "L6-8: key third",
+            "L10: key doc",
+        ],
+    );
+}
+
+#[test]
+fn toml_outline_table_and_multiline_value_ranges() {
+    let content = concat!(
+        "title = \"Demo\"\n",
+        "deps = [\n",
+        "  \"serde\",\n",
+        "  \"tokio\",\n",
+        "]\n",
+        "notes = \"\"\"\n",
+        "multi\n",
+        "line\n",
+        "\"\"\"\n",
+        "inline = { a = 1, b = 2 }\n",
+        "\n",
+        "[package]\n",
+        "name = \"demo\"\n",
+        "\n",
+        "\n",
+        "[dependencies]\n",
+        "serde = \"1\"\n"
+    );
+    assert_outline(
+        "/ranges.toml",
+        content,
+        &[
+            "L1: key title",
+            "L2-5: key deps",
+            "L6-9: key notes",
+            "L10: key inline",
+            "L12-13: table [package]",
+            "L16-17: table [dependencies]",
+        ],
+    );
+}
+
+#[test]
+fn ini_outline_sections_span_until_the_next_section() {
+    let content = concat!(
+        "top = 1\n",
+        "[a]\n",
+        "x = 1\n",
+        "\n",
+        "\n",
+        "[b]\n",
+        "y = 2\n"
+    );
+    assert_outline(
+        "/ranges.ini",
+        content,
+        &[
+            "L1: key top",
+            "L2-3: section a",
+            "L3: key x",
+            "L6-7: section b",
+            "L7: key y",
+        ],
+    );
+}
+
+#[test]
+fn makefile_outline_target_ranges_cover_recipes_and_continuations() {
+    let content = concat!(
+        "all: build\n",
+        "\t@echo one\n",
+        "\t@echo two \\\n",
+        "  continued\n",
+        "\n",
+        "build:\n",
+        "\t$(CC) -o app\n",
+        "\n",
+        "clean:\n",
+        "\trm -f app\n"
+    );
+    assert_outline(
+        "/Makefile",
+        content,
+        &[
+            "L1-4: target all",
+            "L6-7: target build",
+            "L9-10: target clean",
+        ],
+    );
+}
+
+#[test]
+fn cmake_outline_ranges_cover_nested_blocks_and_multiline_calls() {
+    let content = concat!(
+        "project(demo\n",
+        "  VERSION 1.0\n",
+        ")\n",
+        "add_executable(app\n",
+        "  main.cc\n",
+        "  util.cc\n",
+        ")\n",
+        "function(outer arg)\n",
+        "  message(\"(not a paren)\")\n",
+        "  macro(inner)\n",
+        "  endmacro()\n",
+        "endfunction()\n"
+    );
+    assert_outline(
+        "/repo/CMakeLists.txt",
+        content,
+        &[
+            "L1-3: project demo",
+            "L4-7: add_executable app",
+            "L8-12: function outer",
+            "L10-11: macro inner",
+        ],
+    );
+}
+
+#[test]
+fn dockerfile_outline_stage_ranges_end_before_the_next_from() {
+    let content = concat!(
+        "# syntax=docker/dockerfile:1\n",
+        "FROM rust:1.80 AS builder\n",
+        "WORKDIR /app\n",
+        "\n",
+        "# build stage\n",
+        "RUN cargo build --release\n",
+        "\n",
+        "FROM debian:bookworm-slim\n",
+        "COPY --from=builder /app/target/release/app /usr/local/bin/app\n",
+        "ENTRYPOINT [\"app\"]\n"
+    );
+    assert_outline(
+        "/repo/Dockerfile",
+        content,
+        &[
+            "L2-6: FROM rust:1.80 AS builder",
+            "L8-10: FROM debian:bookworm-slim",
+        ],
+    );
+}
+
+#[test]
+fn terraform_outline_ranges_follow_braces_across_nested_blocks() {
+    let content = concat!(
+        "resource \"aws_instance\" \"web\" {\n",
+        "  tags = {\n",
+        "    Name = \"web\"\n",
+        "  }\n",
+        "  count = 1\n",
+        "}\n",
+        "\n",
+        "locals {\n",
+        "  x = 1\n",
+        "}\n",
+        "// trailing comment\n"
+    );
+    assert_outline(
+        "/nested.tf",
+        content,
+        &["L1-6: resource aws_instance.web", "L8-10: locals"],
+    );
+}
+
+#[test]
+fn vue_outline_block_and_script_function_ranges() {
+    let content = concat!(
+        "<template>\n",
+        "  <div>{{ n }}</div>\n",
+        "</template>\n",
+        "\n",
+        "<script setup lang=\"ts\">\n",
+        "const n = 1;\n",
+        "function double() {\n",
+        "  return n * 2;\n",
+        "}\n",
+        "</script>\n",
+        "\n",
+        "<style scoped />\n"
+    );
+    assert_outline(
+        "/Range.vue",
+        content,
+        &[
+            "L1-3: template",
+            "L5-10: script setup lang=\"ts\"",
+            "L7-9: function double",
+            "L12: style scoped",
+        ],
     );
 }

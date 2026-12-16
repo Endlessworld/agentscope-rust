@@ -161,6 +161,22 @@ fn default_read_limit() -> usize {
     100
 }
 
+/// Prefixes every content line with its 1-based line number (`L{line}: `).
+///
+/// `offset` is the 0-indexed line the page starts at, so the first returned line is
+/// numbered `offset + 1`; an empty page stays empty instead of growing a phantom line.
+fn numbered_content(content: &str, offset: usize) -> String {
+    if content.is_empty() {
+        return String::new();
+    }
+    content
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| format!("L{}: {line}", offset + index + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A single write operation.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct WriteOperation {
@@ -286,7 +302,7 @@ impl FilesystemTool {
         Self {
             fs,
             name: "read_file".into(),
-            description: "Read file content with line numbers, or its structural outline (markdown headings / source declarations, each with its 1-based line number). Accepts a batch of absolute paths. `mode` picks \"outline\" or \"content\"; when omitted it defaults to \"outline\" if `limit` is not given, otherwise \"content\" (max `limit` lines, default 100; 0 = no limit, starting at `offset`). File types without a structural outline fall back to content. A directory path returns a listing of its subdirectories (with recursive file counts) and files (with line, character and byte counts) instead of content.".into(),
+            description: "Read file content with line numbers (each line prefixed `L{line}: `), or its structural outline (markdown headings / source declarations, each with a 1-based line number, or a `Lstart-end` range for multi-line declarations whose closing line is known). Accepts a batch of absolute paths. `mode` picks \"outline\" or \"content\"; when omitted it defaults to \"outline\" if `limit` is not given, otherwise \"content\" (max `limit` lines, default 100; 0 = no limit, starting at `offset`). File types without a structural outline fall back to content. A directory path returns a listing of its subdirectories (with recursive file counts) and files (with line, character and byte counts) instead of content.".into(),
             read_only: true,
             schema: serde_json::json!({
                 "type": "object",
@@ -298,7 +314,7 @@ impl FilesystemTool {
                     },
                     "offset": {"type": "integer", "description": "起始行偏移行（从0开始计数），默认从文件开头读取", "default": 0},
                     "limit": {"type": "integer", "description": "读取内容时的最大行数（默认 100，0 = 不限）；传入 limit 时默认返回内容而非结构"},
-                    "mode": {"type": "string", "enum": ["outline", "content"], "description": "输出形态：outline = 文件结构（md 标题 / 代码声明，带行号）；content = 内容行。省略时：未传 limit 默认 outline，传了 limit 默认 content"}
+                    "mode": {"type": "string", "enum": ["outline", "content"], "description": "输出形态：outline = 文件结构（md 标题 / 代码声明，带行号；多行声明为 `Lstart-end` 起止区间，单行为 `Lline`）；content = 内容行（每行以 `L{行号}: ` 开头，行号从 offset 对应行起算）。省略时：未传 limit 默认 outline，传了 limit 默认 content"}
                 },
                 "required": ["filePath"]
             }),
@@ -676,6 +692,7 @@ impl Tool for FilesystemTool {
                         continue;
                     }
                     let body = match self.fs.read(&rt, path, offset, limit).await {
+                        Ok(d) if d.encoding != "base64" => numbered_content(&d.content, offset),
                         Ok(d) => d.content,
                         Err(e) => read_error_body(&self.fs, &rt, path, e).await,
                     };
@@ -994,7 +1011,7 @@ mod tests {
             .expect("read outline");
         assert_eq!(
             out.text_content(),
-            "### /doc.md\nOUTLINE (5 lines; use offset/limit or mode=\"content\" to read content)\nL1: # Title\nL5: ## Section"
+            "### /doc.md\nOUTLINE (5 lines; use offset/limit or mode=\"content\" to read content)\nL1-5: # Title\nL5: ## Section"
         );
 
         // A supplied limit selects content, as before.
@@ -1005,7 +1022,17 @@ mod tests {
             )
             .await
             .expect("read content");
-        assert_eq!(out.text_content(), "### /doc.md\n# Title\n");
+        assert_eq!(out.text_content(), "### /doc.md\nL1: # Title\nL2: ");
+
+        // Paged content keeps the file's real 1-based line numbers (blank lines included).
+        let out = tool
+            .call(
+                args(serde_json::json!({"filePath": "/doc.md", "offset": 2, "limit": 2})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read offset content");
+        assert_eq!(out.text_content(), "### /doc.md\nL3: body\nL4: ");
 
         // Explicit mode wins over the limit-derived default.
         let out = tool
@@ -1028,7 +1055,7 @@ mod tests {
             )
             .await
             .expect("read fallback");
-        assert_eq!(out.text_content(), "### /note.txt\nplain\ntext");
+        assert_eq!(out.text_content(), "### /note.txt\nL1: plain\nL2: text");
         std::fs::remove_dir_all(&dir).ok();
     }
 

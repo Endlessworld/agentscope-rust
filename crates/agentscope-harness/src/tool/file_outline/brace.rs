@@ -2,9 +2,12 @@
 //! Scala, C#, JS/TS, PHP, D, Haxe, Swift, Solidity, Protobuf, Thrift, Dart, …).
 //! Language differences are expressed as a [`BraceSpec`].
 
+use super::ends;
 use super::shared::*;
 
 pub(crate) struct BraceSpec {
+    /// Comment/quote conventions for masking before the brace scan.
+    pub(crate) lex: &'static ends::LexSpec,
     /// Type-like declaration keywords (`class`, `struct`, `enum`, `interface`, …).
     pub(crate) types: &'static [&'static str],
     /// Function-like declaration keywords (`fn`, `function`, `fun`, `rpc`, …).
@@ -81,6 +84,7 @@ const BASE_MODIFIERS: &[&str] = &[
 
 /// Java-like C-family languages (Java, C, C++, C#, D, Haxe, Dart, Groovy, GLSL, …).
 pub(crate) const JAVA_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_JAVA,
     types: &["class", "interface", "enum", "record"],
     funcs: &[],
     extra_modifiers: &["strictfp"],
@@ -89,6 +93,7 @@ pub(crate) const JAVA_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const CPP_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_C,
     types: &["class", "struct", "enum", "union", "namespace"],
     funcs: &[],
     extra_modifiers: &["constexpr", "consteval", "constinit", "typedef"],
@@ -98,6 +103,7 @@ pub(crate) const CPP_SPEC: BraceSpec = BraceSpec {
 
 /// Objective-C C-level declarations (classes come from the ObjC parser).
 pub(crate) const C_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_C,
     types: &["struct", "enum", "union"],
     funcs: &[],
     extra_modifiers: &["typedef"],
@@ -106,6 +112,7 @@ pub(crate) const C_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const CSHARP_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_CSHARP,
     types: &[
         "class",
         "interface",
@@ -125,6 +132,7 @@ pub(crate) const CSHARP_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const KOTLIN_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_KOTLIN,
     types: &["class", "interface", "enum", "object", "typealias"],
     funcs: &["fun"],
     extra_modifiers: &["boss", "crossinline", "noinline", "vararg", "lateinit"],
@@ -133,6 +141,7 @@ pub(crate) const KOTLIN_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const SWIFT_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_SWIFT,
     types: &[
         "class",
         "struct",
@@ -156,6 +165,7 @@ pub(crate) const SWIFT_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const SCALA_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_SCALA,
     types: &["class", "trait", "object", "enum", "type"],
     funcs: &["def"],
     extra_modifiers: &[
@@ -173,6 +183,7 @@ pub(crate) const SCALA_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const GROOVY_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_GROOVY,
     types: &["class", "interface", "trait", "enum", "record"],
     funcs: &["def", "task"],
     extra_modifiers: &["synchronized", "transient", "abstract", "final"],
@@ -181,6 +192,7 @@ pub(crate) const GROOVY_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const DART_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_DART,
     types: &["class", "mixin", "enum", "extension", "typedef"],
     funcs: &[],
     extra_modifiers: &["base", "interface", "sealed", "augment", "when"],
@@ -189,6 +201,7 @@ pub(crate) const DART_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const D_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_D,
     types: &[
         "class",
         "struct",
@@ -222,6 +235,7 @@ pub(crate) const D_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const HAXE_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_HAXE,
     types: &["class", "interface", "enum", "typedef", "abstract"],
     funcs: &["function"],
     extra_modifiers: &["extern", "override", "dynamic", "inline"],
@@ -230,6 +244,7 @@ pub(crate) const HAXE_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const PHP_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_PHP,
     types: &["class", "interface", "trait", "enum", "namespace"],
     funcs: &["function"],
     extra_modifiers: &[],
@@ -238,6 +253,7 @@ pub(crate) const PHP_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const JS_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_JS,
     types: &["class", "interface", "enum", "namespace", "module", "type"],
     funcs: &["function"],
     extra_modifiers: &["get", "set"],
@@ -246,6 +262,7 @@ pub(crate) const JS_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const PROTO_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_PROTO,
     types: &["message", "enum", "service", "oneof", "extend"],
     funcs: &["rpc"],
     extra_modifiers: &["optional", "repeated", "required"],
@@ -254,6 +271,7 @@ pub(crate) const PROTO_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const SOLIDITY_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_SOLIDITY,
     types: &["contract", "library", "interface", "struct", "enum"],
     funcs: &["function", "modifier", "event", "error"],
     extra_modifiers: &[
@@ -276,6 +294,7 @@ pub(crate) const SOLIDITY_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const THRIFT_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_THRIFT,
     types: &[
         "struct",
         "service",
@@ -292,6 +311,7 @@ pub(crate) const THRIFT_SPEC: BraceSpec = BraceSpec {
 };
 
 pub(crate) const WGSL_SPEC: BraceSpec = BraceSpec {
+    lex: &ends::LEX_WGSL,
     types: &["struct"],
     funcs: &["fn"],
     extra_modifiers: &["override", "alias"],
@@ -317,6 +337,10 @@ pub(crate) fn brace_outline(lines: &[&str], spec: &BraceSpec) -> Vec<Entry> {
         if let Some(text) = declaration_for_line(trimmed, spec) {
             entries.push(Entry::new(i + 1, text));
         }
+    }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, spec.lex);
+        ends::brace_ends(lines, &masked, &mut entries, spec.arrow_functions);
     }
     entries
 }

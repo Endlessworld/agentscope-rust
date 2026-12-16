@@ -1,6 +1,7 @@
 //! Heading-oriented outlines for markup and prose formats (markdown, reStructuredText,
 //! AsciiDoc, Org, LaTeX) plus HTML/XML structure.
 
+use super::ends;
 use super::shared::*;
 
 // ---------------------------------------------------------------- Markdown --
@@ -56,6 +57,9 @@ pub(crate) fn markdown_outline(lines: &[&str]) -> Vec<Entry> {
                 .to_string(),
         ));
     }
+    ends::heading_ends(lines, &mut entries, |text| {
+        text.chars().take_while(|c| *c == '#').count()
+    });
     entries
 }
 
@@ -115,6 +119,12 @@ pub(crate) fn rst_outline(lines: &[&str]) -> Vec<Entry> {
         }
         i += 1;
     }
+    ends::heading_ends(lines, &mut entries, |text| {
+        text.strip_prefix('H')
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .unwrap_or(1)
+    });
     entries
 }
 
@@ -159,6 +169,9 @@ pub(crate) fn asciidoc_outline(lines: &[&str]) -> Vec<Entry> {
             }
         }
     }
+    ends::heading_ends(lines, &mut entries, |text| {
+        text.chars().take_while(|c| *c == '=').count()
+    });
     entries
 }
 
@@ -191,6 +204,9 @@ pub(crate) fn org_outline(lines: &[&str]) -> Vec<Entry> {
             entries.push(Entry::new(i + 1, format!("{} {title}", "*".repeat(stars))));
         }
     }
+    ends::heading_ends(lines, &mut entries, |text| {
+        text.chars().take_while(|c| *c == '*').count()
+    });
     entries
 }
 
@@ -239,7 +255,26 @@ pub(crate) fn latex_outline(lines: &[&str]) -> Vec<Entry> {
             break;
         }
     }
+    ends::heading_ends(lines, &mut entries, latex_level);
     entries
+}
+
+/// Sectioning level of a LaTeX heading command (`\section{...}` text form).
+fn latex_level(text: &str) -> usize {
+    let cmd = text
+        .strip_prefix('\\')
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or("");
+    match cmd {
+        "part" => 1,
+        "chapter" => 2,
+        "section" => 3,
+        "subsection" => 4,
+        "subsubsection" => 5,
+        "paragraph" => 6,
+        "subparagraph" => 7,
+        _ => 3,
+    }
 }
 
 // -------------------------------------------------------------- HTML / XML --

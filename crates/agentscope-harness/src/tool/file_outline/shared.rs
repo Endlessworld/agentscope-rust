@@ -1,9 +1,13 @@
 //! Shared types and token helpers for the outline parsers.
 
-/// One outline entry: 1-based source line and its rendered text.
+/// One outline entry: 1-based inclusive start/end lines and its rendered text.
+///
+/// `end` defaults to `line` for single-line declarations; the `ends` helpers
+/// raise it for multi-line bodies so the outline can print `Lstart-end: text`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) line: usize,
+    pub(crate) end: usize,
     pub(crate) text: String,
 }
 
@@ -11,8 +15,14 @@ impl Entry {
     pub(crate) fn new(line: usize, text: impl Into<String>) -> Self {
         Self {
             line,
+            end: line,
             text: text.into(),
         }
+    }
+
+    /// Raises the closing line, never below the starting line.
+    pub(crate) fn set_end(&mut self, end: usize) {
+        self.end = end.max(self.line);
     }
 }
 

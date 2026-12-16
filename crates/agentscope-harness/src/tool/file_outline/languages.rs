@@ -2,11 +2,14 @@
 //! indentation languages, paren-based languages, and a few dedicated parsers.
 
 use super::brace::{declaration_for_line, C_SPEC};
+use super::ends;
 use super::shared::*;
 
 // ------------------------------------------------------------ Generic keywords --
 
 pub(crate) struct KeywordSpec {
+    /// Closing rule for the collected entries.
+    pub(crate) ends: ends::KeywordEnds,
     /// Declaration keywords (e.g. `class`, `def`, `function`).
     pub(crate) keywords: &'static [&'static str],
     /// Leading modifier words stripped before matching.
@@ -60,10 +63,12 @@ pub(crate) fn keywords_outline(lines: &[&str], spec: &KeywordSpec) -> Vec<Entry>
             break;
         }
     }
+    ends::keywords_ends(lines, &mut entries, spec.ends);
     entries
 }
 
 pub(crate) const PYTHON_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Indent,
     keywords: &["class", "def"],
     modifiers: &[],
     extra_ident: "",
@@ -73,6 +78,7 @@ pub(crate) const PYTHON_SPEC: KeywordSpec = KeywordSpec {
 };
 
 pub(crate) const RUBY_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Ruby,
     keywords: &["module", "class", "def"],
     modifiers: &[],
     extra_ident: ".:?!",
@@ -82,6 +88,7 @@ pub(crate) const RUBY_SPEC: KeywordSpec = KeywordSpec {
 };
 
 pub(crate) const ELIXIR_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Elixir,
     keywords: &[
         "defmodule",
         "defprotocol",
@@ -103,6 +110,7 @@ pub(crate) const ELIXIR_SPEC: KeywordSpec = KeywordSpec {
 };
 
 pub(crate) const PERL_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Brace(&ends::LEX_PERL),
     keywords: &["package", "sub"],
     modifiers: &[],
     extra_ident: ":",
@@ -112,6 +120,7 @@ pub(crate) const PERL_SPEC: KeywordSpec = KeywordSpec {
 };
 
 pub(crate) const TCL_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Brace(&ends::LEX_TCL),
     keywords: &["proc"],
     modifiers: &[],
     extra_ident: ":",
@@ -121,6 +130,7 @@ pub(crate) const TCL_SPEC: KeywordSpec = KeywordSpec {
 };
 
 pub(crate) const AWK_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Brace(&ends::LEX_AWK),
     keywords: &["function"],
     modifiers: &[],
     extra_ident: "",
@@ -130,6 +140,7 @@ pub(crate) const AWK_SPEC: KeywordSpec = KeywordSpec {
 };
 
 pub(crate) const POWERSHELL_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Brace(&ends::LEX_POWERSHELL),
     keywords: &["function", "filter", "class", "enum", "namespace"],
     modifiers: &["public", "private", "protected", "static", "hidden"],
     extra_ident: ":-",
@@ -139,6 +150,7 @@ pub(crate) const POWERSHELL_SPEC: KeywordSpec = KeywordSpec {
 };
 
 pub(crate) const VIM_SPEC: KeywordSpec = KeywordSpec {
+    ends: ends::KeywordEnds::Vim,
     keywords: &["function", "def"],
     modifiers: &[],
     extra_ident: ":",
@@ -165,6 +177,10 @@ pub(crate) fn rust_outline(lines: &[&str]) -> Vec<Entry> {
         if let Some(text) = rust_decl(stripped) {
             entries.push(Entry::new(i + 1, text));
         }
+    }
+    if !entries.is_empty() {
+        let masked = ends::mask_rust(lines);
+        ends::brace_ends(lines, &masked, &mut entries, false);
     }
     entries
 }
@@ -273,6 +289,10 @@ pub(crate) fn go_outline(lines: &[&str]) -> Vec<Entry> {
             }
         }
     }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_GO);
+        ends::brace_ends(lines, &masked, &mut entries, false);
+    }
     entries
 }
 
@@ -311,6 +331,10 @@ pub(crate) fn zig_outline(lines: &[&str]) -> Vec<Entry> {
                 }
             }
         }
+    }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_ZIG);
+        ends::brace_ends(lines, &masked, &mut entries, false);
     }
     entries
 }
@@ -381,6 +405,10 @@ pub(crate) fn graphql_outline(lines: &[&str]) -> Vec<Entry> {
         }
         let (open, close) = brace_counts(t);
         depth = depth.saturating_add(open).saturating_sub(close);
+    }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_GRAPHQL);
+        ends::brace_ends(lines, &masked, &mut entries, false);
     }
     entries
 }
@@ -487,7 +515,101 @@ pub(crate) fn objc_matlab_outline(lines: &[&str]) -> Vec<Entry> {
             }
         }
     }
+    if !entries.is_empty() {
+        objc_matlab_ends(lines, &mut entries);
+    }
     entries
+}
+
+fn objc_matlab_ends(lines: &[&str], entries: &mut [Entry]) {
+    let masked_objc = ends::mask(lines, &ends::LEX_OBJC);
+    let masked_matlab = ends::mask(lines, &ends::LEX_MATLAB);
+    for entry in entries.iter_mut() {
+        let start = entry.line;
+        if start == 0 || start > lines.len() {
+            continue;
+        }
+        let raw_trim = lines[start - 1].trim();
+        let objc_header = (raw_trim.starts_with("@interface")
+            || raw_trim.starts_with("@implementation")
+            || raw_trim.starts_with("@protocol"))
+            && (entry.text.starts_with("interface ")
+                || entry.text.starts_with("implementation ")
+                || entry.text.starts_with("protocol "));
+        if objc_header {
+            for ln in start..=lines.len() {
+                let t = lines[ln - 1].trim();
+                if let Some(rest) = t.strip_prefix("@end") {
+                    if rest.is_empty()
+                        || rest.starts_with(|c: char| !c.is_alphanumeric() && c != '_')
+                    {
+                        entry.set_end(ends::trim_blank_end(lines, start, ln));
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let objc_method = entry.text.starts_with("method ")
+            && (raw_trim.starts_with("- ")
+                || raw_trim.starts_with("+ ")
+                || raw_trim.starts_with("-(")
+                || raw_trim.starts_with("+("));
+        let matlab = (entry.text.starts_with("function ") || entry.text.starts_with("class "))
+            && (raw_trim.starts_with("function") || raw_trim.starts_with("classdef"));
+        if matlab {
+            matlab_ends(lines, &masked_matlab, entry);
+            continue;
+        }
+        let _ = objc_method;
+        let mut one = [Entry::new(start, entry.text.clone())];
+        ends::brace_ends(lines, &masked_objc, &mut one, false);
+        entry.set_end(one[0].end);
+    }
+}
+
+fn matlab_ends(lines: &[&str], masked: &[String], entry: &mut Entry) {
+    let start = entry.line;
+    if start == 0 || start > masked.len() {
+        return;
+    }
+    let mut bracket = 0i32;
+    let mut depth = 0i32;
+    let mut opened = false;
+    for ln in start..=masked.len() {
+        let words = ends::scan_words(&masked[ln - 1], &mut bracket);
+        for w in &words {
+            if w.bracket > 0 || matches!(w.prev, '.' | ':') {
+                continue;
+            }
+            if matches!(
+                w.text,
+                "function"
+                    | "classdef"
+                    | "if"
+                    | "for"
+                    | "while"
+                    | "switch"
+                    | "try"
+                    | "parfor"
+                    | "spmd"
+                    | "properties"
+                    | "methods"
+                    | "events"
+                    | "enumeration"
+                    | "arguments"
+            ) {
+                depth += 1;
+                opened = true;
+            } else if w.text == "end" && opened && depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    entry.set_end(ends::trim_blank_end(lines, start, ln));
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn matlab_function_name(rest: &str) -> String {
@@ -537,6 +659,7 @@ pub(crate) fn lua_outline(lines: &[&str]) -> Vec<Entry> {
             }
         }
     }
+    ends::lua_ends(lines, &mut entries);
     entries
 }
 
@@ -581,6 +704,9 @@ pub(crate) fn r_outline(lines: &[&str]) -> Vec<Entry> {
         } else if rhs.starts_with("R6Class") {
             entries.push(Entry::new(line_no, format!("class {name}")));
         }
+    }
+    if !entries.is_empty() {
+        ends::r_ends(lines, &mut entries);
     }
     entries
 }
@@ -660,6 +786,9 @@ pub(crate) fn julia_outline(lines: &[&str]) -> Vec<Entry> {
             }
         }
     }
+    if !entries.is_empty() {
+        ends::julia_ends(lines, &mut entries);
+    }
     entries
 }
 
@@ -667,6 +796,7 @@ pub(crate) fn julia_outline(lines: &[&str]) -> Vec<Entry> {
 
 pub(crate) fn nim_outline(lines: &[&str]) -> Vec<Entry> {
     let spec = KeywordSpec {
+        ends: ends::KeywordEnds::None,
         keywords: &[
             "proc",
             "func",
@@ -722,6 +852,10 @@ pub(crate) fn nim_outline(lines: &[&str]) -> Vec<Entry> {
     }
     entries.extend(type_entries);
     entries.sort_by_key(|e| e.line);
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_NIM);
+        ends::indent_ends(lines, &masked, &mut entries, false);
+    }
     entries
 }
 
@@ -796,6 +930,15 @@ pub(crate) fn haskell_outline(lines: &[&str]) -> Vec<Entry> {
                 && !KW.contains(&lhs)
             {
                 entries.push(Entry::new(line_no, format!("fn {lhs}")));
+            }
+        }
+    }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_HASKELL);
+        ends::indent_ends(lines, &masked, &mut entries, false);
+        for entry in entries.iter_mut() {
+            if entry.text.starts_with("module ") {
+                entry.set_end(ends::trim_blank_end(lines, entry.line, lines.len()));
             }
         }
     }
@@ -885,6 +1028,17 @@ pub(crate) fn ocaml_outline(lines: &[&str]) -> Vec<Entry> {
             _ => {}
         }
     }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_OCAML);
+        ends::indent_ends(lines, &masked, &mut entries, false);
+        for entry in entries.iter_mut() {
+            if entry.text.starts_with("module ") {
+                if let Some(e) = ends::ocaml_module_end(&masked, entry.line) {
+                    entry.set_end(ends::trim_blank_end(lines, entry.line, e));
+                }
+            }
+        }
+    }
     entries
 }
 
@@ -969,6 +1123,15 @@ pub(crate) fn fsharp_outline(lines: &[&str]) -> Vec<Entry> {
             let name = raw_name.rsplit('.').next().unwrap_or(&raw_name);
             if !name.is_empty() && name != "_" {
                 entries.push(Entry::new(line_no, format!("member {name}")));
+            }
+        }
+    }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_FSHARP);
+        ends::indent_ends(lines, &masked, &mut entries, false);
+        for entry in entries.iter_mut() {
+            if entry.text.starts_with("namespace ") || entry.text.starts_with("module ") {
+                entry.set_end(ends::trim_blank_end(lines, entry.line, lines.len()));
             }
         }
     }
@@ -1059,6 +1222,10 @@ pub(crate) fn lisp_outline(lines: &[&str]) -> Vec<Entry> {
         }
         entries.push(Entry::new(i + 1, format!("{kw} {name}")));
     }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_LISP);
+        ends::paren_ends(lines, &masked, &mut entries);
+    }
     entries
 }
 
@@ -1101,6 +1268,9 @@ pub(crate) fn erlang_outline(lines: &[&str]) -> Vec<Entry> {
                 entries.push(Entry::new(line_no, format!("fn {name}")));
             }
         }
+    }
+    if !entries.is_empty() {
+        ends::erlang_ends(lines, &mut entries);
     }
     entries
 }
@@ -1189,6 +1359,9 @@ pub(crate) fn sql_outline(lines: &[&str]) -> Vec<Entry> {
             entries.push(Entry::new(i + 1, format!("{kw} {name}")));
         }
     }
+    if !entries.is_empty() {
+        ends::sql_ends(lines, &mut entries);
+    }
     entries
 }
 
@@ -1226,6 +1399,10 @@ pub(crate) fn shell_outline(lines: &[&str]) -> Vec<Entry> {
                 }
             }
         }
+    }
+    if !entries.is_empty() {
+        let masked = ends::mask(lines, &ends::LEX_SHELL);
+        ends::brace_ends(lines, &masked, &mut entries, false);
     }
     entries
 }
@@ -1337,6 +1514,9 @@ pub(crate) fn verilog_outline(lines: &[&str]) -> Vec<Entry> {
             }
         }
     }
+    if !entries.is_empty() {
+        ends::verilog_ends(lines, &mut entries);
+    }
     entries
 }
 
@@ -1384,6 +1564,9 @@ pub(crate) fn vhdl_outline(lines: &[&str]) -> Vec<Entry> {
                 }
             }
         }
+    }
+    if !entries.is_empty() {
+        ends::vhdl_ends(lines, &mut entries);
     }
     entries
 }
@@ -1486,7 +1669,151 @@ pub(crate) fn fortran_outline(lines: &[&str]) -> Vec<Entry> {
         }
         entries.push(Entry::new(i + 1, format!("{word} {name}")));
     }
+    if !entries.is_empty() {
+        fortran_ends(lines, &mut entries);
+    }
     entries
+}
+
+fn fortran_unit_kind(t: &str) -> Option<&'static str> {
+    let mut rest = t.trim();
+    loop {
+        let cur = rest.trim_start();
+        let word_end = cur
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(cur.len());
+        let word = &cur[..word_end];
+        let lower = word.to_ascii_lowercase();
+        let tail = &cur[word_end..];
+        if matches!(
+            lower.as_str(),
+            "recursive" | "pure" | "elemental" | "impure" | "non_recursive"
+        ) && tail.starts_with(char::is_whitespace)
+        {
+            rest = tail;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "integer" | "real" | "logical" | "character" | "complex" | "double" | "precision"
+        ) {
+            if tail.starts_with('(') {
+                if let Some(close) = tail.find(')') {
+                    rest = &tail[close + 1..];
+                    continue;
+                }
+            } else if tail.starts_with(char::is_whitespace) {
+                rest = tail;
+                continue;
+            }
+        }
+        if lower == "type" && tail.starts_with('(') {
+            if let Some(close) = tail.find(')') {
+                rest = &tail[close + 1..];
+                continue;
+            }
+        }
+        break;
+    }
+    let cur = rest.trim_start();
+    let word_end = cur
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(cur.len());
+    let word = cur[..word_end].to_ascii_lowercase();
+    let kind: &'static str = match word.as_str() {
+        "program" => "program",
+        "module" => "module",
+        "submodule" => "submodule",
+        "subroutine" => "subroutine",
+        "function" => "function",
+        "interface" => "interface",
+        "type" => "type",
+        "procedure" => "procedure",
+        _ => return None,
+    };
+    let tail = &cur[word_end..];
+    if kind == "type" {
+        if !(tail.starts_with(char::is_whitespace)
+            || tail.starts_with(',')
+            || tail.starts_with(':'))
+        {
+            return None;
+        }
+    } else if !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after = match tail.find("::") {
+        Some(pos) => &tail[pos + 2..],
+        None => tail,
+    };
+    let name = take_ident(after);
+    if name.is_empty() || name.eq_ignore_ascii_case("is") {
+        return None;
+    }
+    if kind == "module" && name.eq_ignore_ascii_case("procedure") {
+        return None;
+    }
+    Some(kind)
+}
+
+fn fortran_ends(lines: &[&str], entries: &mut [Entry]) {
+    const UNITS: &[&str] = &[
+        "program",
+        "module",
+        "submodule",
+        "subroutine",
+        "function",
+        "interface",
+        "type",
+        "procedure",
+    ];
+    const CLOSERS: &[&str] = &[
+        "endprogram",
+        "endmodule",
+        "endsubmodule",
+        "endsubroutine",
+        "endfunction",
+        "endinterface",
+        "endtype",
+        "endprocedure",
+    ];
+    let masked = ends::mask(lines, &ends::LEX_FORTRAN);
+    for entry in entries.iter_mut() {
+        let start = entry.line;
+        if start == 0 || start > masked.len() {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut opened = false;
+        'outer: for ln in start..=masked.len() {
+            let t = masked[ln - 1].trim();
+            if t.is_empty() {
+                continue;
+            }
+            if fortran_unit_kind(t).is_some() {
+                depth += 1;
+                opened = true;
+                continue;
+            }
+            let first = first_word(t).to_ascii_lowercase();
+            let closes = if CLOSERS.contains(&first.as_str()) {
+                true
+            } else if first == "end" {
+                let rest = t[3..].trim_start();
+                let next = first_word(rest).to_ascii_lowercase();
+                next.is_empty() || UNITS.contains(&next.as_str())
+            } else {
+                false
+            };
+            if closes && opened && depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    entry.set_end(ends::trim_blank_end(lines, start, ln));
+                    break 'outer;
+                }
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------- Visual Basic --
@@ -1552,6 +1879,9 @@ pub(crate) fn vb_outline(lines: &[&str]) -> Vec<Entry> {
                 }
             }
         }
+    }
+    if !entries.is_empty() {
+        ends::vb_ends(lines, &mut entries);
     }
     entries
 }
@@ -1619,5 +1949,236 @@ pub(crate) fn pascal_outline(lines: &[&str]) -> Vec<Entry> {
             }
         }
     }
+    if !entries.is_empty() {
+        pascal_ends(lines, &mut entries);
+    }
     entries
+}
+
+fn pascal_ends(lines: &[&str], entries: &mut [Entry]) {
+    let masked = ends::mask(lines, &ends::LEX_PASCAL);
+    for entry in entries.iter_mut() {
+        let start = entry.line;
+        if start == 0 || start > masked.len() {
+            continue;
+        }
+        let head = entry.text.as_str();
+        if head.starts_with("program ") || head.starts_with("unit ") || head.starts_with("library ")
+        {
+            entry.set_end(ends::trim_blank_end(lines, start, lines.len()));
+        } else if head.starts_with("type ") {
+            pascal_type_end(lines, &masked, entry);
+        } else if ["procedure ", "function ", "constructor ", "destructor "]
+            .iter()
+            .any(|p| head.starts_with(p))
+        {
+            pascal_routine_end(lines, &masked, entry);
+        }
+    }
+}
+
+fn pascal_type_end(lines: &[&str], masked: &[String], entry: &mut Entry) {
+    let start = entry.line;
+    let mut bracket = 0i32;
+    let mut depth = 0i32;
+    let mut opened = false;
+    'outer: for ln in start..=masked.len() {
+        let words = ends::scan_words(&masked[ln - 1], &mut bracket);
+        for w in &words {
+            if w.bracket > 0 {
+                continue;
+            }
+            let is_open =
+                (ends::is_one_of(w.text, &["class", "object", "interface", "dispinterface"])
+                    && w.prev == '=')
+                    || (w.text.eq_ignore_ascii_case("record")
+                        && (w.prev == '=' || w.prev_word.eq_ignore_ascii_case("packed")));
+            if is_open {
+                depth += 1;
+                opened = true;
+            } else if w.text.eq_ignore_ascii_case("end") && opened && depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    entry.set_end(ends::trim_blank_end(lines, start, ln));
+                    break 'outer;
+                }
+            }
+        }
+    }
+}
+
+fn pascal_routine_end(lines: &[&str], masked: &[String], entry: &mut Entry) {
+    const DIRECTIVES: &[&str] = &[
+        "virtual",
+        "override",
+        "overload",
+        "reintroduce",
+        "abstract",
+        "final",
+        "static",
+        "inline",
+        "stdcall",
+        "cdecl",
+        "pascal",
+        "register",
+        "safecall",
+        "winapi",
+        "dynamic",
+        "message",
+        "deprecated",
+        "platform",
+        "experimental",
+        "exported",
+        "far",
+        "near",
+        "assembler",
+        "varargs",
+        "local",
+        "delayed",
+        "library",
+        "name",
+        "package",
+        "dispid",
+        "unsafe",
+    ];
+    const BODY_WORDS: &[&str] = &[
+        "begin",
+        "asm",
+        "var",
+        "const",
+        "type",
+        "label",
+        "threadvar",
+        "resourcestring",
+    ];
+    let start = entry.line;
+    let start_indent = ends::indent_width(lines[start - 1]);
+    // Header ends at the first top-level ';'.
+    let mut depth = 0i32;
+    let mut header: Option<(usize, usize)> = None;
+    'find: for ln in start..=masked.len() {
+        let bytes = masked[ln - 1].as_bytes();
+        let mut k = 0usize;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = (depth - 1).max(0),
+                b';' if depth == 0 => {
+                    header = Some((ln, k + 1));
+                    break 'find;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    let Some((hdr_ln, hdr_off)) = header else {
+        return;
+    };
+    // Inspect the words after the header to decide whether a body follows.
+    let mut bracket = 0i32;
+    let mut has_body: Option<bool> = None;
+    'decide: for ln in hdr_ln..=masked.len() {
+        let offset = if ln == hdr_ln { hdr_off } else { 0 };
+        let code = &masked[ln - 1];
+        if offset >= code.len() {
+            continue;
+        }
+        let words = ends::scan_words(&code[offset..], &mut bracket);
+        for w in &words {
+            if w.bracket > 0 {
+                continue;
+            }
+            if ends::is_one_of(w.text, DIRECTIVES) {
+                continue;
+            }
+            if ends::is_one_of(w.text, &["forward", "external"]) {
+                has_body = Some(false);
+                break 'decide;
+            }
+            if ends::is_one_of(w.text, BODY_WORDS) {
+                has_body = Some(true);
+                break 'decide;
+            }
+            if ends::is_one_of(
+                w.text,
+                &["procedure", "function", "constructor", "destructor"],
+            ) {
+                has_body = Some(ends::indent_width(lines[ln - 1]) > start_indent);
+                break 'decide;
+            }
+            has_body = Some(false);
+            break 'decide;
+        }
+    }
+    if has_body != Some(true) {
+        return;
+    }
+    // Scan the body: the routine closes when its own begin/asm block closes;
+    // nested routine declarations before the outer begin keep their own stack.
+    let mut bracket = 0i32;
+    let mut stack: Vec<u8> = Vec::new();
+    let mut nested: Option<Vec<u8>> = None;
+    let mut seen_body = false;
+    let mut first_routine = false;
+    'scan: for ln in start..=masked.len() {
+        let words = ends::scan_words(&masked[ln - 1], &mut bracket);
+        for w in &words {
+            if w.bracket > 0 {
+                continue;
+            }
+            let t = w.text;
+            let is_routine =
+                ends::is_one_of(t, &["procedure", "function", "constructor", "destructor"]);
+            if !seen_body && nested.is_none() && is_routine {
+                if !first_routine {
+                    first_routine = true;
+                    continue;
+                }
+                nested = Some(Vec::new());
+                continue;
+            }
+            let type_open =
+                (ends::is_one_of(t, &["class", "object", "interface", "dispinterface"])
+                    && w.prev == '=')
+                    || (t.eq_ignore_ascii_case("record")
+                        && (w.prev == '=' || w.prev_word.eq_ignore_ascii_case("packed")));
+            if let Some(ns) = nested.as_mut() {
+                let mut clear = false;
+                if type_open {
+                    ns.push(b't');
+                } else if t.eq_ignore_ascii_case("begin") || t.eq_ignore_ascii_case("asm") {
+                    ns.push(b'b');
+                } else if (t.eq_ignore_ascii_case("case") || t.eq_ignore_ascii_case("try"))
+                    && ns.contains(&b'b')
+                {
+                    ns.push(b'c');
+                } else if t.eq_ignore_ascii_case("end") {
+                    ns.pop();
+                    if ns.is_empty() {
+                        clear = true;
+                    }
+                }
+                if clear {
+                    nested = None;
+                }
+                continue;
+            }
+            if type_open {
+                stack.push(b't');
+            } else if t.eq_ignore_ascii_case("begin") || t.eq_ignore_ascii_case("asm") {
+                stack.push(b'b');
+                seen_body = true;
+            } else if seen_body && (t.eq_ignore_ascii_case("case") || t.eq_ignore_ascii_case("try"))
+            {
+                stack.push(b'c');
+            } else if t.eq_ignore_ascii_case("end") && !stack.is_empty() {
+                stack.pop();
+                if stack.is_empty() && seen_body {
+                    entry.set_end(ends::trim_blank_end(lines, start, ln));
+                    break 'scan;
+                }
+            }
+        }
+    }
 }

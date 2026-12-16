@@ -2,11 +2,13 @@
 //!
 //! [`render`] dispatches by file name / extension to a parser that lists the file's
 //! declarations with 1-based line numbers: markdown headings, source declarations
-//! (types, functions, methods), data-format keys, and so on. Pure text functions so
-//! every filesystem backend renders the same outline.
+//! (types, functions, methods), data-format keys, and so on. Multi-line declarations
+//! print as `Lstart-end: text`; single-line ones as `Lline: text`. Pure text
+//! functions so every filesystem backend renders the same outline.
 
 mod brace;
 mod data;
+mod ends;
 mod languages;
 mod markup;
 mod shared;
@@ -63,7 +65,11 @@ fn format_outline(line_count: usize, entries: Vec<Entry>) -> String {
         return out;
     }
     for entry in entries.into_iter().take(MAX_ENTRIES) {
-        out.push_str(&format!("\nL{}: {}", entry.line, entry.text));
+        if entry.end > entry.line {
+            out.push_str(&format!("\nL{}-{}: {}", entry.line, entry.end, entry.text));
+        } else {
+            out.push_str(&format!("\nL{}: {}", entry.line, entry.text));
+        }
     }
     if total > MAX_ENTRIES {
         out.push_str(&format!(
