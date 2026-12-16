@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentscope_core::agent::{AgentExecutionHost, ExecutionBoundary, RuntimeContext};
-use agentscope_core::journal::{JournalEvent, ThreadJournal};
+use agentscope_core::journal::{InvocationRecorder, JournalEvent, ThreadJournal};
 use agentscope_core::message::{
     ContentBlock, Msg, MsgRole, TextBlock, ToolResultBlock, ToolResultState, ToolUseBlock,
 };
@@ -235,6 +235,31 @@ fn assistant_with_call(call_id: &str) -> Msg {
             call_id, "echo", input,
         ))])
         .build()
+}
+
+/// The result message turn A's context received, before any presentation rewrite.
+fn tool_result_message(output: &str) -> Msg {
+    let block = ToolResultBlock::builder()
+        .id("c1")
+        .name("echo")
+        .output(ContentBlock::Text(TextBlock::new(output)))
+        .state(ToolResultState::Success)
+        .build();
+    Msg::builder()
+        .role(MsgRole::Tool)
+        .content(vec![ContentBlock::ToolResult(block)])
+        .build()
+}
+
+/// What tool-result eviction does to the message in the live state: same id and call id,
+/// placeholder output and a marker in its metadata.
+fn evict_result(message: &mut Msg) {
+    if let ContentBlock::ToolResult(block) = &mut message.content_mut()[0] {
+        block.output = vec![ContentBlock::Text(TextBlock::new("[evicted]"))];
+        block
+            .metadata
+            .insert("agentscope.tool_result_evicted".to_string(), json!(true));
+    }
 }
 
 fn execution_id(lease: &Lease, call_id: &str) -> String {
@@ -728,4 +753,201 @@ async fn native_recovery_freezes_replay_into_the_dispatch_event() {
     let data = dispatch.data().expect("data");
     assert_eq!(data["replay"], json!("safe"));
     assert_eq!(data["toolCallId"], json!("c1"));
+}
+
+/// Rewriting a committed tool result (eviction replaces its output with a placeholder) is a
+/// presentation update, never a new outcome for the durable execution.
+///
+/// Regression: the recorder compared message fingerprints and re-emitted the rewritten result
+/// as `tool/result`, so the bridge derived a second outcome for the same terminal execution
+/// and the batch was refused with `CONFLICT: Frozen result changed` — the agent stopped with
+/// "Session persistence failed".
+#[tokio::test]
+async fn a_rewritten_tool_result_never_conflicts_with_its_frozen_outcome() {
+    let (backend, thread, _receipt, lease) = session().await;
+    let journal = Arc::new(
+        BackendThreadJournal::new(
+            Arc::clone(&backend) as Arc<dyn SessionBackend>,
+            thread.clone(),
+        )
+        .attach_lease(lease.clone()),
+    );
+    let log: Arc<dyn ThreadJournal> = journal.clone();
+    let recorder = InvocationRecorder::open(Arc::clone(&log), Some(&lease.turn_id))
+        .await
+        .expect("open the recorder");
+
+    let mut state = AgentState::builder()
+        .session_id("s1")
+        .user_id("alice")
+        .build();
+    state.context_mut().push(Msg::user("go"));
+    state.context_mut().push(assistant_with_call("c1"));
+    recorder
+        .capture_state(&state, "before_model")
+        .expect("the intent");
+    recorder.flush().await.expect("commit the intent");
+    recorder
+        .append(
+            "tool/dispatch",
+            &json!({ "toolCallId": "c1", "toolName": "echo" }),
+        )
+        .expect("the dispatch fact");
+    recorder.flush().await.expect("commit the dispatch");
+    let mut state = state;
+    state.context_mut().push(tool_result_message("ok"));
+    recorder
+        .capture_state(&state, "before_model")
+        .expect("the result");
+    recorder.flush().await.expect("commit the result");
+
+    let id = execution_id(&lease, "c1");
+    let before = backend.execution(&thread, &id).await.expect("execution");
+    assert_eq!(
+        before.result.as_ref().map(|result| result.state),
+        Some(ExecutionState::Succeeded)
+    );
+    let frozen = before.result.clone().expect("the frozen outcome");
+
+    // Eviction rewrites the message under the same id (same call id, placeholder output plus
+    // metadata). The batch must commit, and the durable outcome must stay the tool's output.
+    evict_result(&mut state.context_mut()[2]);
+    recorder
+        .capture_state(&state, "before_model")
+        .expect("the rewritten state");
+    recorder
+        .flush()
+        .await
+        .expect("a rewritten result must not conflict with its frozen outcome");
+
+    let after = backend.execution(&thread, &id).await.expect("execution");
+    assert_eq!(
+        after.result,
+        Some(frozen),
+        "the durable outcome stays the tool's real output"
+    );
+    recorder.close().await;
+}
+
+/// In a later turn, rewriting a tool result committed by an earlier turn is still only a
+/// presentation update: it must not name an execution this turn never dispatched.
+///
+/// Regression: after the failed turn,「继续」opened a new turn whose eviction rewrite was
+/// recorded as `tool/result` for `turn-B:c1`, and the batch failed with
+/// `NOT_FOUND: Execution does not exist` — the agent refused to continue again.
+#[tokio::test]
+async fn a_rewritten_result_in_a_later_turn_does_not_invent_an_execution() {
+    let (backend, thread, _receipt, lease_a) = session().await;
+    let user = Msg::user("go");
+    let assistant = assistant_with_call("c1");
+    let tool_message = tool_result_message("ok");
+
+    // Turn A committed the call and its result ("ok"); its eviction rewrite never landed.
+    let journal_a = Arc::new(
+        BackendThreadJournal::new(
+            Arc::clone(&backend) as Arc<dyn SessionBackend>,
+            thread.clone(),
+        )
+        .attach_lease(lease_a.clone()),
+    );
+    let log_a: Arc<dyn ThreadJournal> = journal_a.clone();
+    let recorder_a = InvocationRecorder::open(Arc::clone(&log_a), Some(&lease_a.turn_id))
+        .await
+        .expect("open turn A");
+    let mut state_a = AgentState::builder()
+        .session_id("s1")
+        .user_id("alice")
+        .build();
+    state_a.context_mut().push(user.clone());
+    state_a.context_mut().push(assistant.clone());
+    recorder_a
+        .capture_state(&state_a, "before_model")
+        .expect("the intent");
+    recorder_a.flush().await.expect("commit the intent");
+    recorder_a
+        .append(
+            "tool/dispatch",
+            &json!({ "toolCallId": "c1", "toolName": "echo" }),
+        )
+        .expect("the dispatch fact");
+    recorder_a.flush().await.expect("commit the dispatch");
+    state_a.context_mut().push(tool_message.clone());
+    recorder_a
+        .capture_state(&state_a, "before_model")
+        .expect("the result");
+    recorder_a.flush().await.expect("commit the result");
+    recorder_a.close().await;
+
+    backend
+        .record_failure(
+            &lease_a,
+            Failure::new(false, "the turn failed", RecoveryPolicy::defaults()),
+        )
+        .await
+        .expect("fail turn A");
+    backend
+        .submit(&thread, "req-2", json!({ "text": "continue" }))
+        .await
+        .expect("submit turn B");
+    let lease_b = backend
+        .claim(&thread, "owner-b", Duration::from_secs(60))
+        .await
+        .expect("claim")
+        .expect("turn B is claimable");
+
+    let journal_b = Arc::new(
+        BackendThreadJournal::new(
+            Arc::clone(&backend) as Arc<dyn SessionBackend>,
+            thread.clone(),
+        )
+        .attach_lease(lease_b.clone()),
+    );
+    let log_b: Arc<dyn ThreadJournal> = journal_b.clone();
+    let recorder_b = InvocationRecorder::open(Arc::clone(&log_b), Some(&lease_b.turn_id))
+        .await
+        .expect("open turn B");
+    // The conversation the new turn resumes is the pre-eviction one; eviction rewrites the
+    // old result message again under the new turn.
+    let mut rewritten = tool_message;
+    evict_result(&mut rewritten);
+    let mut resumed = AgentState::builder()
+        .session_id("s1")
+        .user_id("alice")
+        .build();
+    resumed.context_mut().push(user);
+    resumed.context_mut().push(assistant);
+    resumed.context_mut().push(rewritten);
+    recorder_b
+        .capture_state(&resumed, "before_model")
+        .expect("the rewritten state");
+    recorder_b
+        .flush()
+        .await
+        .expect("a rewritten old result must not be recorded as a new result of this turn");
+
+    assert!(
+        backend
+            .execution(&thread, &execution_id(&lease_b, "c1"))
+            .await
+            .is_err(),
+        "no execution is invented for a call this turn never dispatched"
+    );
+    let entries = journal_b.read_after(0, 100).await.expect("journal entries");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|event| event.event_type == "tool/result")
+            .count(),
+        1,
+        "only turn A's result is a tool result fact"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|event| event.event_type == "x.rust.message.updated")
+            .count(),
+        1,
+        "the rewrite is recorded as a message update"
+    );
+    recorder_b.close().await;
 }

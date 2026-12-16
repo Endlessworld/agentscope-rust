@@ -1830,16 +1830,20 @@ impl InvocationRecorder {
                 // Compare fingerprints, not ids: a message rewritten under the same id has to
                 // re-commit its fact, or the transcript keeps the old content.
                 let fingerprint = messages[index];
-                if guard
+                let previous = guard
                     .recorded_messages
-                    .insert(message.id.clone(), fingerprint)
-                    != Some(fingerprint)
-                {
+                    .insert(message.id.clone(), fingerprint);
+                if previous != Some(fingerprint) {
                     let applied = guard.input_messages.contains(&message.id);
+                    // A rewrite carries the original event type's pitfalls: re-emitting a
+                    // tool-result message as `tool/result` would derive a second durable
+                    // outcome for an execution that already has one (or none). It is recorded
+                    // as an update instead.
+                    let rewritten = previous.is_some();
                     // Record the index, not a clone: a tool result can be tens of kilobytes, and
                     // `state` is borrowed for the whole capture, so the message can be read after
                     // the lock is released (which `append` needs).
-                    fresh.push((index, applied));
+                    fresh.push((index, applied, rewritten));
                 }
             }
             let current = checkpoint_fields(state)?;
@@ -1893,7 +1897,7 @@ impl InvocationRecorder {
             )?;
         }
 
-        for (index, applied) in fresh {
+        for (index, applied, rewritten) in fresh {
             let message = &state.context[index];
             if applied {
                 self.append(
@@ -1902,6 +1906,17 @@ impl InvocationRecorder {
                         input_id: &message.id,
                     },
                 )?;
+            }
+            if rewritten {
+                // Same id, new content (a middleware evicting a tool result, a turn end
+                // stamping a reply): a presentation update, not a new result or a new tool
+                // request. Optional, so a reader that does not know the type skips it.
+                self.append_required(
+                    "x.rust.message.updated",
+                    &MessageAppended { message: &message },
+                    false,
+                )?;
+                continue;
             }
             self.append(
                 message_event_type(&message),
@@ -3670,8 +3685,16 @@ mod tests {
         let types = event_types(&*log).await;
         assert_eq!(
             types.iter().filter(|t| *t == "message/assistant").count(),
-            2,
-            "a rewritten message must re-commit its fact: {types:?}"
+            1,
+            "a rewritten message keeps its one append fact: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|t| *t == "x.rust.message.updated")
+                .count(),
+            1,
+            "a rewritten message is recorded as an update: {types:?}"
         );
 
         let projection = JournalProjection::read(&*log)
@@ -3681,6 +3704,89 @@ mod tests {
         assert_eq!(
             restored.context().last().map(Msg::text_content).as_deref(),
             Some("final")
+        );
+        recorder.close().await;
+    }
+
+    /// Rewriting a committed tool result (eviction replaces its output with a placeholder) is a
+    /// presentation update, not a new outcome.
+    ///
+    /// Regression: re-emitting it as `tool/result` made the durable bridge derive a second
+    /// outcome for the same execution, which a settled turn rejected with
+    /// `CONFLICT: Frozen result changed`; in a later turn the same message named an execution
+    /// that turn never dispatched, `NOT_FOUND: Execution does not exist`.
+    #[tokio::test]
+    async fn a_rewritten_tool_result_is_an_update_never_a_second_outcome() {
+        let (log, _storage) = journal().await;
+        let recorder = InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+            .await
+            .unwrap();
+        let user = Msg::user("run it");
+        let reply = Msg::assistant("running");
+        let result = crate::message::ToolResultBlock::new(
+            "call-1",
+            "shell",
+            vec![ContentBlock::Text(crate::message::TextBlock::new("ok"))],
+        );
+        let tool_message = Msg::builder()
+            .role(MsgRole::Tool)
+            .content(vec![ContentBlock::ToolResult(result)])
+            .build();
+        let mut state = crate::state::AgentState::builder()
+            .session_id("s1")
+            .add_message(user)
+            .add_message(reply)
+            .add_message(tool_message)
+            .build();
+        recorder.capture_state(&state, "before_model").unwrap();
+        recorder.flush().await.unwrap();
+
+        // Eviction: same message id and call id, placeholder output and metadata.
+        let context = state.context_mut();
+        if let ContentBlock::ToolResult(result) = &mut context[2].content_mut()[0] {
+            result.output = vec![ContentBlock::Text(crate::message::TextBlock::new(
+                "[evicted]",
+            ))];
+            result.metadata.insert(
+                "agentscope.tool_result_evicted".to_string(),
+                serde_json::json!(true),
+            );
+        }
+        recorder.capture_state(&state, "before_model").unwrap();
+        recorder.flush().await.unwrap();
+        // The next boundary writes a prefix frame whose digest must match the exercise above.
+        recorder.capture_state(&state, "durable_boundary").unwrap();
+        recorder.flush().await.unwrap();
+
+        let types = event_types(&*log).await;
+        assert_eq!(
+            types.iter().filter(|t| *t == "tool/result").count(),
+            1,
+            "the eviction must not emit a second tool result fact: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|t| *t == "x.rust.message.updated")
+                .count(),
+            1,
+            "the eviction is recorded as a message update: {types:?}"
+        );
+
+        let projection = JournalProjection::read(&*log)
+            .await
+            .expect("the rewritten result must not break the checkpoint digest");
+        let restored = projection.restore().unwrap().expect("state");
+        let restored_result = restored
+            .context()
+            .iter()
+            .flat_map(Msg::tool_result_blocks)
+            .next()
+            .expect("tool result");
+        assert_eq!(
+            restored_result.text_content(),
+            "[evicted]",
+            "the live conversation is rebuilt with the rewritten content"
         );
         recorder.close().await;
     }

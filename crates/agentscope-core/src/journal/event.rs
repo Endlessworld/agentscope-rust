@@ -190,7 +190,7 @@ impl JournalEventTypes {
     /// None of these is in the Java `JournalEventTypes.BUILTIN`, so a Java reader that meets one
     /// sees an unknown type; keeping them out of [`Self::BUILTIN`] and registering them as
     /// optional codecs is what makes such a reader skip them instead of failing recovery.
-    pub const RUST_EXTENSIONS: [&'static str; 17] = [
+    pub const RUST_EXTENSIONS: [&'static str; 18] = [
         "x.rust.turn.start",
         "x.rust.turn.end",
         "x.rust.turn.resumed",
@@ -208,11 +208,15 @@ impl JournalEventTypes {
         "x.rust.inbox.rejected",
         "x.rust.inbox.handled",
         "x.rust.tool.deferred",
+        // A message rewritten under the same id (a middleware evicting a tool result, a turn
+        // end stamping the reply): a presentation update, never a new fact about the world.
+        "x.rust.message.updated",
     ];
 
-    /// The names [`Self::RUST_EXTENSIONS`] were written with before the namespace, in the same
-    /// order. They are read-only aliases: [`Self::canonical`] maps them onto the namespaced
-    /// name, and new facts are always written under the namespaced name.
+    /// The names the first [`Self::RUST_EXTENSIONS_LEGACY.len()`] entries of
+    /// [`Self::RUST_EXTENSIONS`] were written with before the namespace, in the same order.
+    /// They are read-only aliases: [`Self::canonical`] maps them onto the namespaced name, and
+    /// new facts are always written under the namespaced name.
     pub const RUST_EXTENSIONS_LEGACY: [&'static str; 17] = [
         "turn/start",
         "turn/end",
@@ -497,9 +501,9 @@ mod tests {
 
     #[test]
     fn rust_only_facts_map_onto_their_namespaced_names() {
-        assert_eq!(
-            JournalEventTypes::RUST_EXTENSIONS.len(),
+        assert!(
             JournalEventTypes::RUST_EXTENSIONS_LEGACY.len()
+                <= JournalEventTypes::RUST_EXTENSIONS.len()
         );
         for (legacy, namespaced) in JournalEventTypes::RUST_EXTENSIONS_LEGACY
             .iter()
@@ -511,6 +515,15 @@ mod tests {
             assert!(JournalEventTypes::is_extension(legacy), "{legacy}");
             assert!(JournalEventTypes::is_extension(namespaced), "{namespaced}");
             assert!(JournalEventTypes::is_known(legacy), "{legacy}");
+        }
+        // Facts added after the namespace was introduced have no pre-namespace alias.
+        for namespaced in
+            &JournalEventTypes::RUST_EXTENSIONS[JournalEventTypes::RUST_EXTENSIONS_LEGACY.len()..]
+        {
+            assert!(namespaced.starts_with("x.rust."), "{namespaced}");
+            assert_eq!(JournalEventTypes::canonical(namespaced), *namespaced);
+            assert!(JournalEventTypes::is_extension(namespaced), "{namespaced}");
+            assert!(JournalEventTypes::is_known(namespaced), "{namespaced}");
         }
         // Anything else is left alone: built-ins, user extensions, already canonical names.
         assert_eq!(JournalEventTypes::canonical("run/start"), "run/start");

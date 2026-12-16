@@ -205,14 +205,21 @@ pub(crate) fn apply_transcript_event(
                 }
             }
         }
-        "message/user" | "message/assistant" | "tool/result" | "turn/output" => {
+        "message/user"
+        | "message/assistant"
+        | "tool/result"
+        | "turn/output"
+        | "x.rust.message.updated" => {
             let data = event.data()?;
             let Some(value) = data.get("message") else {
                 return Ok(());
             };
             let msg: Msg = Msg::deserialize(value)?;
-            let is_output = event.event_type == "turn/output";
-            if is_output || !messages.contains_key(&msg.id) {
+            // A turn end and an in-place update rewrite a message the fold already holds;
+            // the other facts only append the first one for their id.
+            let overwrites =
+                event.event_type == "turn/output" || event.event_type == "x.rust.message.updated";
+            if overwrites || !messages.contains_key(&msg.id) {
                 if !messages.contains_key(&msg.id) {
                     ordered.push(msg.id.clone());
                 }
@@ -540,10 +547,18 @@ fn push_message(messages: &mut Vec<Msg>, ids: &mut HashSet<String>, message: Msg
 /// while a prefix checkpoint's `stateDigest` was computed over the live state that did contain
 /// it — every later resume then failed with "checkpoint state digest ... does not match the
 /// state rebuilt from the journal".
+///
+/// `x.rust.message.updated` is the same rewrite without the tool-result semantics: the message
+/// replaces the one projected under its id, but it is not a tool outcome fact.
 fn message_of(event: &JournalEvent) -> Option<Msg> {
     if !matches!(
         event.event_type.as_str(),
-        "message/user" | "message/assistant" | "message/system" | "tool/result" | "turn/output"
+        "message/user"
+            | "message/assistant"
+            | "message/system"
+            | "tool/result"
+            | "turn/output"
+            | "x.rust.message.updated"
     ) {
         return None;
     }
@@ -725,6 +740,9 @@ pub(crate) fn apply_projection_event(
                 }
             }
         }
+        // The message was already folded above; a rewrite is a presentation update, not an
+        // outcome: keeping it out of `results` leaves the committed tool result authoritative.
+        "x.rust.message.updated" => {}
         "recovery/applied" => {
             if let Some(ids) = data.get("interruptedRuns").and_then(|v| v.as_array()) {
                 for id in ids.iter().filter_map(|v| v.as_str()) {
