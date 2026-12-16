@@ -21,7 +21,7 @@ use agent_client_protocol::v1::schema::{
     NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, ResumeSessionRequest,
     ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionArchiveCapabilities,
     SessionArchiveFilter, SessionCapabilities, SessionCloseCapabilities, SessionDeleteCapabilities,
-    SessionForkCapabilities, SessionId, SessionInfo, SessionListCapabilities,
+    SessionId, SessionInfo, SessionListCapabilities,
     SessionResumeCapabilities, SessionStatus, SessionStatusCapabilities, SessionStatusRequest,
     SessionStatusResponse, SessionSystemPromptCapabilities, SessionTitleCapabilities,
     SetProviderRequest, SetProviderResponse, SetSessionConfigOptionRequest,
@@ -30,6 +30,8 @@ use agent_client_protocol::v1::schema::{
     TextContent, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo, DynConnectTo};
+#[cfg(feature = "acp-v2")]
+use agent_client_protocol::v1::schema::SessionForkCapabilities;
 
 use agentscope_core::model::Model;
 use agentscope_extensions_model::OpenAiChatModel;
@@ -578,10 +580,13 @@ impl AcpCodingAgent {
             .title(SessionTitleCapabilities::new())
             .status(SessionStatusCapabilities::new())
             // `session/archive` / `session/unarchive` + the `session/list` filter (ACP-36).
-            .archive(SessionArchiveCapabilities::new())
-            // `session/fork` copies a session's history into a new id; the handler does it for
-            // both drivers (a durable thread copy or a native transcript copy).
-            .fork(SessionForkCapabilities::new());
+            .archive(SessionArchiveCapabilities::new());
+        // `session/fork` copies a session's history into a new id; the handler does it for
+        // both drivers (a durable thread copy or a native transcript copy).
+        #[cfg(feature = "acp-v2")]
+        {
+            session_capabilities = session_capabilities.fork(SessionForkCapabilities::new());
+        }
         // Only `append` mode is implemented; advertising `{}` is exactly the spec's way of
         // saying "append supported" (ACP-38). It is advertised only when a `session_factory`
         // can carry the text into the agent -- `model_factory` has no channel for it, so
