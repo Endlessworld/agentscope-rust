@@ -234,7 +234,7 @@ impl Tool for ShellExecuteTool {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to execute"},
-                "title": {"type": "string", "description": "Required. Short human-readable title for this command (at most 40 characters, e.g. 'Run workspace tests'). The UI shows it on the tool card instead of the raw command; do not repeat the whole command."},
+                "title": {"type": "string", "description": "Required. A short human-readable title for this command, shown on the tool card in the UI\ninstead of the raw command. Aim for 1-5 words and at most 40 characters, e.g.\n'Run workspace tests', 'Install npm dependencies', 'Check git status'.\nWrite an intent-level summary in plain language (match the user's language);\ndo not paste the command or its arguments, and do not just repeat the tool name."},
                 "working_directory": {"type": "string", "description": "Working directory (relative to workspace root, optional)"},
                 "timeout": {"type": "integer", "description": "Positive timeout in seconds (default: 30, max: 1800). Values outside that range are rejected before execution."}
             },
