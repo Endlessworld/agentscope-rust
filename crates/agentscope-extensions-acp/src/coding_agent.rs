@@ -1370,6 +1370,7 @@ impl AcpCodingAgent {
         let a_load = agent.clone();
         let a_resume = agent.clone();
         let a_fork = agent.clone();
+        let a_rewind = agent.clone();
         let a_delete = agent.clone();
         let a_title = agent.clone();
         let a_status = agent.clone();
@@ -1985,6 +1986,58 @@ impl AcpCodingAgent {
                             .config_options(config_options),
                     )?;
                     let _ = cx.send_notification(event::available_commands(new_id));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: agent_client_protocol::v1::schema::RewindSessionRequest,
+                            responder,
+                            cx| {
+                    let Some(source) = a_rewind.get_session(&req.session_id) else {
+                        return responder.respond_with_error(
+                            agent_client_protocol::v1::schema::Error::session_not_found(
+                                req.session_id.clone(),
+                            )
+                            .into(),
+                        );
+                    };
+                    let cursor = req.cursor_id.0.to_string();
+                    if let Err(error) = source.resolve_cursor_rewind_id(Some(cursor.as_str())) {
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params().data(error),
+                        );
+                    }
+                    // Rewind cancels any in-flight prompt first and waits until it stops writing.
+                    if !source
+                        .cancel_and_wait(std::time::Duration::from_secs(15))
+                        .await
+                    {
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params()
+                                .data("session is still stopping"),
+                        );
+                    }
+                    let _ = source.cancel_queued().await;
+                    source.cancel_subagents();
+                    let request_id = format!("rewind-{}", uuid::Uuid::new_v4());
+                    if let Err(error) = source.rewind_to_cursor(&cursor, &request_id).await {
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params().data(error),
+                        );
+                    }
+                    let notification = agent_client_protocol::v1::schema::SessionNotification::new(
+                        req.session_id.clone(),
+                        agent_client_protocol::v1::schema::SessionUpdate::SessionRewound(
+                            agent_client_protocol::v1::schema::SessionRewound::new(
+                                req.cursor_id.clone(),
+                            ),
+                        ),
+                    );
+                    cx.send_notification(notification)?;
+                    responder.respond(
+                        agent_client_protocol::v1::schema::RewindSessionResponse::new(),
+                    )?;
                     Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),

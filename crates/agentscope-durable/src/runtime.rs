@@ -383,6 +383,33 @@ impl DurableRuntime {
         Ok(())
     }
 
+    /// Rewinds a thread to the newest settled checkpoint at or before the cursor position.
+    ///
+    /// The backend truncates the journal and checkpoint history in place; callers must drop any
+    /// cached runtime built on the old timeline.
+    pub async fn rewind_thread_at(
+        &self,
+        thread: &ThreadKey,
+        request_id: &str,
+        journal_position: u64,
+    ) -> Result<ThreadView> {
+        let state = self.backend.thread_state(thread).await?;
+        let checkpoint = self
+            .checkpoint_at_or_before(thread, journal_position)
+            .await?
+            .ok_or_else(|| {
+                DurableError::invalid("No checkpoint covers the requested cursor")
+            })?;
+        self.backend
+            .rewind_thread(
+                thread,
+                request_id,
+                state.journal_position,
+                checkpoint.position,
+            )
+            .await
+    }
+
     /// Best settled checkpoint at or before `limit` in the source thread's journal timeline.
     async fn checkpoint_at_or_before(
         &self,

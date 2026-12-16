@@ -136,6 +136,141 @@ fn branch_label(prefix: &str, request_id: &str) -> String {
     format!("{prefix}-{}", &digest[..32])
 }
 
+/// Deletes every key of prefix strictly after after.
+fn delete_keys_after(txn: &mut dyn Txn, prefix: &str, after: &str) -> Result<()> {
+    let mut cursor = after.to_string();
+    loop {
+        let keys = txn.keys(prefix, Some(&cursor), 1000)?;
+        if keys.is_empty() {
+            break;
+        }
+        let last = keys[keys.len() - 1].clone();
+        for key in keys {
+            txn.put(&key, None)?;
+        }
+        if last <= cursor {
+            break;
+        }
+        cursor = last;
+    }
+    Ok(())
+}
+
+/// Rewinds an idle thread to an earlier settled checkpoint of its current branch.
+///
+/// The journal and checkpoint history after the target are truncated in place, unfinished turns
+/// are cancelled, and the thread metadata points back at the target checkpoint. The prefix is
+/// untouched, so earlier cursors and checkpoints stay readable.
+pub(super) fn rewind(
+    store: &dyn RecordStore,
+    thread_key: &ThreadKey,
+    request_id: &str,
+    expected_position: u64,
+    target_position: u64,
+) -> Result<ThreadView> {
+    json::text(request_id, "requestId")?;
+    with_session(store, &thread_key.session, |txn| {
+        let mut state = require_state(txn)?;
+        let mut thread = require_thread(txn, thread_key)?;
+        if thread.status != Lifecycle::Open {
+            return Err(DurableError::conflict("Thread is closed"));
+        }
+        if current_turn(txn, &thread)?.is_some() {
+            return Err(DurableError::conflict(
+                "Rewind requires an idle thread",
+            ));
+        }
+        if thread.journal_position != expected_position {
+            return Err(DurableError::conflict("Journal position changed"));
+        }
+        let record = load_json::<CheckpointRecord>(
+            txn,
+            &checkpoint_history_part(&thread_key.thread_id, target_position),
+        )?
+        .ok_or_else(|| DurableError::not_found("Checkpoint does not exist"))?;
+        if !record.settled {
+            return Err(DurableError::invalid("Checkpoint is not settled"));
+        }
+        if !record.metadata.matches(&thread.definition) {
+            return Err(DurableError::incompatible(
+                "Checkpoint binding/version mismatch",
+            ));
+        }
+        if record.branch != thread.journal_branch {
+            return Err(DurableError::invalid(
+                "Checkpoint belongs to another journal branch",
+            ));
+        }
+        if record.journal_position > thread.journal_position {
+            return Err(DurableError::invalid(
+                "Checkpoint is ahead of the thread journal",
+            ));
+        }
+        let checkpoint_value = checkpoint_state(txn, &thread_key.thread_id, &record)?;
+        if checkpoint_value.is_null() {
+            return Err(DurableError::invalid("Checkpoint state is unavailable"));
+        }
+
+        let journal_prefix_key = journal_prefix(&thread_key.thread_id, &thread.journal_branch);
+        let journal_after =
+            journal_part(&thread_key.thread_id, &thread.journal_branch, record.journal_position);
+        delete_keys_after(txn, &journal_prefix_key, &journal_after)?;
+        let history_prefix = checkpoint_history_prefix(&thread_key.thread_id);
+        let history_after = checkpoint_history_part(&thread_key.thread_id, target_position);
+        delete_keys_after(txn, &history_prefix, &history_after)?;
+
+        thread.journal_position = record.journal_position;
+        thread.checkpoint_position = target_position;
+        let mut metadata = record.metadata.clone();
+        metadata.position = target_position.to_string();
+        thread.checkpoint_metadata = Some(metadata);
+        thread.resource_position = record.resource_position;
+
+        let ids = queue_ids(txn, &thread_key.thread_id)?;
+        for turn_id in &ids {
+            let Some(mut turn) = load_turn(txn, turn_id)? else {
+                continue;
+            };
+            if turn.status.terminal() {
+                continue;
+            }
+            turn.status = TurnStatus::Cancelled;
+            turn.cancel = true;
+            turn.owner = None;
+            turn.expires_at = 0;
+            turn.pause_requested = false;
+            turn.waiting = None;
+            turn.next_attempt_at = 0;
+            turn.revision += 1;
+            save_turn(txn, &turn)?;
+        }
+        thread.settled = ids.len() as u64;
+        let now = txn.now();
+        schedule_thread(txn, &thread, None, now)?;
+        append_event(
+            txn,
+            &mut state,
+            thread_key,
+            "",
+            None,
+            None,
+            &format!("thread.rewound.{request_id}"),
+            "thread.rewound",
+            json!({
+                "checkpointPosition": target_position,
+                "journalPosition": record.journal_position,
+                "resourcePosition": record.resource_position,
+            }),
+        )?;
+        save_thread(txn, &thread)?;
+        save_state(txn, &state)?;
+        Ok(ThreadView {
+            definition: thread.definition.clone(),
+            status: thread.status,
+        })
+    })
+}
+
 /// Installs a settled baseline into an idle thread whose journal is still where the baseline was
 /// taken.
 ///

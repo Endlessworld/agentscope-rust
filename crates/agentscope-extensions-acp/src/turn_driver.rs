@@ -184,6 +184,13 @@ pub trait TurnDriver: Send + Sync {
     /// Marks a turn a dead process left unfinished as interrupted and settles its tool calls.
     async fn resume(&self) -> Result<ResumeOutcome, DriverError>;
 
+    /// Truncates persisted history to the cut and resets any in-memory conversation state.
+    async fn rewind(&self, _cut: crate::cursors::ForkCut) -> Result<(), DriverError> {
+        Err(DriverError::Unavailable(
+            "this driver cannot rewind a session".to_string(),
+        ))
+    }
+
     /// The physical properties this driver offers; never a feature gate.
     fn guarantees(&self) -> Guarantees;
 }

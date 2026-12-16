@@ -62,6 +62,8 @@ agent-client-protocol = { version = "5.9.0", features = [
     # session/fork 与 cursor 游标（P1-2）。
     "unstable_session_fork",
     "unstable_session_cursors",
+    # session/rewind（schema 1.25+）。
+    "unstable_session_rewind",
     # quota/status 与 quota/status_update（schema 1.23+）。
     "unstable_quota",
 ] }

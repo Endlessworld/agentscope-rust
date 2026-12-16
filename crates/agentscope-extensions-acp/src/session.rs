@@ -1481,6 +1481,27 @@ impl DurableDriver {
             .map_err(|error| error.to_string())
     }
 
+    /// Rewinds this session's durable thread to the newest checkpoint at or before the cut.
+    async fn rewind_at(
+        &self,
+        request_id: &str,
+        journal_seq: Option<u64>,
+    ) -> std::result::Result<(), String> {
+        let limit = journal_seq
+            .ok_or_else(|| "durable rewind requires a journal position".to_string())?;
+        let backend = self.durable_backend()?;
+        let runtime = DurableRuntime::new(Arc::clone(&backend), control_id("acp-rewind"));
+        let source_thread = self.durable_thread()?;
+        runtime
+            .rewind_thread_at(&source_thread, request_id, limit)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())?;
+        // Drop the cached runtime: it still holds the pre-rewind thread and event sink.
+        self.runtime.lock().await.take();
+        Ok(())
+    }
+
     /// Committed journal position of this session's durable thread, if it exists yet.
     async fn journal_position(&self) -> std::result::Result<Option<u64>, String> {
         let backend = self.durable_backend()?;
@@ -2515,6 +2536,16 @@ impl TurnDriver for DurableDriver {
         ))
     }
 
+    async fn rewind(
+        &self,
+        cut: crate::cursors::ForkCut,
+    ) -> std::result::Result<(), DriverError> {
+        let request_id = format!("rewind-{}", uuid::Uuid::new_v4());
+        self.rewind_at(&request_id, cut.journal_seq)
+            .await
+            .map_err(DriverError::Failed)
+    }
+
     fn guarantees(&self) -> Guarantees {
         Guarantees {
             cross_process: true,
@@ -3310,6 +3341,49 @@ impl AcpAgentSession {
         store.fork_cut(id).map(Some)
     }
 
+    /// Resolves a client-supplied rewind cursor, or an error message for -32602.
+    pub(crate) fn resolve_cursor_rewind_id(
+        &self,
+        cursor_id: Option<&str>,
+    ) -> std::result::Result<crate::cursors::ForkCut, String> {
+        let id = cursor_id.ok_or_else(|| "unknown or expired session cursor".to_string())?;
+        let store = self
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.rewind_cut(id)
+    }
+
+    /// Rewinds persisted history to the cursor and invalidates that cursor and all later ones.
+    pub(crate) async fn rewind_to_cursor(
+        &self,
+        cursor_id: &str,
+        _request_id: &str,
+    ) -> std::result::Result<(), String> {
+        let cut = {
+            let store = self
+                .cursors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.rewind_cut(cursor_id)?
+        };
+        self.driver
+            .rewind(cut)
+            .await
+            .map_err(|error| error.to_string())?;
+        {
+            let mut store = self
+                .cursors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.invalidate_from(cursor_id);
+        }
+        self.last_input_tokens
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.cancel_subagents();
+        Ok(())
+    }
+
     /// Cut point of the committed history right now (after a turn or a full replay).
     async fn cursor_cut(&self) -> crate::cursors::ForkCut {
         #[cfg(feature = "durable")]
@@ -3348,16 +3422,22 @@ impl AcpAgentSession {
         cut: crate::cursors::ForkCut,
     ) -> agent_client_protocol::v1::schema::SessionNotification {
         use agent_client_protocol::v1::schema::{
-            CursorCapabilities, CursorForkCapabilities, CursorUpdate, SessionNotification,
-            SessionUpdate,
+            CursorCapabilities, CursorForkCapabilities, CursorRewindCapabilities, CursorUpdate,
+            SessionNotification, SessionUpdate,
         };
+        let rewind = self.support.supports_session_rewind();
         let id = self
             .cursors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .register(anchor.clone(), true, cut);
+            .register(anchor.clone(), true, rewind, cut);
+        let mut capabilities =
+            CursorCapabilities::new().fork(CursorForkCapabilities::new());
+        if rewind {
+            capabilities = capabilities.rewind(CursorRewindCapabilities::new());
+        }
         let update = CursorUpdate::new(id)
-            .capabilities(CursorCapabilities::new().fork(CursorForkCapabilities::new()))
+            .capabilities(capabilities)
             .anchor(anchor);
         SessionNotification::new(self.session_id.clone(), SessionUpdate::CursorUpdate(update))
     }

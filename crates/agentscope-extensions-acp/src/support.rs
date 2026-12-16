@@ -98,6 +98,18 @@ impl ClientSupport {
             .is_some_and(|session| session.cursors.is_some())
     }
 
+    /// Whether the client advertised session rewinding through cursors.
+    ///
+    /// Rewind rides on cursor anchors, so it needs both session.cursors and session.rewind.
+    pub fn supports_session_rewind(&self) -> bool {
+        self.capabilities
+            .read()
+            .unwrap()
+            .session
+            .as_ref()
+            .is_some_and(|session| session.cursors.is_some() && session.rewind.is_some())
+    }
+
     /// Whether the client advertised `session.compaction`.
     pub fn supports_compaction(&self) -> bool {
         self.capabilities
@@ -154,6 +166,8 @@ mod tests {
         assert!(!support.supports_compaction());
         assert!(!support.supports_plan_operations());
         assert!(!support.supports_subagents());
+        assert!(!support.supports_session_cursors());
+        assert!(!support.supports_session_rewind());
         assert!(!support.is_initialized());
     }
 
@@ -181,6 +195,29 @@ mod tests {
         assert!(support.supports_notices());
         assert!(support.supports_compaction());
         assert!(!support.supports_plan_operations());
+    }
+
+    #[test]
+    fn session_rewind_requires_both_cursors_and_rewind() {
+        use agent_client_protocol::v1::schema::{SessionCursorsCapabilities, SessionRewindCapabilities};
+
+        let support = ClientSupport::new();
+        support.set_capabilities(
+            ClientCapabilities::new().session(
+                ClientSessionCapabilities::new().cursors(SessionCursorsCapabilities::new()),
+            ),
+        );
+        assert!(support.supports_session_cursors());
+        assert!(!support.supports_session_rewind());
+
+        support.set_capabilities(
+            ClientCapabilities::new().session(
+                ClientSessionCapabilities::new()
+                    .cursors(SessionCursorsCapabilities::new())
+                    .rewind(SessionRewindCapabilities::new()),
+            ),
+        );
+        assert!(support.supports_session_rewind());
     }
 
     #[test]

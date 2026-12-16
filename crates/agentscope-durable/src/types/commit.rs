@@ -462,6 +462,9 @@ pub struct CheckpointView {
     pub metadata: CheckpointMetadata,
     pub checkpoint: Value,
     pub journal_position: u64,
+    /// History position this checkpoint was recorded at (the key suffix).
+    #[serde(default)]
+    pub position: u64,
     pub settled: bool,
 }
 

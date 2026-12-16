@@ -23,6 +23,7 @@ use agentscope_harness::agent::HarnessAgent;
 use async_trait::async_trait;
 use futures::StreamExt;
 
+use crate::cursors::ForkCut;
 use crate::event::ToolEventMapper;
 use crate::session::{render_event, RenderCtx};
 use crate::session_history::{SessionHistory, TurnRecord};
@@ -379,6 +380,23 @@ impl TurnDriver for NativeDriver {
         })
     }
 
+    async fn rewind(&self, cut: ForkCut) -> std::result::Result<(), DriverError> {
+        self.history()?
+            .truncate_messages(cut.history_messages)
+            .map_err(DriverError::Failed)?;
+        // The embedded agent keeps its own model-visible history across turns. Clearing it and
+        // resending the whole truncated transcript on the next run makes the model see exactly
+        // the rewritten conversation.
+        if let Some(agent) = &self.agent {
+            agent.clear_context();
+        }
+        *self
+            .delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = 0;
+        Ok(())
+    }
+
     fn guarantees(&self) -> Guarantees {
         Guarantees::default()
     }
@@ -403,6 +421,33 @@ mod tests {
 
     fn driver(root: &Path, id: &str) -> NativeDriver {
         NativeDriver::open(root, SessionId::new(id.to_string()), None)
+    }
+
+    #[tokio::test]
+    async fn rewind_truncates_the_transcript_and_resets_delivery() {
+        let root = scratch("rewind");
+        let driver = driver(&root, "s1");
+        for message in [Msg::user("one"), Msg::assistant("two"), Msg::user("three")] {
+            driver.history().expect("open").append_message(&message).expect("append");
+        }
+        *driver
+            .delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = 3;
+        driver
+            .rewind(ForkCut { history_messages: 1, journal_seq: None })
+            .await
+            .expect("rewind");
+        assert_eq!(driver.replay().await.expect("replay").len(), 1);
+        assert_eq!(
+            *driver
+                .delivered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            0,
+            "the next run resends the rewritten transcript"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

@@ -69,6 +69,23 @@ impl SessionHistory {
         file.write_all(&buffer).map_err(|error| error.to_string())
     }
 
+    /// Truncates the transcript to the first \`keep\` messages, replacing the file atomically.
+    ///
+    /// Returns the number of messages kept. Appending after a truncation continues from there.
+    pub(crate) fn truncate_messages(&self, keep: usize) -> std::result::Result<usize, String> {
+        let messages = self.messages()?;
+        let keep = keep.min(messages.len());
+        let mut text = String::new();
+        for message in messages.iter().take(keep) {
+            text.push_str(&serde_json::to_string(message).map_err(|error| error.to_string())?);
+            text.push('\n');
+        }
+        let staging = self.messages_path().with_extension("jsonl.staging");
+        fs::write(&staging, text).map_err(|error| error.to_string())?;
+        fs::rename(&staging, self.messages_path()).map_err(|error| error.to_string())?;
+        Ok(keep)
+    }
+
     /// The transcript.
     ///
     /// A file that does not end in a newline has a last write that was cut short, so that line
@@ -209,6 +226,24 @@ mod tests {
         assert_eq!(turns[0].stop_reason.as_deref(), Some("end_turn"));
         assert!(turns[0].terminal());
         assert!(!turns[1].terminal(), "a waiting turn may be resumed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn truncating_keeps_the_prefix_and_allows_more_appends() {
+        let root = scratch("truncate");
+        let history = SessionHistory::open(&root, "session-1").expect("open");
+        history.append_message(&Msg::user("one")).expect("append");
+        history.append_message(&Msg::assistant("two")).expect("append");
+        history.append_message(&Msg::user("three")).expect("append");
+        assert_eq!(history.truncate_messages(1).expect("truncate"), 1);
+        let kept = history.messages().expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].role(), MsgRole::User);
+        history.append_message(&Msg::assistant("four")).expect("append");
+        let after = history.messages().expect("read");
+        assert_eq!(after.len(), 2);
+        assert_eq!(history.truncate_messages(99).expect("truncate"), 2);
         let _ = fs::remove_dir_all(root);
     }
 

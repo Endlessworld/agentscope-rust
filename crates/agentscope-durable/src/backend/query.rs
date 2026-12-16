@@ -356,6 +356,7 @@ pub(super) fn checkpoint(
             metadata: record.metadata,
             checkpoint,
             journal_position: record.journal_position,
+            position,
             settled: record.settled,
         })
     })

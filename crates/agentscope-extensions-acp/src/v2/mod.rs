@@ -52,6 +52,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
     let a_delete = Arc::clone(&agent);
     let a_resume = Arc::clone(&agent);
     let a_fork = Arc::clone(&agent);
+    let a_rewind = Arc::clone(&agent);
     let a_providers = Arc::clone(&agent);
     let a_providers_set = Arc::clone(&agent);
     let a_providers_disable = Arc::clone(&agent);
@@ -827,6 +828,46 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                             v2::IdleStateUpdate::new(),
                         )),
                     )?;
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v2::RewindSessionRequest,
+                            responder: Responder<v2::RewindSessionResponse>,
+                            cx: ConnectionTo<Client>| {
+                    let source_id = v1_session_id(&req.session_id);
+                    let Some(source) = a_rewind.get_session(&source_id) else {
+                        return responder
+                            .respond_with_error(convert::session_not_found(&req.session_id));
+                    };
+                    let cursor = req.cursor_id.0.to_string();
+                    if let Err(error) = source.resolve_cursor_rewind_id(Some(cursor.as_str())) {
+                        return responder.respond_with_error(convert::invalid_params(error));
+                    }
+                    // Rewind cancels any in-flight prompt first and waits until it stops writing.
+                    if !source
+                        .cancel_and_wait(Duration::from_secs(15))
+                        .await
+                    {
+                        return responder.respond_with_error(convert::invalid_params(
+                            "session is still stopping",
+                        ));
+                    }
+                    let _ = source.cancel_queued().await;
+                    source.cancel_subagents();
+                    let request_id = format!("rewind-{}", uuid::Uuid::new_v4());
+                    if let Err(error) = source.rewind_to_cursor(&cursor, &request_id).await {
+                        return responder.respond_with_error(convert::invalid_params(error));
+                    }
+                    send_update(
+                        &cx,
+                        &req.session_id,
+                        v2::SessionUpdate::SessionRewound(v2::SessionRewound::new(
+                            req.cursor_id.clone(),
+                        )),
+                    )?;
+                    responder.respond(v2::RewindSessionResponse::new())?;
                     Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),

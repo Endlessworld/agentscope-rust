@@ -1057,6 +1057,22 @@ impl SessionBackend for TxnBackend {
     async fn restore(&self, restoration: Restoration) -> Result<ThreadView> {
         branch::restore(self.store.as_ref(), restoration)
     }
+
+    async fn rewind_thread(
+        &self,
+        thread: &ThreadKey,
+        request_id: &str,
+        expected_position: u64,
+        target_checkpoint: u64,
+    ) -> Result<ThreadView> {
+        branch::rewind(
+            self.store.as_ref(),
+            thread,
+            request_id,
+            expected_position,
+            target_checkpoint,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1548,6 +1564,86 @@ mod checkpoint_history_tests {
             page[0].eligibility,
             CheckpointEligibility::IncompatibleBinding
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rewind_truncates_journal_and_checkpoint_history_in_place() -> Result<()> {
+        let backend = TxnBackend::in_memory();
+        let session = SessionKey::new("ns", "rewind")?;
+        let binding = ThreadBinding::new("harness-a", "def-1", "state-1")?;
+        backend
+            .create(SessionSpec {
+                key: session.clone(),
+                primary_binding: binding,
+                metadata: Value::Null,
+            })
+            .await?;
+        let key = ThreadKey::new(session, "main")?;
+        let spec = ThreadSpec {
+            key: key.clone(),
+            binding: ThreadBinding::new("harness-a", "def-1", "state-1")?,
+        };
+        backend.create_thread(spec.clone()).await?;
+
+        let restoration = |request: &str,
+                             expected: u64,
+                             step: u64,
+                             seqs: &[u64]| crate::Restoration {
+            request_id: request.to_string(),
+            expected_position: expected,
+            target: spec.clone(),
+            checkpoint: serde_json::json!({ "step": step }),
+            journal: seqs
+                .iter()
+                .map(|seq| serde_json::json!({ "seq": seq, "type": "message" }))
+                .collect(),
+            resources: Vec::new(),
+            policy: None,
+        };
+        backend
+            .restore(restoration("r1", 0, 1, &[1, 2]))
+            .await?;
+        backend
+            .restore(restoration("r2", 2, 2, &[3, 4]))
+            .await?;
+        assert_eq!(backend.thread_state(&key).await?.journal_position, 4);
+        assert_eq!(backend.checkpoints(&key, 0, 10).await?, vec![1, 2]);
+
+        // A stale expected position is a conflict and leaves history untouched.
+        assert!(backend.rewind_thread(&key, "rew-bad", 999, 1).await.is_err());
+        assert_eq!(backend.thread_state(&key).await?.journal_position, 4);
+        assert!(backend.rewind_thread(&key, "rew-missing", 4, 99).await.is_err());
+        assert_eq!(backend.thread_state(&key).await?.journal_position, 4);
+
+        backend.rewind_thread(&key, "rew-1", 4, 1).await?;
+        let state = backend.thread_state(&key).await?;
+        assert_eq!(state.journal_position, 2);
+        assert_eq!(
+            state.checkpoint_metadata.as_ref().map(|meta| meta.position.as_str()),
+            Some("1")
+        );
+        assert_eq!(backend.checkpoints(&key, 0, 10).await?, vec![1]);
+        let journal = backend.read_journal(&key, 0, 100).await?;
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal[0].get("seq").and_then(Value::as_u64), Some(1));
+        assert_eq!(journal[1].get("seq").and_then(Value::as_u64), Some(2));
+
+        // A fresh backend handle over the same store sees the truncated timeline.
+        let reopened = TxnBackend::with_store(Arc::clone(&backend.store));
+        assert_eq!(reopened.thread_state(&key).await?.journal_position, 2);
+        assert_eq!(reopened.read_journal(&key, 0, 100).await?.len(), 2);
+        assert_eq!(reopened.checkpoints(&key, 0, 10).await?, vec![1]);
+
+        // Appending a new baseline after the rewind starts at the truncated position.
+        backend
+            .restore(restoration("r3", 2, 3, &[5]))
+            .await?;
+        let state = backend.thread_state(&key).await?;
+        assert_eq!(state.journal_position, 3);
+        let journal = backend.read_journal(&key, 0, 100).await?;
+        assert_eq!(journal.len(), 3);
+        assert_eq!(journal[2].get("seq").and_then(Value::as_u64), Some(5));
         Ok(())
     }
 }

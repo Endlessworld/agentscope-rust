@@ -120,6 +120,14 @@ pub(super) fn client_capabilities_to_v1(caps: &v2::ClientCapabilities) -> v1::Cl
         "plan": {},
         "subagents": {},
     });
+    if caps
+        .session
+        .as_ref()
+        .and_then(|session| session.rewind.as_ref())
+        .is_some()
+    {
+        value["session"]["rewind"] = serde_json::json!({});
+    }
     if caps.elicitation.is_some() {
         value["elicitation"] = serde_json::json!({"form": {}});
     }
@@ -558,6 +566,9 @@ pub(super) fn update_from_v1(
         }
         v1::SessionUpdate::CursorUpdate(update) => {
             v2::SessionUpdate::CursorUpdate(json_between(update)?)
+        }
+        v1::SessionUpdate::SessionRewound(rewound) => {
+            v2::SessionUpdate::SessionRewound(json_between(rewound)?)
         }
         _ => return None,
     })

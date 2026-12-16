@@ -388,6 +388,21 @@ pub trait SessionBackend: Send + Sync {
             "backend cannot install restorations",
         ))
     }
+
+    /// Rewinds an idle thread to an earlier checkpoint of its current journal branch.
+    ///
+    /// The backend truncates the journal and checkpoint history in place, cancels
+    /// unfinished turns, and returns the thread to the target state. expected_position
+    /// guards against concurrent commits.
+    async fn rewind_thread(
+        &self,
+        _thread: &ThreadKey,
+        _request_id: &str,
+        _expected_position: u64,
+        _target_checkpoint: u64,
+    ) -> Result<ThreadView> {
+        Err(DurableError::unavailable("backend cannot rewind a thread"))
+    }
 }
 
 #[cfg(test)]
