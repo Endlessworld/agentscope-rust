@@ -320,7 +320,36 @@ pub(crate) async fn replay_views(
         }
         None => None,
     };
-    let start = match &seed {
+    if let Some(snapshot) = &seed {
+        match replay_seeded(log, selection, hook, Some(snapshot), upper).await {
+            Ok(views) => return Ok(views),
+            Err(error) => {
+                // A snapshot is only a cache. When the chain it covers is still on disk, a
+                // snapshot that does not replay (an older writer's inconsistent projection)
+                // is discarded and the views are rebuilt from the chain itself.
+                if log.reclaimed_floor().await?.unwrap_or(0) > 0 {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    as_of_seq = snapshot.as_of_seq,
+                    %error,
+                    "discarding a session snapshot that does not replay; rebuilding from the chain"
+                );
+            }
+        }
+    }
+    replay_seeded(log, selection, hook, None, upper).await
+}
+
+/// Folds the views once, either from `seed` (a validated snapshot) or from the start of the chain.
+async fn replay_seeded(
+    log: &dyn ThreadJournal,
+    selection: ViewSelection,
+    hook: &mut (dyn for<'a> FnMut(&'a JournalEvent) -> crate::error::Result<()> + Send),
+    seed: Option<&super::snapshot::JournalSnapshot>,
+    upper: u64,
+) -> crate::error::Result<SelectedViews> {
+    let start = match seed {
         Some(snapshot) => snapshot.as_of_seq,
         None => {
             if let Some(floor) = log.reclaimed_floor().await? {
@@ -336,9 +365,9 @@ pub(crate) async fn replay_views(
 
     let mut turns = selection
         .turns
-        .then(|| seed.as_ref().map(|s| s.turns.clone()).unwrap_or_default());
+        .then(|| seed.map(|s| s.turns.clone()).unwrap_or_default());
     let mut projection = if selection.projection {
-        Some(match &seed {
+        Some(match seed {
             Some(snapshot) => seeded_fold(
                 snapshot.projection.state_json.clone(),
                 snapshot.projection.uncertain_tool_calls.clone(),
@@ -353,8 +382,8 @@ pub(crate) async fn replay_views(
     };
     let mut pending = selection
         .pending
-        .then(|| seed.as_ref().map(|s| s.pending.clone()).unwrap_or_default());
-    let mut transcript = selection.transcript.then(|| match &seed {
+        .then(|| seed.map(|s| s.pending.clone()).unwrap_or_default());
+    let mut transcript = selection.transcript.then(|| match seed {
         Some(snapshot) => TranscriptFold::from_messages(&snapshot.transcript.messages),
         None => TranscriptFold::default(),
     });
@@ -516,6 +545,9 @@ pub(crate) struct ProjectionFold {
     message_ids: HashSet<String>,
     /// Whether the newest checkpoint deferred its `context` to the facts above.
     context_from_events: bool,
+    /// Whether [`Self::messages`] supersedes the `context` the newest checkpoint frame carries:
+    /// a message fact or replacement changed it, or the seed held synthesized messages only.
+    conversation_changed: bool,
     /// Ids in [`Self::messages`] that only a realignment synthesized (no journal fact backs
     /// them yet). Cleared when a fact carries the message or a state event replaces the list.
     synthetic_message_ids: BTreeSet<String>,
@@ -579,6 +611,9 @@ fn context_of_state(state_json: Option<&str>) -> crate::error::Result<Vec<Msg>> 
 ///
 /// The seed's state is whole (a projection always carries a complete `context`), so the
 /// transcript is re-derived from it and the fold continues as if it had replayed the prefix.
+/// Messages a realignment synthesized are not part of that transcript: they are moved back to
+/// the committed outcomes they came from, so a later realignment re-adds exactly the ones the
+/// conversation still leaves unanswered.
 fn seeded_fold(
     state: Option<String>,
     uncertain: BTreeSet<String>,
@@ -586,21 +621,50 @@ fn seeded_fold(
     verifications: Vec<TaskVerification>,
     synthetic_message_ids: BTreeSet<String>,
 ) -> crate::error::Result<ProjectionFold> {
-    let messages = context_of_state(state.as_deref())?;
+    let mut messages = context_of_state(state.as_deref())?;
+    let mut results = BTreeMap::new();
+    let mut result_times = BTreeMap::new();
+    let mut stripped = false;
+    if !synthetic_message_ids.is_empty() {
+        messages.retain(|message| {
+            if !synthetic_message_ids.contains(&message.id) {
+                return true;
+            }
+            stripped = true;
+            for block in message.tool_result_blocks() {
+                let Some(id) = block.id.clone() else {
+                    continue;
+                };
+                if let Some(at) = synthetic_timestamp_millis(&message.timestamp) {
+                    result_times.insert(id.clone(), at);
+                }
+                results.insert(id, block.clone());
+            }
+            false
+        });
+    }
     let message_ids = messages.iter().map(|message| message.id.clone()).collect();
     Ok(ProjectionFold {
         state,
         uncertain,
         runs,
-        results: BTreeMap::new(),
-        result_times: BTreeMap::new(),
+        results,
+        result_times,
         verifications,
         extensions: Vec::new(),
         messages,
         message_ids,
         context_from_events: false,
+        conversation_changed: stripped,
         synthetic_message_ids,
     })
+}
+
+/// The commit time a realigned message's timestamp was formatted from.
+fn synthetic_timestamp_millis(timestamp: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.3f")
+        .ok()
+        .map(|at| at.and_utc().timestamp_millis())
 }
 
 pub(crate) fn apply_projection_event(
@@ -618,6 +682,7 @@ pub(crate) fn apply_projection_event(
         messages,
         message_ids,
         context_from_events,
+        conversation_changed,
         synthetic_message_ids,
     } = fold;
     super::JournalEventTypes::validate(event)?;
@@ -628,6 +693,7 @@ pub(crate) fn apply_projection_event(
         // A journal fact now carries this message, so it is no longer only synthesized.
         synthetic_message_ids.remove(&message.id);
         push_message(messages, message_ids, message);
+        *conversation_changed = true;
     }
     // Dispatch/start and their terminal answers are the only facts that decide whether a call
     // is still uncertain; keeping the rule in one function lets a caller advance just that set
@@ -673,6 +739,7 @@ pub(crate) fn apply_projection_event(
                         // A full frame's payload carries the conversation itself, so every
                         // message read from it is backed by the journal.
                         synthetic_message_ids.clear();
+                        *conversation_changed = false;
                     }
                 }
             }
@@ -687,6 +754,7 @@ pub(crate) fn apply_projection_event(
             messages.clear();
             message_ids.clear();
             synthetic_message_ids.clear();
+            *conversation_changed = true;
             if let Some(values) = data.get("messages").and_then(|value| value.as_array()) {
                 for value in values {
                     if let Ok(message) = Msg::deserialize(value) {
@@ -851,12 +919,20 @@ pub fn realign_tool_results_with_times(
     results: &BTreeMap<String, ToolResultBlock>,
     occurred_at: &BTreeMap<String, i64>,
 ) -> Vec<String> {
-    let existing: HashSet<String> = state
-        .context()
-        .iter()
-        .flat_map(|message| message.tool_result_blocks())
-        .filter_map(|result| result.id.clone())
-        .collect();
+    // Only a call the context still asks for is replayed: a result whose call was dropped from
+    // the conversation (compaction replaced the context) must stay dropped, or the recovered
+    // state would resurrect history the writer no longer holds.
+    let mut used = HashSet::new();
+    let mut answered = HashSet::new();
+    for message in state.context() {
+        used.extend(message.tool_use_blocks().map(|call| call.id.clone()));
+        answered.extend(
+            message
+                .tool_result_blocks()
+                .filter_map(|result| result.id.clone()),
+        );
+    }
+    let pending: HashSet<String> = used.difference(&answered).cloned().collect();
     let mut added = Vec::new();
     for (id, result) in results {
         // A *suspended* result is a committed outcome as well, and skipping it re-opened the
@@ -864,7 +940,7 @@ pub fn realign_tool_results_with_times(
         // phase re-entered a tool whose work had already been handed to an external executor
         // (#4104). The block keeps `state = Suspended`, so the model still sees that no result
         // exists yet — it is the request being replayed, not a fabricated answer.
-        if existing.contains(id) {
+        if !pending.contains(id) {
             continue;
         }
         let mut block = result.clone();
@@ -966,18 +1042,23 @@ pub(crate) fn finish_projection(
         // The transcript is spent here: the projection carries a state whose `context` is whole.
         message_ids: _,
         context_from_events,
+        conversation_changed,
         mut synthetic_message_ids,
     } = fold;
     {
         // Realign a recovered state with facts whose effect may be lost in an older
-        // checkpoint: committed tool results, verification reports and extension events. A
-        // prefix checkpoint also needs its conversation spliced back in: it deliberately left
-        // the messages out, because they are journalled once as `message/*` facts.
+        // checkpoint: committed tool results, verification reports and extension events. Both
+        // frame kinds also need their conversation spliced back in: a prefix frame deliberately
+        // left the messages out (they are journalled once as `message/*` facts), and a full frame
+        // only carries the conversation as of its own seq, which later facts supersede.
         if let Some(state_json) = &state {
-            if context_from_events || !results.is_empty() || !extensions.is_empty() {
+            let splice = context_from_events || conversation_changed;
+            if splice || !results.is_empty() || !extensions.is_empty() {
                 let mut restored = crate::state::AgentState::from_json_str(state_json)?;
-                if context_from_events {
+                if splice {
                     *restored.context_mut() = messages;
+                    // Every message kept is backed by a fact; only a realignment may re-add one.
+                    synthetic_message_ids.clear();
                 }
                 synthetic_message_ids.extend(realign_tool_results_with_times(
                     &mut restored,
@@ -1375,6 +1456,17 @@ mod tests {
         vec![ContentBlock::Text(TextBlock::new(text))]
     }
 
+    /// A state whose assistant message asked for `call_id` and has no result yet.
+    fn state_with_pending_call(call_id: &str) -> crate::state::AgentState {
+        let mut state = crate::state::AgentState::builder().session_id("s1").build();
+        state
+            .context_mut()
+            .push(Msg::assistant_blocks(vec![ContentBlock::ToolUse(
+                crate::message::ToolUseBlock::new(call_id, "create_order", Default::default()),
+            )]));
+        state
+    }
+
     /// A consumed fold must yield a replaced message once, in first-seen order.
     ///
     /// `turn/output` carries the message id the fold already holds, with the text the turn
@@ -1757,7 +1849,7 @@ mod tests {
     #[tokio::test]
     async fn action_end_clears_uncertainty_and_replays_the_result() {
         let (_storage, log, writer) = journal().await;
-        let state = crate::state::AgentState::builder().session_id("s1").build();
+        let state = state_with_pending_call("call-1");
         let result = ToolResultBlock::new(
             "call-1",
             "create_order",
@@ -1813,7 +1905,7 @@ mod tests {
     #[tokio::test]
     async fn a_realigned_tool_result_is_marked_synthetic_until_a_fact_backs_it() {
         let (_storage, log, writer) = journal().await;
-        let state = crate::state::AgentState::builder().session_id("s1").build();
+        let state = state_with_pending_call("call-1");
         let result = ToolResultBlock::new(
             "call-1",
             "create_order",
@@ -1915,7 +2007,7 @@ mod tests {
         // dispatched and is waiting on an external executor. Leaving it out of the recovered
         // context made the next acting phase enter the tool a second time.
         let (_storage, log, writer) = journal().await;
-        let state = crate::state::AgentState::builder().session_id("s1").build();
+        let state = state_with_pending_call("call-1");
         let result = ToolResultBlock::new("call-1", "await_approval", text_blocks("pending"))
             .with_state(ToolResultState::Suspended);
         commit(
@@ -1951,6 +2043,277 @@ mod tests {
             .find(|block| block.id.as_deref() == Some("call-1"))
             .expect("the suspended request must be replayed into the context");
         assert!(replayed.is_suspended());
+    }
+
+    /// A full checkpoint carries the conversation only as of its own seq. Facts after it
+    /// (`message/*`, `context/replaced`, committed tool outcomes) own the rebuild: a snapshot
+    /// published after them must seed the next replay with that rebuilt conversation. Seeding
+    /// the stale checkpoint context (plus synthesized results for calls compaction dropped)
+    /// made the next prefix checkpoint's digest fail against the live conversation.
+    #[tokio::test]
+    async fn a_snapshot_after_a_full_checkpoint_seeds_the_conversation_from_the_facts() {
+        let (_storage, log, writer) = journal().await;
+        let mut initial = crate::state::AgentState::builder().session_id("s1").build();
+        initial.context_mut().push(Msg::user("start"));
+        let call = |id: &str| {
+            Msg::assistant_blocks(vec![ContentBlock::ToolUse(
+                crate::message::ToolUseBlock::new(id, "search", Default::default()),
+            )])
+        };
+        let result = |id: &str| ToolResultBlock::new(id, "search", text_blocks("found"));
+        let answered = crate::message::MsgBuilder::new()
+            .id("t1")
+            .role(MsgRole::Tool)
+            .content(vec![ContentBlock::ToolResult(result("call-1"))])
+            .build();
+        let summary = Msg::user("compacted summary");
+        let second = call("call-2");
+        let answered_second = crate::message::MsgBuilder::new()
+            .id("t2")
+            .role(MsgRole::Tool)
+            .content(vec![ContentBlock::ToolResult(result("call-2"))])
+            .build();
+        let final_message = Msg::assistant("done");
+
+        let full = serde_json::json!({ "stateJson": initial.to_json().unwrap() });
+        let replaced = serde_json::json!({
+            "reason": "after_acting",
+            "messages": [
+                serde_json::to_value(&summary).unwrap(),
+                serde_json::to_value(&second).unwrap(),
+            ],
+            "previousAsOfSeq": 0,
+        });
+        let live_messages = vec![
+            summary.clone(),
+            second.clone(),
+            answered_second.clone(),
+            final_message.clone(),
+        ];
+        let mut live = crate::state::AgentState::builder().session_id("s1").build();
+        *live.context_mut() = live_messages.clone();
+        let digest = super::super::recorder::context_digest(&live_messages).unwrap();
+        let prefix = serde_json::json!({
+            "projectorVersion": 1,
+            "contextFromEvents": true,
+            "stateDigest": format!("{digest:016x}"),
+            "stateJson": serde_json::to_string(&crate::state::SansContext(&live)).unwrap(),
+            "reason": "run_completed",
+        });
+
+        commit(
+            &*log,
+            &writer,
+            "b1",
+            &[
+                event(1, "state/checkpoint", Some("run-1"), Some("t1"), full),
+                event(
+                    2,
+                    "message/assistant",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({ "message": call("call-1") }),
+                ),
+                event(
+                    3,
+                    "action/end",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({
+                        "toolCallId": "call-1",
+                        "result": serde_json::to_value(result("call-1")).unwrap(),
+                    }),
+                ),
+                event(
+                    4,
+                    "message/assistant",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({ "message": answered }),
+                ),
+                event(5, "context/replaced", Some("run-1"), Some("t1"), replaced),
+                event(
+                    6,
+                    "tool/result",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({ "message": answered_second }),
+                ),
+            ],
+        )
+        .await;
+
+        let published = log
+            .publish_snapshot(&writer, crate::journal::JournalRetention::OFF)
+            .await
+            .unwrap();
+        assert_eq!(published, Some(6));
+
+        commit(
+            &*log,
+            &writer,
+            "b2",
+            &[
+                event(
+                    7,
+                    "message/assistant",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({ "message": final_message }),
+                ),
+                event(8, "state/checkpoint", Some("run-1"), Some("t1"), prefix),
+            ],
+        )
+        .await;
+
+        let projection = JournalProjection::read(&*log).await.unwrap();
+        let restored = projection.restore().unwrap().unwrap();
+        let ids: Vec<&str> = restored
+            .context()
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                summary.id.as_str(),
+                second.id.as_str(),
+                answered_second.id.as_str(),
+                final_message.id.as_str()
+            ]
+        );
+        assert!(projection.synthetic_message_ids.is_empty());
+    }
+
+    /// A published snapshot is only a cache. One written by an older build whose projection
+    /// carried a stale conversation (plus synthesized recovered results) must not wedge the
+    /// session: when the chain below it is still on disk, the read discards it and rebuilds.
+    #[tokio::test]
+    async fn a_snapshot_that_does_not_replay_is_rebuilt_from_the_chain() {
+        let (storage, log, writer) = journal().await;
+        let mut initial = crate::state::AgentState::builder().session_id("s1").build();
+        initial.context_mut().push(Msg::user("start"));
+        let summary = Msg::user("compacted summary");
+        let final_message = Msg::assistant("done");
+        let live_messages = vec![summary.clone(), final_message.clone()];
+        let mut live = crate::state::AgentState::builder().session_id("s1").build();
+        *live.context_mut() = live_messages.clone();
+        let digest = super::super::recorder::context_digest(&live_messages).unwrap();
+        commit(
+            &*log,
+            &writer,
+            "b1",
+            &[
+                event(
+                    1,
+                    "state/checkpoint",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({ "stateJson": initial.to_json().unwrap() }),
+                ),
+                event(
+                    2,
+                    "context/replaced",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({
+                        "reason": "after_acting",
+                        "messages": [serde_json::to_value(&summary).unwrap()],
+                        "previousAsOfSeq": 0,
+                    }),
+                ),
+            ],
+        )
+        .await;
+        let published = log
+            .publish_snapshot(&writer, crate::journal::JournalRetention::OFF)
+            .await
+            .unwrap();
+        assert_eq!(published, Some(2));
+
+        // Simulate an older snapshot: its projection's conversation carries a stale message no
+        // journal fact backs.
+        let pointer_path = "s1/snapshot.json";
+        let stored = storage.read(pointer_path).await.unwrap().expect("pointer");
+        let mut pointer: crate::journal::SnapshotPointer =
+            serde_json::from_slice(&stored.bytes).unwrap();
+        let object_path = crate::journal::snapshot::object_path("s1", &pointer.hash);
+        let object = storage.read(&object_path).await.unwrap().expect("object");
+        let mut snapshot: crate::journal::JournalSnapshot =
+            serde_json::from_slice(&object.bytes).unwrap();
+        let mut aged = crate::state::AgentState::from_json_str(
+            snapshot.projection.state_json.as_deref().expect("state"),
+        )
+        .unwrap();
+        aged.context_mut().push(
+            crate::message::MsgBuilder::new()
+                .id("recovered_call-stale")
+                .role(MsgRole::Tool)
+                .content(vec![ContentBlock::ToolResult(ToolResultBlock::new(
+                    "call-stale",
+                    "search",
+                    text_blocks("found"),
+                ))])
+                .build(),
+        );
+        snapshot.projection.state_json = Some(aged.to_json().unwrap());
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let hash = crate::journal::snapshot::hash_hex(&bytes);
+        assert!(storage
+            .compare_and_set(
+                &crate::journal::snapshot::object_path("s1", &hash),
+                0,
+                &bytes
+            )
+            .await
+            .unwrap());
+        pointer.hash = hash;
+        assert!(storage
+            .compare_and_set(
+                pointer_path,
+                stored.version,
+                &serde_json::to_vec(&pointer).unwrap()
+            )
+            .await
+            .unwrap());
+
+        commit(
+            &*log,
+            &writer,
+            "b2",
+            &[
+                event(
+                    3,
+                    "message/assistant",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({ "message": final_message }),
+                ),
+                event(
+                    4,
+                    "state/checkpoint",
+                    Some("run-1"),
+                    Some("t1"),
+                    serde_json::json!({
+                        "projectorVersion": 1,
+                        "contextFromEvents": true,
+                        "stateDigest": format!("{digest:016x}"),
+                        "stateJson": serde_json::to_string(&crate::state::SansContext(&live)).unwrap(),
+                        "reason": "run_completed",
+                    }),
+                ),
+            ],
+        )
+        .await;
+
+        let projection = JournalProjection::read(&*log).await.unwrap();
+        let restored = projection.restore().unwrap().unwrap();
+        let ids: Vec<&str> = restored
+            .context()
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect();
+        assert_eq!(ids, vec![summary.id.as_str(), final_message.id.as_str()]);
     }
 
     #[tokio::test]

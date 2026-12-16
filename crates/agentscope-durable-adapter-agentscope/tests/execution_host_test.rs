@@ -750,3 +750,102 @@ async fn a_prefix_checkpoint_restores_the_conversation_from_message_facts() {
     assert_eq!(restored.context()[0].text_content(), "the first thing");
     assert_eq!(restored.context()[1].text_content(), "done");
 }
+
+/// A recovery commit names no turn: `recovery/applied`, the reconciled `tool/result` facts and
+/// the full `state/checkpoint` it commits all carry no `turnId`. When that checkpoint is the
+/// newest one, the journal window `open` reads starts at it and holds only anonymous facts — so
+/// it can no longer prove the turn already ran, even though the restored state carries its
+/// input. Delivering the input again appended a second message with the same id, the recorder
+/// folded it as already recorded, and the next prefix checkpoint carried a digest the journal
+/// could never rebuild (`checkpoint state digest ... does not match the state rebuilt from the
+/// journal`), poisoning every later read of the thread.
+#[tokio::test]
+async fn a_turn_stays_started_when_a_recovery_checkpoint_names_no_turn() {
+    let (backend, thread, lease) = running_turn().await;
+    let input = Msg::user("the first prompt");
+    let state = AgentState::builder()
+        .session_id("s-durable")
+        .user_id("alice")
+        .add_message(input.clone())
+        .build();
+    // The turn's own fact: its input, committed under the turn id.
+    seed(
+        &backend,
+        &thread,
+        &lease,
+        vec![("message/user", json!({ "message": input }))],
+    )
+    .await;
+    // The recovery commit: anonymous facts plus the full checkpoint they produced.
+    let thread_state = backend.thread_state(&thread).await.expect("thread state");
+    let turn = backend.turn(&thread, &lease.turn_id).await.expect("turn");
+    let facts = [
+        ("tool/result", json!({ "messageId": "tool-message" })),
+        ("recovery/applied", json!({ "resolvedToolCallIds": [] })),
+        (
+            "state/checkpoint",
+            json!({ "stateJson": serde_json::to_string(&state).expect("state json") }),
+        ),
+    ];
+    let mut entries = Vec::new();
+    for (index, (event_type, data)) in facts.iter().enumerate() {
+        let seq = thread_state.journal_position + 1 + index as u64;
+        let event = JournalEvent {
+            schema_version: JournalEvent::SCHEMA_VERSION,
+            event_id: format!("recovery-{seq}"),
+            seq,
+            occurred_at: 1_700_000_000_000 + seq as i64,
+            event_type: (*event_type).to_string(),
+            execution_run_id: Some("recovery-run".to_string()),
+            turn_id: None,
+            required: true,
+            payload_json: serde_json::to_string(data).expect("payload").into(),
+        };
+        entries.push(serde_json::to_value(event).expect("entry"));
+    }
+    let mut commit = Commit::new("recovery", turn.revision, TurnStatus::Running);
+    commit.journal = Some(JournalAppend {
+        expected_position: thread_state.journal_position,
+        entries,
+    });
+    commit.checkpoint = serde_json::to_value(&state).expect("checkpoint");
+    backend
+        .commit(&lease, commit)
+        .await
+        .expect("recovery commit");
+
+    let host = AgentScopeExecutionHost::open(
+        Arc::clone(&backend) as Arc<dyn SessionBackend>,
+        thread.clone(),
+        lease.clone(),
+        "run-1",
+    )
+    .await
+    .expect("host");
+    assert!(
+        host.turn_started(),
+        "a turn whose own input is already in the checkpoint already ran"
+    );
+    assert_eq!(
+        host.state().map(|state| state.context().len()),
+        Some(1),
+        "the restored state carries the turn input"
+    );
+
+    // A turn with no fact of its own has still not started: the window of anonymous facts only
+    // makes `open` look into the journal, it does not answer yes for any turn id.
+    let mut other = lease.clone();
+    other.turn_id = "turn-never-ran".to_string();
+    let fresh = AgentScopeExecutionHost::open(
+        Arc::clone(&backend) as Arc<dyn SessionBackend>,
+        thread,
+        other,
+        "run-2",
+    )
+    .await
+    .expect("host");
+    assert!(
+        !fresh.turn_started(),
+        "a turn without a single fact of its own never started"
+    );
+}

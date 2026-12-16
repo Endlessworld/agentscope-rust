@@ -1774,6 +1774,15 @@ impl InvocationRecorder {
     /// Snapshots the working state as durable facts plus a checkpoint.
     pub fn capture_state(&self, state: &AgentState, reason: &str) -> crate::error::Result<()> {
         crate::diag::mark("checkpoint:capture");
+        // A message id must be unique in the context: the reader folds journal facts by id, so a
+        // repeated id can never be rebuilt (nor have its digest verified) from the journal.
+        let mut seen = HashSet::new();
+        if let Some(duplicate) = state.context.iter().find(|m| !seen.insert(m.id.as_str())) {
+            return Err(journal_error(format!(
+                "Agent state context holds duplicate message id `{}`",
+                duplicate.id
+            )));
+        }
         let messages = message_json(state)?;
         let (state_fingerprint, state_escaped_len) = state_fingerprint(state)?;
         crate::diag::mark("checkpoint:fingerprint");
@@ -3704,6 +3713,35 @@ mod tests {
         assert_eq!(
             restored.context().last().map(Msg::text_content).as_deref(),
             Some("final")
+        );
+        recorder.close().await;
+    }
+
+    /// The reader folds journal facts by id, so a context holding the same message id twice can
+    /// never be rebuilt — and a checkpoint of it would carry a digest no reader can verify,
+    /// poisoning every later read of the thread. Capture refuses it before writing anything.
+    #[tokio::test]
+    async fn a_context_with_a_duplicate_message_id_is_refused_before_anything_is_written() {
+        let (log, _storage) = journal().await;
+        let recorder = InvocationRecorder::open(Arc::clone(&log), Some("t1"))
+            .await
+            .unwrap();
+        let input = Msg::user("question");
+        let state = crate::state::AgentState::builder()
+            .session_id("s1")
+            .context(vec![input.clone(), input])
+            .build();
+        let error = recorder
+            .capture_state(&state, "durable_boundary")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate message id"),
+            "unexpected error: {error}"
+        );
+        recorder.flush().await.unwrap();
+        assert!(
+            event_types(&*log).await.is_empty(),
+            "a refused capture must not write a fact"
         );
         recorder.close().await;
     }

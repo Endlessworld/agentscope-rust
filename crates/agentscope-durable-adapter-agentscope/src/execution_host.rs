@@ -199,6 +199,13 @@ impl AgentScopeExecutionHost {
                 _ => {}
             }
         }
+        // A recovery commit names no turn. When it wrote the newest checkpoint, the window above
+        // starts at that commit and no longer reaches this turn's own facts — even though the
+        // restored state already carries its input — so the window cannot prove the turn never
+        // ran. Ask the journal instead of delivering an input that is already committed twice.
+        if !started && events.iter().any(|event| event.turn_id.is_none()) {
+            started = journal_has_turn_event(backend.as_ref(), &thread, &turn_id, covered).await?;
+        }
         let resume = frame.as_ref().map(|frame| frame.result.clone());
         Ok(Self {
             backend,
@@ -546,6 +553,47 @@ async fn read_events(
         }
     }
     Ok(events)
+}
+
+/// Whether the journal of `thread` holds any fact written by `turn_id` before `before`.
+///
+/// Only consulted when the newest checkpoint came from a commit that names no turn: the window
+/// read from that checkpoint cannot tell "this turn never ran" from "the checkpoint moved past
+/// the turn's facts". Reads the envelope's `turnId` page by page, from the start of the journal.
+async fn journal_has_turn_event(
+    backend: &dyn SessionBackend,
+    thread: &ThreadKey,
+    turn_id: &str,
+    before: u64,
+) -> Result<bool> {
+    const PAGE: usize = 1000;
+    let mut after = 0u64;
+    while after < before {
+        let entries = backend
+            .read_journal(thread, after, PAGE)
+            .await
+            .map_err(convert)?;
+        if entries.is_empty() {
+            break;
+        }
+        let full_page = entries.len() == PAGE;
+        let mut progress = false;
+        for entry in entries {
+            if let Some(seq) = entry.get("seq").and_then(Value::as_u64) {
+                if seq > after {
+                    after = seq;
+                    progress = true;
+                }
+            }
+            if entry.get("turnId").and_then(Value::as_str) == Some(turn_id) {
+                return Ok(true);
+            }
+        }
+        if !full_page || !progress {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 /// Codecs for the two host facts, so a required event type is never unknown to recovery.
