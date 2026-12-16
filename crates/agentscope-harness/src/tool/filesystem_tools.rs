@@ -9,6 +9,7 @@ use agentscope_core::message::ToolResultBlock;
 use agentscope_core::tool::{Tool, ToolExecutionContext, Toolkit};
 use async_trait::async_trait;
 
+use super::file_outline;
 use super::output_compact::CompactConfig;
 use crate::filesystem::{FileInfo, Filesystem};
 
@@ -118,6 +119,23 @@ where
     Ok(value.max(0) as usize)
 }
 
+/// Deserializes an optional line-count argument, clamping negatives to 0.
+fn de_opt_line_count<'de, D>(deserializer: D) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    Ok(Option::<i64>::deserialize(deserializer)?.map(|value| value.max(0) as usize))
+}
+
+/// Output shape requested from `read_file`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadMode {
+    Outline,
+    Content,
+}
+
 /// Read-file parameters, mirroring `ReadFileTool.FilesReader`.
 /// `file_paths` supports batching multiple absolute paths.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -129,9 +147,14 @@ pub struct ReadFileParams {
     /// 0-indexed starting line offset (default: file start). Negative clamps to 0.
     #[serde(default, deserialize_with = "de_line_count")]
     pub offset: usize,
-    /// Max lines to read per file (default: 100; 0 = no limit). Negative clamps to 0.
-    #[serde(default = "default_read_limit", deserialize_with = "de_line_count")]
-    pub limit: usize,
+    /// Max lines to read per file when returning content (None = omitted; 0 = no
+    /// limit; default 100). Negative clamps to 0.
+    #[serde(default, deserialize_with = "de_opt_line_count")]
+    pub limit: Option<usize>,
+    /// Explicit output shape. Defaults to `Content` when `limit` is supplied,
+    /// otherwise `Outline`.
+    #[serde(default)]
+    pub mode: Option<ReadMode>,
 }
 
 fn default_read_limit() -> usize {
@@ -263,7 +286,7 @@ impl FilesystemTool {
         Self {
             fs,
             name: "read_file".into(),
-            description: "Read file content with line numbers. Accepts a batch of absolute paths; supports pagination via offset and limit. A directory path returns a listing of its subdirectories (with recursive file counts) and files (with line, character and byte counts) instead of content.".into(),
+            description: "Read file content with line numbers, or its structural outline (markdown headings / source declarations, each with its 1-based line number). Accepts a batch of absolute paths. `mode` picks \"outline\" or \"content\"; when omitted it defaults to \"outline\" if `limit` is not given, otherwise \"content\" (max `limit` lines, default 100; 0 = no limit, starting at `offset`). File types without a structural outline fall back to content. A directory path returns a listing of its subdirectories (with recursive file counts) and files (with line, character and byte counts) instead of content.".into(),
             read_only: true,
             schema: serde_json::json!({
                 "type": "object",
@@ -274,7 +297,8 @@ impl FilesystemTool {
                         "description": "要读取的文件或目录的绝对路径列表，支持批量传入多个路径"
                     },
                     "offset": {"type": "integer", "description": "起始行偏移行（从0开始计数），默认从文件开头读取", "default": 0},
-                    "limit": {"type": "integer", "description": "最大读取行数，默认100行，防止一次性读取过大文件", "default": 100}
+                    "limit": {"type": "integer", "description": "读取内容时的最大行数（默认 100，0 = 不限）；传入 limit 时默认返回内容而非结构"},
+                    "mode": {"type": "string", "enum": ["outline", "content"], "description": "输出形态：outline = 文件结构（md 标题 / 代码声明，带行号）；content = 内容行。省略时：未传 limit 默认 outline，传了 limit 默认 content"}
                 },
                 "required": ["filePath"]
             }),
@@ -479,18 +503,45 @@ fn child_path(dir: &str, entry_path: &str) -> String {
     }
 }
 
+/// Decoded byte length of a base64 `FileData.content`.
+fn binary_len(content: &str) -> usize {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(content.as_bytes())
+        .map(|decoded| decoded.len())
+        .unwrap_or(content.len())
+}
+
+/// Body for a failed `read_file`: lists the path as a directory when it is one,
+/// otherwise renders the read error.
+async fn read_error_body(
+    fs: &Arc<dyn Filesystem>,
+    rt: &RuntimeContext,
+    path: &str,
+    error: agentscope_core::Error,
+) -> String {
+    // A directory cannot be read as a file: list it instead. An empty `ls` only
+    // proves a directory when the path also exists (remote and overlay backends
+    // return an empty listing for missing paths).
+    let listing = match fs.ls(rt, path).await {
+        Ok(entries) if !entries.is_empty() || fs.exists(rt, path).await.unwrap_or(false) => {
+            Some(render_directory(fs, rt, path, entries).await)
+        }
+        _ => None,
+    };
+    match listing {
+        Some(listing) => listing,
+        None => format!("ERROR: {error}"),
+    }
+}
+
 /// Per-file details for a directory listing: line / character / byte counts for text,
 /// or the decoded byte size for binary. Read through the same filesystem so every
 /// backend reports the content it would serve to `read_file`.
 async fn file_details(fs: &Arc<dyn Filesystem>, rt: &RuntimeContext, path: &str) -> String {
     match fs.read(rt, path, 0, 0).await {
         Ok(data) if data.encoding == "base64" => {
-            use base64::Engine as _;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(data.content.as_bytes())
-                .map(|decoded| decoded.len())
-                .unwrap_or(data.content.len());
-            format!("binary, bytes: {bytes}")
+            format!("binary, bytes: {}", binary_len(&data.content))
         }
         Ok(data) => format!(
             "lines: {}, chars: {}, bytes: {}",
@@ -601,31 +652,34 @@ impl Tool for FilesystemTool {
                     serde_json::from_value(serde_json::Value::Object(args.clone())).map_err(
                         |e| agentscope_core::Error::Tool(format!("Invalid read_file params: {e}")),
                     )?;
+                let mode = params.mode.unwrap_or(if params.limit.is_some() {
+                    ReadMode::Content
+                } else {
+                    ReadMode::Outline
+                });
                 let offset = params.offset;
-                let limit = params.limit;
+                let limit = params.limit.unwrap_or_else(default_read_limit);
                 let mut outputs = Vec::new();
                 for path in &params.file_paths {
-                    match self.fs.read(&rt, path, offset, limit).await {
-                        Ok(d) => outputs.push(format!("### {path}\n{}", d.content)),
-                        Err(e) => {
-                            // A directory cannot be read as a file: list it instead. An empty
-                            // `ls` only proves a directory when the path also exists (remote
-                            // and overlay backends return an empty listing for missing paths).
-                            let listing = match self.fs.ls(&rt, path).await {
-                                Ok(entries)
-                                    if !entries.is_empty()
-                                        || self.fs.exists(&rt, path).await.unwrap_or(false) =>
-                                {
-                                    Some(render_directory(&self.fs, &rt, path, entries).await)
-                                }
-                                _ => None,
-                            };
-                            match listing {
-                                Some(listing) => outputs.push(format!("### {path}\n{listing}")),
-                                None => outputs.push(format!("### {path}\nERROR: {e}")),
+                    if mode == ReadMode::Outline && file_outline::supports(path) {
+                        let body = match self.fs.read(&rt, path, 0, 0).await {
+                            Ok(d) if d.encoding == "base64" => {
+                                format!(
+                                    "(binary file, {} bytes; no outline available)",
+                                    binary_len(&d.content)
+                                )
                             }
-                        }
+                            Ok(d) => file_outline::render(path, &d.content),
+                            Err(e) => read_error_body(&self.fs, &rt, path, e).await,
+                        };
+                        outputs.push(format!("### {path}\n{body}"));
+                        continue;
                     }
+                    let body = match self.fs.read(&rt, path, offset, limit).await {
+                        Ok(d) => d.content,
+                        Err(e) => read_error_body(&self.fs, &rt, path, e).await,
+                    };
+                    outputs.push(format!("### {path}\n{body}"));
                 }
                 if outputs.is_empty() {
                     "No files to read".to_string()
@@ -889,7 +943,7 @@ mod tests {
         // The same caller context resolves to the same namespace, so it reads its own write.
         let own = read
             .call(
-                args(serde_json::json!({"filePath": "/notes.md"})),
+                args(serde_json::json!({"filePath": "/notes.md", "mode": "content"})),
                 tool_ctx("alice"),
             )
             .await
@@ -914,6 +968,68 @@ mod tests {
             "bob must not read alice's file: {}",
             other.text_content()
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_defaults_to_outline_without_limit_and_limit_selects_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "fs_tool_outline_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc.md"), "# Title\n\nbody\n\n## Section\n").unwrap();
+        std::fs::write(dir.join("main.rs"), "pub struct Foo;\npub fn bar() {}\n").unwrap();
+        std::fs::write(dir.join("note.txt"), "plain\ntext").unwrap();
+        let fs: Arc<dyn Filesystem> = Arc::new(crate::filesystem::LocalFilesystem::sandboxed(&dir));
+        let tool = FilesystemTool::read_file(fs);
+
+        // No limit -> outline for markdown (line numbers are 1-based).
+        let out = tool
+            .call(
+                args(serde_json::json!({"filePath": "/doc.md"})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read outline");
+        assert_eq!(
+            out.text_content(),
+            "### /doc.md\nOUTLINE (5 lines; use offset/limit or mode=\"content\" to read content)\nL1: # Title\nL5: ## Section"
+        );
+
+        // A supplied limit selects content, as before.
+        let out = tool
+            .call(
+                args(serde_json::json!({"filePath": "/doc.md", "limit": 2})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read content");
+        assert_eq!(out.text_content(), "### /doc.md\n# Title\n");
+
+        // Explicit mode wins over the limit-derived default.
+        let out = tool
+            .call(
+                args(serde_json::json!({"filePath": "/main.rs", "mode": "outline", "limit": 1})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read outline");
+        assert_eq!(
+            out.text_content(),
+            "### /main.rs\nOUTLINE (2 lines; use offset/limit or mode=\"content\" to read content)\nL1: struct Foo\nL2: fn bar"
+        );
+
+        // File types without an outline fall back to content.
+        let out = tool
+            .call(
+                args(serde_json::json!({"filePath": "/note.txt"})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read fallback");
+        assert_eq!(out.text_content(), "### /note.txt\nplain\ntext");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

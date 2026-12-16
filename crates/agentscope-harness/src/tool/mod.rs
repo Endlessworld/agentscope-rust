@@ -9,6 +9,7 @@ pub mod agent_spawn;
 pub mod artifact_delivery;
 pub mod compact_context;
 pub mod compact_conversation;
+pub mod file_outline;
 pub mod filesystem_tools;
 pub mod fuzzy_text_matcher;
 pub mod grep_options;
