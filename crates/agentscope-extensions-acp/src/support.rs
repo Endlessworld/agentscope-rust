@@ -6,6 +6,7 @@
 //! `ClientCapabilities` from the `initialize` request and is shared with every
 //! session so those gates can be evaluated at the point an update is emitted.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agent_client_protocol::v1::schema::{ClientCapabilities, Implementation};
@@ -17,6 +18,7 @@ use agent_client_protocol::v1::schema::{ClientCapabilities, Implementation};
 pub struct ClientSupport {
     capabilities: Arc<RwLock<ClientCapabilities>>,
     client_info: Arc<RwLock<Option<Implementation>>>,
+    initialized: Arc<AtomicBool>,
 }
 
 impl ClientSupport {
@@ -28,6 +30,15 @@ impl ClientSupport {
     /// Records the capabilities advertised in the `initialize` request.
     pub fn set_capabilities(&self, capabilities: ClientCapabilities) {
         *self.capabilities.write().unwrap() = capabilities;
+        self.initialized.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the client completed `initialize` on this connection.
+    ///
+    /// Notifications that announce agent-side state (quota, etc.) must not be
+    /// pushed before the client has initialized the connection.
+    pub fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::SeqCst)
     }
 
     /// Records the client identity (`clientInfo`) advertised at `initialize`.
@@ -73,6 +84,18 @@ impl ClientSupport {
             .session
             .as_ref()
             .is_some_and(|session| session.notices.is_some())
+    }
+
+    /// Whether the client advertised `session.cursors`.
+    ///
+    /// Agents MUST only send `cursor_update` when the client advertised it.
+    pub fn supports_session_cursors(&self) -> bool {
+        self.capabilities
+            .read()
+            .unwrap()
+            .session
+            .as_ref()
+            .is_some_and(|session| session.cursors.is_some())
     }
 
     /// Whether the client advertised `session.compaction`.
@@ -131,6 +154,7 @@ mod tests {
         assert!(!support.supports_compaction());
         assert!(!support.supports_plan_operations());
         assert!(!support.supports_subagents());
+        assert!(!support.is_initialized());
     }
 
     #[test]
@@ -141,6 +165,7 @@ mod tests {
         support.set_capabilities(ClientCapabilities::new().subagents(SubagentCapabilities::new()));
         assert!(support.supports_subagents());
         assert!(!support.supports_plan_operations());
+        assert!(support.is_initialized());
     }
 
     #[test]

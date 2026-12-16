@@ -20,7 +20,7 @@ mod bus;
 mod convert;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema as v1;
@@ -68,6 +68,19 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
     let a_pause = Arc::clone(&agent);
     let a_resume_turn = Arc::clone(&agent);
     let a_providers_ext = Arc::clone(&agent);
+    let a_quota = Arc::clone(&agent);
+    let a_quota_set = Arc::clone(&agent);
+    let a_quota_disable = Arc::clone(&agent);
+    let a_quota_login = Arc::clone(&agent);
+    let a_quota_logout = Arc::clone(&agent);
+    let a_quota_ext = Arc::clone(&agent);
+    let quota_sent: Arc<Mutex<Option<Vec<v1::QuotaPool>>>> = Arc::new(Mutex::new(None));
+    let quota_sent_status = Arc::clone(&quota_sent);
+    let quota_sent_set = Arc::clone(&quota_sent);
+    let quota_sent_disable = Arc::clone(&quota_sent);
+    let quota_sent_login = Arc::clone(&quota_sent);
+    let quota_sent_logout = Arc::clone(&quota_sent);
+    let quota_sent_ext = Arc::clone(&quota_sent);
 
     DynConnectTo::new(
         Agent
@@ -93,6 +106,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     // its types don't know) lose the unstable flags below. Mirror them into
                     // `_meta` so those clients can still gate their UI, same trick as `mcp.acp`.
                     let top = [
+                        ("quota", caps.quota.is_some()),
                         ("providers", caps.providers.is_some()),
                         (
                             "authStatus",
@@ -741,6 +755,12 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                             "session still has foreground work",
                         ));
                     }
+                    let cut = match source.resolve_cursor_fork_id(req.cursor_id.as_ref().map(|id| id.0.as_ref())) {
+                        Ok(cut) => cut,
+                        Err(error) => {
+                            return responder.respond_with_error(convert::invalid_params(error));
+                        }
+                    };
                     let requested: Vec<std::path::PathBuf> = req
                         .additional_directories
                         .iter()
@@ -769,7 +789,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     };
                     let new_v1 = v1::SessionId::new(format!("session-{}", uuid::Uuid::new_v4()));
                     let new_id = new_v1.0.to_string();
-                    if let Err(error) = source.fork_into(&new_id, &new_id).await {
+                    if let Err(error) = source.fork_into_at(&new_id, &new_id, cut).await {
                         return responder.respond_with_error(convert::invalid_params(error));
                     }
                     let mut session = a_fork.create_session(
@@ -844,6 +864,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     match crate::providers_admin::apply_set(&a_providers_set, request).await {
                         Ok(()) => {
                             send_auth_status_update(&cx, &a_providers_set);
+                            send_quota_update(&cx, &a_quota_set, &quota_sent_set);
                             responder.respond(v2::SetProviderResponse::new())
                         }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
@@ -866,6 +887,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     match crate::providers_admin::apply_disable(&a_providers_disable, &id).await {
                         Ok(()) => {
                             send_auth_status_update(&cx, &a_providers_disable);
+                            send_quota_update(&cx, &a_quota_disable, &quota_sent_disable);
                             responder.respond(v2::DisableProviderResponse::new())
                         }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
@@ -888,6 +910,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     // there is nothing left for the agent to do here.
                     let result = responder.respond(v2::LoginAuthResponse::new());
                     send_auth_status_update(&cx, &a_auth_login);
+                    send_quota_update(&cx, &a_quota_login, &quota_sent_login);
                     result
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -900,6 +923,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     // setup flow change; logout has nothing of its own to revoke here.
                     let result = responder.respond(v2::LogoutAuthResponse::new());
                     send_auth_status_update(&cx, &a_auth_logout);
+                    send_quota_update(&cx, &a_quota_logout, &quota_sent_logout);
                     result
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -914,6 +938,20 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                         ))
                         .accounts(auth_accounts_v2(&a_auth)),
                     )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: v2::QuotaStatusRequest,
+                            responder: Responder<v2::QuotaStatusResponse>,
+                            _cx: ConnectionTo<Client>| {
+                    let pools = a_quota.quota_pools();
+                    *quota_sent_status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pools.clone());
+                    responder.respond(v2::QuotaStatusResponse::new(
+                        convert::quota_pools_from_v1(&pools),
+                    ))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -1062,6 +1100,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     .await;
                     if mutated && result.is_ok() {
                         send_auth_status_update(&cx, &a_providers_ext);
+                        send_quota_update(&cx, &a_quota_ext, &quota_sent_ext);
                     }
                     result
                 },
@@ -1092,6 +1131,29 @@ fn send_auth_status_update(cx: &ConnectionTo<Client>, agent: &AcpCodingAgent) {
         v2::AuthStatusUpdateNotification::new(convert::auth_state_from_v1(agent.auth_state()))
             .accounts(auth_accounts_v2(agent)),
     );
+}
+
+/// Pushes `quota/status_update` only when the snapshot differs from the last one sent on
+/// this connection.
+fn send_quota_update(
+    cx: &ConnectionTo<Client>,
+    agent: &AcpCodingAgent,
+    sent: &Arc<Mutex<Option<Vec<v1::QuotaPool>>>>,
+) {
+    if !agent.client_support.is_initialized() {
+        return;
+    }
+    let pools = agent.quota_pools();
+    let mut last = sent
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if last.as_ref() == Some(&pools) {
+        return;
+    }
+    *last = Some(pools.clone());
+    let _ = cx.send_notification(v2::QuotaStatusUpdateNotification::new(
+        convert::quota_pools_from_v1(&pools),
+    ));
 }
 
 /// Converts a v2 session id into the v1 id the session registry is keyed by.

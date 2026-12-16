@@ -1439,6 +1439,15 @@ impl DurableDriver {
     /// The copy goes through the session backend, not the live runtime: a fork is a new
     /// session, so no lease, projection or in-flight run of this one is inherited.
     async fn fork_into(&self, target: &str, request_id: &str) -> std::result::Result<(), String> {
+        self.fork_into_at(target, request_id, None).await
+    }
+
+    async fn fork_into_at(
+        &self,
+        target: &str,
+        request_id: &str,
+        journal_seq: Option<u64>,
+    ) -> std::result::Result<(), String> {
         let backend = self.durable_backend()?;
         let runtime = DurableRuntime::new(Arc::clone(&backend), control_id("acp-fork"));
         let source = SessionKey::new(DURABLE_NAMESPACE, self.session_id.to_string())
@@ -1457,7 +1466,7 @@ impl DurableDriver {
             .definition
             .binding;
         runtime
-            .fork_session(
+            .fork_session_at(
                 &source,
                 request_id,
                 SessionSpec {
@@ -1465,10 +1474,21 @@ impl DurableDriver {
                     primary_binding: binding,
                     metadata: serde_json::Value::Null,
                 },
+                journal_seq,
             )
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    /// Committed journal position of this session's durable thread, if it exists yet.
+    async fn journal_position(&self) -> std::result::Result<Option<u64>, String> {
+        let backend = self.durable_backend()?;
+        let thread = self.durable_thread()?;
+        match backend.thread_state(&thread).await {
+            Ok(state) => Ok(Some(state.journal_position)),
+            Err(_) => Ok(None),
+        }
     }
 
     fn durable_backend(&self) -> std::result::Result<Arc<dyn SessionBackend>, String> {
@@ -2665,6 +2685,7 @@ fn copy_native_history(
     root: &std::path::Path,
     source: &str,
     target: &str,
+    max_messages: Option<usize>,
 ) -> std::result::Result<(), String> {
     let base = root.join("acp-sessions");
     let from = base.join(source);
@@ -2672,6 +2693,19 @@ fn copy_native_history(
         return Ok(());
     }
     let to = base.join(target);
+    if let Some(limit) = max_messages {
+        let messages = crate::session_history::SessionHistory::open(root, source)?.messages()?;
+        let history = crate::session_history::SessionHistory::open(root, target)?;
+        for message in messages.into_iter().take(limit) {
+            history.append_message(&message)?;
+        }
+        let turns = from.join("turns.json");
+        if turns.is_file() {
+            std::fs::copy(&turns, to.join("turns.json"))
+                .map_err(|error| format!("could not copy {}: {error}", turns.display()))?;
+        }
+        return Ok(());
+    }
     std::fs::create_dir_all(&to)
         .map_err(|error| format!("could not create {}: {error}", to.display()))?;
     for file in ["messages.jsonl", "turns.json"] {
@@ -2874,6 +2908,9 @@ pub struct AcpAgentSession {
     /// root's spawn tool owns only its direct children, so a cancel naming a grandchild is
     /// resolved here.
     subagent_agents: Arc<Mutex<HashMap<String, Weak<dyn agentscope_core::agent::CallableAgent>>>>,
+    /// Session cursors announced for this session's current history (ACP session cursors).
+    /// Shared across clones so a handler clone sees what a prompt/replay announced.
+    cursors: Arc<Mutex<crate::cursors::CursorStore>>,
     /// ACP mode the parent session currently runs in, shared with [`SubagentPermissionHook`].
     ///
     /// A child spawned mid-turn must inherit the mode in force *then*, not the one the session
@@ -3158,6 +3195,7 @@ impl AcpAgentSession {
             subagent_sink: Arc::new(Mutex::new(None)),
             subagent_children: Arc::new(Mutex::new(HashMap::new())),
             subagent_agents: Arc::new(Mutex::new(HashMap::new())),
+            cursors: Arc::new(Mutex::new(crate::cursors::CursorStore::default())),
             subagent_mode: Arc::new(Mutex::new(config::default_mode().to_string())),
         };
         {
@@ -3225,15 +3263,103 @@ impl AcpAgentSession {
         target: &str,
         request_id: &str,
     ) -> std::result::Result<(), String> {
+        self.fork_into_at(target, request_id, None).await
+    }
+
+    /// Copies the history up to `cut` (full history when `None`) into a fresh session id.
+    pub(crate) async fn fork_into_at(
+        &self,
+        target: &str,
+        request_id: &str,
+        cut: Option<crate::cursors::ForkCut>,
+    ) -> std::result::Result<(), String> {
         #[cfg(feature = "durable")]
         if let Some(durable) = &self.durable {
-            return durable.fork_into(target, request_id).await;
+            return durable
+                .fork_into_at(target, request_id, cut.and_then(|c| c.journal_seq))
+                .await;
         }
         copy_native_history(
             &self.cwd.join(".agentscope"),
             &self.session_id.to_string(),
             target,
+            cut.map(|c| c.history_messages),
         )
+    }
+
+    /// Resolves a client-supplied fork cursor; `None` keeps the legacy latest-history fork.
+    pub(crate) fn resolve_cursor_fork(
+        &self,
+        cursor_id: Option<&agent_client_protocol::v1::schema::CursorId>,
+    ) -> std::result::Result<Option<crate::cursors::ForkCut>, String> {
+        self.resolve_cursor_fork_id(cursor_id.map(|id| id.0.as_ref()))
+    }
+
+    /// Resolves a fork cursor by its wire string (shared by v1 and v2 request types).
+    pub(crate) fn resolve_cursor_fork_id(
+        &self,
+        cursor_id: Option<&str>,
+    ) -> std::result::Result<Option<crate::cursors::ForkCut>, String> {
+        let Some(id) = cursor_id else {
+            return Ok(None);
+        };
+        let store = self
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.fork_cut(id).map(Some)
+    }
+
+    /// Cut point of the committed history right now (after a turn or a full replay).
+    async fn cursor_cut(&self) -> crate::cursors::ForkCut {
+        #[cfg(feature = "durable")]
+        if let Some(durable) = &self.durable {
+            let journal_seq = durable.journal_position().await.ok().flatten();
+            let history_messages = match durable.durable_journal() {
+                Ok(journal) => agentscope_core::journal::transcript(&*journal)
+                    .await
+                    .map(|transcript| transcript.messages.len())
+                    .unwrap_or(0),
+                Err(_) => 0,
+            };
+            return crate::cursors::ForkCut {
+                history_messages,
+                journal_seq,
+            };
+        }
+        let history_messages = crate::session_history::SessionHistory::open(
+            &self.cwd.join(".agentscope"),
+            &self.session_id.to_string(),
+        )
+        .ok()
+        .and_then(|history| history.messages().ok())
+        .map(|messages| messages.len())
+        .unwrap_or(0);
+        crate::cursors::ForkCut {
+            history_messages,
+            journal_seq: None,
+        }
+    }
+
+    /// Builds and registers a forkable cursor pointing after `anchor`.
+    fn cursor_notification(
+        &self,
+        anchor: agent_client_protocol::v1::schema::CursorAnchor,
+        cut: crate::cursors::ForkCut,
+    ) -> agent_client_protocol::v1::schema::SessionNotification {
+        use agent_client_protocol::v1::schema::{
+            CursorCapabilities, CursorForkCapabilities, CursorUpdate, SessionNotification,
+            SessionUpdate,
+        };
+        let id = self
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .register(anchor.clone(), true, cut);
+        let update = CursorUpdate::new(id)
+            .capabilities(CursorCapabilities::new().fork(CursorForkCapabilities::new()))
+            .anchor(anchor);
+        SessionNotification::new(self.session_id.clone(), SessionUpdate::CursorUpdate(update))
     }
 
     /// The underlying agent.
@@ -4911,6 +5037,10 @@ impl AcpAgentSession {
     where
         F: FnMut(agent_client_protocol::v1::schema::SessionNotification) + Send,
     {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         // The transcript comes from the durable journal this session writes. The harness journal
         // store is no longer the writer, so reading it would replay an empty conversation.
         //
@@ -4958,9 +5088,18 @@ impl AcpAgentSession {
                     return;
                 }
             };
-            self.replay_messages(transcript.messages, &mut emit);
+            let journal_seq = journal.head().await.ok().map(|head| head.seq);
+            let (last_anchor, message_count) =
+                self.replay_messages(transcript.messages, &mut emit);
             for card in self.replay_subagent_cards().await {
                 emit(card);
+            }
+            if let Some(anchor) = last_anchor {
+                let cut = crate::cursors::ForkCut {
+                    history_messages: message_count,
+                    journal_seq,
+                };
+                emit(self.cursor_notification(anchor, cut));
             }
         }
     }
@@ -4984,9 +5123,16 @@ impl AcpAgentSession {
                 );
             }
         }
-        self.replay_messages(messages, emit);
+        let (last_anchor, message_count) = self.replay_messages(messages, emit);
         for card in self.replay_subagent_cards().await {
             emit(card);
+        }
+        if let Some(anchor) = last_anchor {
+            let cut = crate::cursors::ForkCut {
+                history_messages: message_count,
+                journal_seq: None,
+            };
+            emit(self.cursor_notification(anchor, cut));
         }
     }
 
@@ -4999,7 +5145,8 @@ impl AcpAgentSession {
         &self,
         messages: impl IntoIterator<Item = agentscope_core::message::Msg>,
         emit: &mut F,
-    ) where
+    ) -> (Option<agent_client_protocol::v1::schema::CursorAnchor>, usize)
+    where
         F: FnMut(agent_client_protocol::v1::schema::SessionNotification) + Send,
     {
         use agent_client_protocol::v1::schema::{
@@ -5008,7 +5155,10 @@ impl AcpAgentSession {
         use agentscope_core::message::{ContentBlock as CoreBlock, MsgRole};
         // Each notification is handed over as it is built: a loaded session has no reason to
         // hold the whole replay twice (once as the transcript, once as a vector of chunks).
+        let mut count = 0usize;
+        let mut last_anchor: Option<agent_client_protocol::v1::schema::CursorAnchor> = None;
         for message in messages {
+            count += 1;
             // One message id per historical message: clients group chunks by it exactly as
             // they do for a live turn, so a replayed turn renders as one bubble.
             let message_id = MessageId::new(format!("history-{}", message.id));
@@ -5059,10 +5209,14 @@ impl AcpAgentSession {
                     _ => None,
                 };
                 if let Some(update) = update {
+                    if let Some(anchor) = crate::cursors::anchor_of_update(&update) {
+                        last_anchor = Some(anchor);
+                    }
                     emit(SessionNotification::new(self.session_id.clone(), update));
                 }
             }
         }
+        (last_anchor, count)
     }
 
     /// Replays the subagent cards of a loaded session.
@@ -5492,7 +5646,17 @@ impl AcpAgentSession {
             supports_compaction: self.support.supports_compaction(),
             last_input_tokens: Arc::clone(&self.last_input_tokens),
         };
-        let sink: EventSink = Arc::new(move |notification| emit(notification));
+        let observed_anchor: Arc<Mutex<Option<agent_client_protocol::v1::schema::CursorAnchor>>> =
+            Arc::new(Mutex::new(None));
+        let observed_for_sink = Arc::clone(&observed_anchor);
+        let sink: EventSink = Arc::new(move |notification| {
+            if let Some(anchor) = crate::cursors::anchor_of_update(&notification.update) {
+                *observed_for_sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(anchor);
+            }
+            emit(notification);
+        });
         // A prompt is also the drain for what was queued behind it: nothing else ticks this
         // session, so a turn admitted while the previous prompt ran would sit in `queued` until
         // someone asked again. Leftovers (a process that died between queueing and running) go
@@ -5552,6 +5716,18 @@ impl AcpAgentSession {
         if let Some(durable) = &self.durable {
             if let Err(error) = durable.drain_queued(drain, Arc::clone(&sink)).await {
                 tracing::warn!(session = %self.session_id, %error, "could not drain the queue");
+            }
+        }
+        // Announce a forkable cursor for the last entity this turn produced, before the prompt
+        // response / idle update reaches the client.
+        if self.support.supports_session_cursors() {
+            let anchor = observed_anchor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(anchor) = anchor {
+                let cut = self.cursor_cut().await;
+                sink(self.cursor_notification(anchor, cut));
             }
         }
         stop

@@ -218,6 +218,20 @@ impl DurableRuntime {
         request_id: &str,
         target: SessionSpec,
     ) -> Result<SessionView> {
+        self.fork_session_at(source, request_id, target, None).await
+    }
+
+    /// Forks a session, optionally only up to the main thread's journal position `journal_position`.
+    ///
+    /// A cut fork restores the newest settled checkpoint at or before the cut and copies only the
+    /// journal entries that checkpoint covers. The source session is left untouched.
+    pub async fn fork_session_at(
+        &self,
+        source: &SessionKey,
+        request_id: &str,
+        target: SessionSpec,
+        journal_position: Option<u64>,
+    ) -> Result<SessionView> {
         if source == &target.key {
             return Err(DurableError::invalid(
                 "A session cannot be forked onto itself",
@@ -234,7 +248,12 @@ impl DurableRuntime {
                 .threads(source, cursor.as_deref(), SESSION_FORK_PAGE)
                 .await?;
             for thread in &page.items {
-                self.fork_thread_into(request_id, &target.key, thread)
+                let cut = if thread.definition.key.thread_id == "main" {
+                    journal_position
+                } else {
+                    None
+                };
+                self.fork_thread_into(request_id, &target.key, thread, cut)
                     .await?;
             }
             cursor = page.cursor;
@@ -255,6 +274,7 @@ impl DurableRuntime {
         request_id: &str,
         session: &SessionKey,
         thread: &ThreadView,
+        cut: Option<u64>,
     ) -> Result<()> {
         let source_thread = &thread.definition.key;
         let thread_id = source_thread.thread_id.clone();
@@ -293,17 +313,29 @@ impl DurableRuntime {
         } else {
             self.backend.create_thread(spec.clone()).await?;
         }
-        let position = metadata.position.parse::<u64>().map_err(|_| {
-            DurableError::invalid(format!(
-                "Invalid checkpoint position: {}",
-                metadata.position
-            ))
-        })?;
-        let checkpoint = self.backend.checkpoint(source_thread, position).await?;
+        let checkpoint = if let Some(limit) = cut {
+            match self.checkpoint_at_or_before(source_thread, limit).await? {
+                Some(view) => view,
+                None => {
+                    return Err(DurableError::invalid(
+                        "No checkpoint covers the requested cursor",
+                    ))
+                }
+            }
+        } else {
+            let position = metadata.position.parse::<u64>().map_err(|_| {
+                DurableError::invalid(format!(
+                    "Invalid checkpoint position: {}",
+                    metadata.position
+                ))
+            })?;
+            self.backend.checkpoint(source_thread, position).await?
+        };
         // The core journal is what a resumed session replays: a fork that copied only the durable
         // checkpoint would restore the engine state but lose the conversation. The copy renumbers
         // `seq` from 1 so the target's positions stay contiguous even when the source compacted
         // away its oldest events.
+        let journal_limit = cut.map(|_| checkpoint.journal_position);
         let mut journal: Vec<serde_json::Value> = Vec::new();
         let mut after = 0u64;
         loop {
@@ -312,11 +344,16 @@ impl DurableRuntime {
                 break;
             }
             let mut next = after;
+            let mut reached_cut = false;
             for mut entry in page {
                 // `read_journal` pages by position, not by count: advance the cursor with the
                 // source's own `seq` so a journal whose oldest events were compacted away does
                 // not hand the same entries back on the next page.
                 if let Some(seq) = entry.get("seq").and_then(serde_json::Value::as_u64) {
+                    if journal_limit.is_some_and(|limit| seq > limit) {
+                        reached_cut = true;
+                        break;
+                    }
                     next = next.max(seq);
                 }
                 if let Some(object) = entry.as_object_mut() {
@@ -327,7 +364,7 @@ impl DurableRuntime {
                 }
                 journal.push(entry);
             }
-            if next <= after {
+            if reached_cut || next <= after {
                 break;
             }
             after = next;
@@ -344,6 +381,40 @@ impl DurableRuntime {
             })
             .await?;
         Ok(())
+    }
+
+    /// Best settled checkpoint at or before `limit` in the source thread's journal timeline.
+    async fn checkpoint_at_or_before(
+        &self,
+        thread: &ThreadKey,
+        limit: u64,
+    ) -> Result<Option<CheckpointView>> {
+        let definition = self.backend.thread(thread).await?.definition;
+        let mut after = 0u64;
+        let mut best: Option<CheckpointView> = None;
+        loop {
+            let positions = self.backend.checkpoints(thread, after, 100).await?;
+            if positions.is_empty() {
+                break;
+            }
+            let mut next = after;
+            for position in positions {
+                next = next.max(position);
+                let view = self.backend.checkpoint(thread, position).await?;
+                if view.settled
+                    && view.metadata.matches(&definition)
+                    && view.journal_position <= limit
+                    && !best.as_ref().is_some_and(|current| current.journal_position >= view.journal_position)
+                {
+                    best = Some(view);
+                }
+            }
+            if next <= after {
+                break;
+            }
+            after = next;
+        }
+        Ok(best)
     }
 
     /// Idempotent thread creation: an existing thread is read back instead of failing.

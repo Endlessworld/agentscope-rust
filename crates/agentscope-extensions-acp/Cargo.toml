@@ -59,6 +59,11 @@ agent-client-protocol = { version = "5.9.0", features = [
     "unstable_session_status",
     "unstable_session_archive",
     "unstable_session_options",
+    # session/fork 与 cursor 游标（P1-2）。
+    "unstable_session_fork",
+    "unstable_session_cursors",
+    # quota/status 与 quota/status_update（schema 1.23+）。
+    "unstable_quota",
 ] }
 async-trait = { workspace = true }
 chrono = { workspace = true }

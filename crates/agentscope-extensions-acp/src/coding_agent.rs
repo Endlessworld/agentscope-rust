@@ -15,10 +15,13 @@ use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodTerminal, AuthState, AuthStatusCapabilities, AuthStatusRequest,
     AuthStatusResponse, CancelNotification, CloseSessionRequest, CloseSessionResponse,
     ContentBlock, DeleteSessionRequest, DeleteSessionResponse, DisableProviderRequest,
-    DisableProviderResponse, Implementation, InitializeRequest, InitializeResponse,
+    DisableProviderResponse, ForkSessionRequest, ForkSessionResponse, Implementation,
+    InitializeRequest, InitializeResponse,
     ListProvidersRequest, ListProvidersResponse, ListSessionsRequest, ListSessionsResponse,
     LoadSessionRequest, LoadSessionResponse, McpCapabilities, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, ResumeSessionRequest,
+    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, QuotaCapabilities,
+    QuotaPool, QuotaStatusRequest, QuotaStatusResponse, QuotaStatusUpdateNotification,
+    ResumeSessionRequest,
     ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionArchiveCapabilities,
     SessionArchiveFilter, SessionCapabilities, SessionCloseCapabilities, SessionDeleteCapabilities,
     SessionId, SessionInfo, SessionListCapabilities,
@@ -30,7 +33,6 @@ use agent_client_protocol::v1::schema::{
     TextContent, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo, DynConnectTo};
-#[cfg(feature = "acp-v2")]
 use agent_client_protocol::v1::schema::SessionForkCapabilities;
 
 use agentscope_core::model::Model;
@@ -290,6 +292,49 @@ pub struct AuthAccountInfo {
     pub active: Option<bool>,
 }
 
+/// Builds the `-32003` error with the optional pool/meter/reset data the schema defines.
+pub fn quota_exceeded_error(
+    pool_id: Option<&str>,
+    meter_id: Option<&str>,
+    resets_at: Option<&str>,
+) -> agent_client_protocol::Error {
+    let mut data = agent_client_protocol::v1::schema::QuotaExceededErrorData::new();
+    if let Some(pool_id) = pool_id {
+        data = data.pool_id(agent_client_protocol::v1::schema::QuotaPoolId::new(
+            pool_id.to_string(),
+        ));
+    }
+    if let Some(meter_id) = meter_id {
+        data = data.meter_id(agent_client_protocol::v1::schema::QuotaMeterId::new(
+            meter_id.to_string(),
+        ));
+    }
+    if let Some(resets_at) = resets_at {
+        data = data.resets_at(resets_at.to_string());
+    }
+    agent_client_protocol::Error::quota_exceeded().data(serde_json::to_value(data).ok())
+}
+
+/// `quota/status_update` only when the snapshot changed since the last one sent on this
+/// connection (the spec forbids repeating an identical snapshot).
+fn quota_update_if_changed(
+    agent: &AcpCodingAgent,
+    sent: &Arc<Mutex<Option<Vec<QuotaPool>>>>,
+) -> Option<QuotaStatusUpdateNotification> {
+    if !agent.client_support.is_initialized() {
+        return None;
+    }
+    let pools = agent.quota_pools();
+    let mut last = sent
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if last.as_ref() == Some(&pools) {
+        return None;
+    }
+    *last = Some(pools.clone());
+    Some(QuotaStatusUpdateNotification::new(pools))
+}
+
 pub struct AcpCodingAgent {
     name: String,
     model_factory: Arc<dyn Fn(PathBuf, &str) -> HarnessAgent + Send + Sync>,
@@ -339,6 +384,8 @@ pub struct AcpCodingAgent {
     auth_probe: Arc<dyn Fn() -> AuthState + Send + Sync>,
     /// 用于 auth/status 展示的账户（供应商凭据，不含密钥）。
     auth_accounts_probe: Arc<dyn Fn() -> Vec<AuthAccountInfo> + Send + Sync>,
+    /// 配额快照（`quota/status` / `quota/status_update`）。默认无配额数据。
+    quota_probe: Arc<dyn Fn() -> Vec<QuotaPool> + Send + Sync>,
     /// Child session id → the ACP session that spawned it.
     ///
     /// A child session is not a registered session: a client cancels it by sending
@@ -457,6 +504,7 @@ impl AcpCodingAgent {
             image_support: ImageSupport::default(),
             auth_probe: Arc::new(|| AuthState::NotRequired),
             auth_accounts_probe: Arc::new(Vec::new),
+            quota_probe: Arc::new(Vec::new),
             subagent_children: Arc::new(Mutex::new(HashMap::new())),
             subagent_nesting: 1,
         }
@@ -505,6 +553,20 @@ impl AcpCodingAgent {
                 out
             })
             .collect()
+    }
+
+    /// Overrides the quota snapshot reported by `quota/status`.
+    pub fn with_quota_probe(
+        mut self,
+        probe: impl Fn() -> Vec<QuotaPool> + Send + Sync + 'static,
+    ) -> Self {
+        self.quota_probe = Arc::new(probe);
+        self
+    }
+
+    /// The current quota snapshot.
+    pub fn quota_pools(&self) -> Vec<QuotaPool> {
+        (self.quota_probe)()
     }
 
     /// Overrides the agent display name.
@@ -625,10 +687,7 @@ impl AcpCodingAgent {
             .archive(SessionArchiveCapabilities::new());
         // `session/fork` copies a session's history into a new id; the handler does it for
         // both drivers (a durable thread copy or a native transcript copy).
-        #[cfg(feature = "acp-v2")]
-        {
-            session_capabilities = session_capabilities.fork(SessionForkCapabilities::new());
-        }
+        session_capabilities = session_capabilities.fork(SessionForkCapabilities::new());
         // Only `append` mode is implemented; advertising `{}` is exactly the spec's way of
         // saying "append supported" (ACP-38). It is advertised only when a `session_factory`
         // can carry the text into the agent -- `model_factory` has no channel for it, so
@@ -649,7 +708,9 @@ impl AcpCodingAgent {
             .mcp_capabilities(McpCapabilities::new().http(true).sse(true).acp(true))
             .session_capabilities(session_capabilities)
             // We never require a sign-in, so `auth/status` answers `not_required` (ACP-35).
-            .auth(AgentAuthCapabilities::new().status(AuthStatusCapabilities::new()));
+            .auth(AgentAuthCapabilities::new().status(AuthStatusCapabilities::new()))
+            // quota/status + quota/status_update (schema 1.23+).
+            .quota(QuotaCapabilities::new());
         // 私有扩展：客户端用 `_meta["io.animus/features"]` 做能力门控；
         // 标准 ACP 客户端忽略 `_meta`，不影响兼容性。
         caps.meta = Some(serde_json::Map::from_iter([(
@@ -1308,6 +1369,7 @@ impl AcpCodingAgent {
         let a_list = agent.clone();
         let a_load = agent.clone();
         let a_resume = agent.clone();
+        let a_fork = agent.clone();
         let a_delete = agent.clone();
         let a_title = agent.clone();
         let a_status = agent.clone();
@@ -1325,6 +1387,15 @@ impl AcpCodingAgent {
         let a_providers_set = agent.clone();
         let a_providers_disable = agent.clone();
         let a_providers_ext = agent.clone();
+        let a_quota = agent.clone();
+        let a_quota_set = agent.clone();
+        let a_quota_disable = agent.clone();
+        let a_quota_ext = agent.clone();
+        let quota_sent: Arc<Mutex<Option<Vec<QuotaPool>>>> = Arc::new(Mutex::new(None));
+        let quota_sent_status = Arc::clone(&quota_sent);
+        let quota_sent_set = Arc::clone(&quota_sent);
+        let quota_sent_disable = Arc::clone(&quota_sent);
+        let quota_sent_ext = Arc::clone(&quota_sent);
         let handlers = DynConnectTo::new(
             Agent
             .v1()
@@ -1846,6 +1917,79 @@ impl AcpCodingAgent {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
+                async move |req: ForkSessionRequest, responder, cx| {
+                    let source = match a_fork.get_session(&req.session_id) {
+                        Some(source) => source,
+                        None => {
+                            return responder.respond_with_error(
+                                agent_client_protocol::v1::schema::Error::session_not_found(
+                                    req.session_id.clone(),
+                                )
+                                .into(),
+                            );
+                        }
+                    };
+                    if source.is_running() {
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params()
+                                .data("session still has foreground work"),
+                        );
+                    }
+                    let cut = match source.resolve_cursor_fork(req.cursor_id.as_ref()) {
+                        Ok(cut) => cut,
+                        Err(error) => {
+                            return responder.respond_with_error(
+                                agent_client_protocol::Error::invalid_params().data(error),
+                            );
+                        }
+                    };
+                    let requested_prompt = match a_fork.client_system_prompt(req.system_prompt) {
+                        Ok(prompt) => prompt,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    let system_prompt = requested_prompt
+                        .or_else(|| source.system_prompt().map(str::to_string));
+                    let (additional_directories, client_roots) =
+                        super::roots::RootsDeclaration::split_by_existence(
+                            &req.additional_directories,
+                        );
+                    let new_id = SessionId::new(format!("session-{}", uuid::Uuid::new_v4()));
+                    if let Err(error) = source
+                        .fork_into_at(&new_id.to_string(), &new_id.to_string(), cut)
+                        .await
+                    {
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params().data(error),
+                        );
+                    }
+                    let session = a_fork.create_session(
+                        new_id.clone(),
+                        source.cwd().clone(),
+                        system_prompt,
+                        additional_directories.clone(),
+                        client_roots,
+                    );
+                    let (session, config_options, modes) = match bind_opened_session(
+                        session,
+                        additional_directories,
+                        &req.mcp_servers,
+                        &cx,
+                    ) {
+                        Ok(opened) => opened,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    a_fork.register_session(session);
+                    responder.respond(
+                        ForkSessionResponse::new(new_id.clone())
+                            .modes(modes)
+                            .config_options(config_options),
+                    )?;
+                    let _ = cx.send_notification(event::available_commands(new_id));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
                 async move |req: DeleteSessionRequest, responder, _cx| {
                     let context = agentscope_core::agent::RuntimeContext::new()
                         .with_session_id(req.session_id.to_string());
@@ -1927,6 +2071,16 @@ impl AcpCodingAgent {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
+                async move |_req: QuotaStatusRequest, responder, _cx| {
+                    let pools = a_quota.quota_pools();
+                    *quota_sent_status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pools.clone());
+                    responder.respond(QuotaStatusResponse::new(pools))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
                 async move |_req: ListProvidersRequest, responder, _cx| {
                     let providers = crate::providers_admin::advertised(&a_providers).await;
                     responder.respond(ListProvidersResponse::new(providers))
@@ -1944,6 +2098,11 @@ impl AcpCodingAgent {
                                 )
                                 .accounts(a_providers_set.auth_accounts_v1()),
                             );
+                            if let Some(update) =
+                                quota_update_if_changed(&a_quota_set, &quota_sent_set)
+                            {
+                                let _ = cx.send_notification(update);
+                            }
                             responder.respond(SetProviderResponse::new())
                         }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
@@ -1972,6 +2131,11 @@ impl AcpCodingAgent {
                                 )
                                 .accounts(a_providers_disable.auth_accounts_v1()),
                             );
+                            if let Some(update) =
+                                quota_update_if_changed(&a_quota_disable, &quota_sent_disable)
+                            {
+                                let _ = cx.send_notification(update);
+                            }
                             responder.respond(DisableProviderResponse::new())
                         }
                         Err(crate::providers_admin::ProviderMutationError::Backend(error)) => {
@@ -2006,6 +2170,11 @@ impl AcpCodingAgent {
                             )
                             .accounts(a_providers_ext.auth_accounts_v1()),
                         );
+                        if let Some(update) =
+                            quota_update_if_changed(&a_quota_ext, &quota_sent_ext)
+                        {
+                            let _ = cx.send_notification(update);
+                        }
                     }
                     result
                 },
@@ -2506,6 +2675,7 @@ pub struct AcpCodingAgentBuilder {
     model_builder: Option<Arc<dyn Fn(&str, &str) -> Result<Arc<dyn Model>, String> + Send + Sync>>,
     auth_probe: Option<Arc<dyn Fn() -> AuthState + Send + Sync>>,
     auth_accounts_probe: Option<Arc<dyn Fn() -> Vec<AuthAccountInfo> + Send + Sync>>,
+    quota_probe: Option<Arc<dyn Fn() -> Vec<QuotaPool> + Send + Sync>>,
     manage_providers: bool,
 }
 
@@ -2599,6 +2769,15 @@ impl AcpCodingAgentBuilder {
         self
     }
 
+    /// Installs the quota snapshot reported by `quota/status` (empty by default).
+    pub fn quota_probe(
+        mut self,
+        probe: impl Fn() -> Vec<QuotaPool> + Send + Sync + 'static,
+    ) -> Self {
+        self.quota_probe = Some(Arc::new(probe));
+        self
+    }
+
     /// Builds the [`AcpCodingAgent`].
     pub fn build(self) -> Result<AcpCodingAgent, Box<dyn std::error::Error>> {
         let factory = self
@@ -2620,6 +2799,9 @@ impl AcpCodingAgentBuilder {
         }
         if let Some(probe) = self.auth_accounts_probe {
             agent = agent.with_auth_accounts_probe(move || probe());
+        }
+        if let Some(probe) = self.quota_probe {
+            agent.quota_probe = probe;
         }
         agent.manage_providers = self.manage_providers;
         Ok(agent)
@@ -2904,6 +3086,59 @@ mod tests {
             "a currentValue outside the option list renders an empty model picker"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_capability_is_advertised_and_empty_by_default() {
+        let agent = super::AcpCodingAgent::builder()
+            .build()
+            .expect("build AcpCodingAgent");
+        assert_eq!(
+            agent.capabilities().quota,
+            Some(agent_client_protocol::v1::schema::QuotaCapabilities::new())
+        );
+        assert!(agent.quota_pools().is_empty());
+    }
+
+    #[test]
+    fn quota_update_is_only_sent_when_the_snapshot_changes() {
+        use super::{quota_update_if_changed, QuotaPool};
+
+        let agent = super::AcpCodingAgent::builder()
+            .quota_probe(|| vec![QuotaPool::new("plan", vec![])])
+            .build()
+            .expect("build AcpCodingAgent");
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(None));
+        // Before initialize nobody may be notified.
+        assert!(quota_update_if_changed(&agent, &sent).is_none());
+        agent.client_support.set_capabilities(
+            agent_client_protocol::v1::schema::ClientCapabilities::new(),
+        );
+        let first = quota_update_if_changed(&agent, &sent).expect("first snapshot");
+        assert_eq!(first.pools.len(), 1);
+        assert!(
+            quota_update_if_changed(&agent, &sent).is_none(),
+            "the same snapshot must not be repeated"
+        );
+    }
+
+    #[test]
+    fn quota_exceeded_error_carries_schema_data() {
+        use agent_client_protocol::v1::schema::{
+            QuotaExceededErrorData, QuotaPoolId,
+        };
+
+        let error = super::quota_exceeded_error(
+            Some("plan"),
+            Some("five_hour"),
+            Some("2026-10-06T18:00:00Z"),
+        );
+        assert_eq!(error.code, agent_client_protocol::ErrorCode::QUOTA_EXCEEDED);
+        let data: QuotaExceededErrorData =
+            serde_json::from_value(error.data.expect("quota error data")).unwrap();
+        assert_eq!(data.pool_id, Some(QuotaPoolId::new("plan")));
+        assert_eq!(data.meter_id.map(|id| id.to_string()).as_deref(), Some("five_hour"));
+        assert_eq!(data.resets_at.as_deref(), Some("2026-10-06T18:00:00Z"));
     }
 
     #[tokio::test]

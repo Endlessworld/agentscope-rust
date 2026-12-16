@@ -140,7 +140,7 @@ use agentscope_harness::agent::{
     CompactionConfig, FileSystemSkillRepository, HarnessAgent, ToolResultEvictionConfig,
 };
 
-use agent_client_protocol::v1::schema::AuthState;
+use agent_client_protocol::v1::schema::{AuthState, QuotaPool};
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 
 // ---------------------------------------------------------------------------
@@ -887,6 +887,24 @@ async fn serve_http_and_ws(port: u16) -> Result<(), Box<dyn std::error::Error>> 
 /// stdio calls it once; the WebSocket server calls it once per connection, so everything
 /// expensive (config parsing) stays per session as before and nothing is shared between
 /// conversations.
+/// Parses `AGENTSCOPE_QUOTA_JSON`: either a `QuotaStatusResponse` (`{"pools":[...]}`) or a
+/// bare pool array. Invalid JSON is treated as no quota data (never panics).
+fn parse_quota_snapshot(raw: &str) -> Vec<QuotaPool> {
+    if let Ok(pools) = serde_json::from_str::<Vec<QuotaPool>>(raw) {
+        return pools;
+    }
+    serde_json::from_str::<agent_client_protocol::v1::schema::QuotaStatusResponse>(raw)
+        .map(|response| response.pools)
+        .unwrap_or_default()
+}
+
+fn quota_pools_from_env() -> Vec<QuotaPool> {
+    std::env::var("AGENTSCOPE_QUOTA_JSON")
+        .ok()
+        .map(|raw| parse_quota_snapshot(&raw))
+        .unwrap_or_default()
+}
+
 fn serve_agent() -> AcpCodingAgent {
     // 三种 ACP 模式，分别映射到框架的权限模式（切换即时生效，作用于下一个请求）：
     // - plan (Plan)        -> PermissionMode::Explore  ：只读，写/执行类工具一律拒绝
@@ -969,6 +987,8 @@ fn serve_agent() -> AcpCodingAgent {
                 })
                 .collect()
         })
+        // 配额快照来自 `AGENTSCOPE_QUOTA_JSON`；未设置时 `quota/status` 返回空池列表。
+        .quota_probe(quota_pools_from_env)
         .build()
         // 这个 builder 没有可失败的一步；真失配了就在启动时炸出来，而不是半截服务。
         .expect("the ACP agent builder has no fallible step");
@@ -1156,6 +1176,19 @@ mod tests {
         assert!(parse(&["--port"]).is_err());
         assert!(parse(&["--port", "0"]).is_err());
         assert!(parse(&["--port", "abc"]).is_err());
+    }
+
+    #[test]
+    fn quota_env_json_parses_response_or_array_and_ignores_invalid() {
+        let response = r#"{"pools":[{"poolId":"plan","meters":[{"meterId":"five_hour","usedPercent":42}]}]}"#;
+        let parsed = parse_quota_snapshot(response);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pool_id.to_string(), "plan");
+        assert_eq!(parsed[0].meters[0].used_percent, Some(42.0));
+
+        let array = r#"[{"poolId":"credits","meters":[]}]"#;
+        assert_eq!(parse_quota_snapshot(array).len(), 1);
+        assert!(parse_quota_snapshot("not json").is_empty());
     }
 
     /// `--shell-prefix` 可重复、保留顺序，空值报错；`--help` 只置位。

@@ -116,7 +116,7 @@ pub(super) fn system_prompt_to_v1(prompt: Option<v2::SystemPrompt>) -> Option<v1
 /// both versions.
 pub(super) fn client_capabilities_to_v1(caps: &v2::ClientCapabilities) -> v1::ClientCapabilities {
     let mut value = serde_json::json!({
-        "session": {"notices": {}, "compaction": {}},
+        "session": {"notices": {}, "compaction": {}, "cursors": {}},
         "plan": {},
         "subagents": {},
     });
@@ -225,6 +225,11 @@ pub(super) fn capabilities_from_v1(caps: &v1::AgentCapabilities) -> v2::AgentCap
             caps.providers
                 .as_ref()
                 .map(|_| v2::ProvidersCapabilities::new()),
+        )
+        .quota(
+            caps.quota
+                .as_ref()
+                .map(|_| v2::QuotaCapabilities::new()),
         );
     // 私有特性表原样带到 v2：客户端在 v2 连线上也用同一套特性做能力门控。
     if let Some(features) = caps
@@ -237,6 +242,14 @@ pub(super) fn capabilities_from_v1(caps: &v1::AgentCapabilities) -> v2::AgentCap
         out.meta = Some(meta);
     }
     out
+}
+
+/// Quota pools share their wire shape across v1 and v2.
+pub(super) fn quota_pools_from_v1(pools: &[v1::QuotaPool]) -> Vec<v2::QuotaPool> {
+    serde_json::to_value(pools)
+        .ok()
+        .and_then(|value| serde_json::from_value::<Vec<v2::QuotaPool>>(value).ok())
+        .unwrap_or_default()
 }
 
 /// v2 renamed `id` to `configId` and the group key to `groupId`; the option payloads are the
@@ -543,6 +556,9 @@ pub(super) fn update_from_v1(
         v1::SessionUpdate::SessionMessageChunk(chunk) => {
             v2::SessionUpdate::SessionMessageChunk(json_between(chunk)?)
         }
+        v1::SessionUpdate::CursorUpdate(update) => {
+            v2::SessionUpdate::CursorUpdate(json_between(update)?)
+        }
         _ => return None,
     })
 }
@@ -645,5 +661,18 @@ mod tests {
         assert_eq!(value["status"], "completed");
         assert_eq!(value["rawOutput"]["metadata"]["truncated"], false);
         assert_eq!(value["rawOutput"]["metadata"]["files"][0]["file"], "a.txt");
+    }
+
+    #[test]
+    fn quota_capability_and_pools_convert_to_v2() {
+        let mut caps = v1::AgentCapabilities::new();
+        caps.quota = Some(v1::QuotaCapabilities::new());
+        let converted = capabilities_from_v1(&caps);
+        assert_eq!(converted.quota, Some(v2::QuotaCapabilities::new()));
+
+        let pools = vec![v1::QuotaPool::new("plan", vec![])];
+        let v2_pools = quota_pools_from_v1(&pools);
+        assert_eq!(v2_pools.len(), 1);
+        assert_eq!(v2_pools[0].pool_id.to_string(), "plan");
     }
 }

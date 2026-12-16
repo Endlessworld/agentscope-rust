@@ -15,6 +15,7 @@
 
 pub mod coding_agent;
 pub mod config;
+pub mod cursors;
 #[cfg(feature = "durable")]
 pub mod deferred_effects;
 pub mod elicitation;
