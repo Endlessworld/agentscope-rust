@@ -156,6 +156,7 @@ impl TurnDriver for NativeDriver {
             started_at_ms,
             updated_at_ms: started_at_ms,
             stop_reason: None,
+            message_end: None,
         };
         self.history()?
             .record_turn(running)
@@ -318,6 +319,11 @@ impl TurnDriver for NativeDriver {
                 .append_message(reply)
                 .map_err(DriverError::Failed)?;
         }
+        let message_end = self
+            .history()?
+            .messages()
+            .map(|messages| messages.len())
+            .ok();
         self.history()?
             .record_turn(TurnRecord {
                 turn_id,
@@ -325,6 +331,7 @@ impl TurnDriver for NativeDriver {
                 started_at_ms,
                 updated_at_ms: now_ms(),
                 stop_reason: Some(stop_reason_name(&stop_reason).to_string()),
+                message_end,
             })
             .map_err(DriverError::Failed)?;
         Ok(TurnOutcome {
@@ -380,9 +387,21 @@ impl TurnDriver for NativeDriver {
         })
     }
 
-    async fn rewind(&self, cut: ForkCut) -> std::result::Result<(), DriverError> {
-        self.history()?
+    async fn rewind(
+        &self,
+        cut: ForkCut,
+        _request_id: &str,
+    ) -> std::result::Result<(), DriverError> {
+        let history = self.history()?;
+        let total_messages = history
+            .messages()
+            .map_err(DriverError::Failed)?
+            .len();
+        history
             .truncate_messages(cut.history_messages)
+            .map_err(DriverError::Failed)?;
+        history
+            .truncate_turns(cut.history_messages, total_messages)
             .map_err(DriverError::Failed)?;
         // The embedded agent keeps its own model-visible history across turns. Clearing it and
         // resending the whole truncated transcript on the next run makes the model see exactly
@@ -435,7 +454,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = 3;
         driver
-            .rewind(ForkCut { history_messages: 1, journal_seq: None })
+            .rewind(ForkCut { history_messages: 1, journal_seq: None }, "test-rewind")
             .await
             .expect("rewind");
         assert_eq!(driver.replay().await.expect("replay").len(), 1);
@@ -482,6 +501,7 @@ mod tests {
                 started_at_ms: 1,
                 updated_at_ms: 1,
                 stop_reason: None,
+                message_end: None,
             })
             .expect("record");
         let first = driver.resume().await.expect("resume");

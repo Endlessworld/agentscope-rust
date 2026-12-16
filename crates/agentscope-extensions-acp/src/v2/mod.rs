@@ -82,6 +82,14 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
     let quota_sent_login = Arc::clone(&quota_sent);
     let quota_sent_logout = Arc::clone(&quota_sent);
     let quota_sent_ext = Arc::clone(&quota_sent);
+    let auth_sent: Arc<Mutex<Option<(v2::AuthState, Vec<v2::AuthAccount>)>>> =
+        Arc::new(Mutex::new(None));
+    let auth_sent_status = Arc::clone(&auth_sent);
+    let auth_sent_set = Arc::clone(&auth_sent);
+    let auth_sent_disable = Arc::clone(&auth_sent);
+    let auth_sent_login = Arc::clone(&auth_sent);
+    let auth_sent_logout = Arc::clone(&auth_sent);
+    let auth_sent_ext = Arc::clone(&auth_sent);
 
     DynConnectTo::new(
         Agent
@@ -835,7 +843,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
             .on_receive_request(
                 async move |req: v2::RewindSessionRequest,
                             responder: Responder<v2::RewindSessionResponse>,
-                            cx: ConnectionTo<Client>| {
+                            _cx: ConnectionTo<Client>| {
                     let source_id = v1_session_id(&req.session_id);
                     let Some(source) = a_rewind.get_session(&source_id) else {
                         return responder
@@ -845,28 +853,26 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     if let Err(error) = source.resolve_cursor_rewind_id(Some(cursor.as_str())) {
                         return responder.respond_with_error(convert::invalid_params(error));
                     }
-                    // Rewind cancels any in-flight prompt first and waits until it stops writing.
-                    if !source
-                        .cancel_and_wait(Duration::from_secs(15))
-                        .await
-                    {
-                        return responder.respond_with_error(convert::invalid_params(
-                            "session is still stopping",
-                        ));
-                    }
-                    let _ = source.cancel_queued().await;
-                    source.cancel_subagents();
                     let request_id = format!("rewind-{}", uuid::Uuid::new_v4());
                     if let Err(error) = source.rewind_to_cursor(&cursor, &request_id).await {
-                        return responder.respond_with_error(convert::invalid_params(error));
+                        let error = match error {
+                            crate::turn_driver::DriverError::InvalidCursor(message) => {
+                                convert::invalid_params(message)
+                            }
+                            other => agent_client_protocol::Error::internal_error()
+                                .data(other.to_string()),
+                        };
+                        return responder.respond_with_error(error);
                     }
-                    send_update(
-                        &cx,
-                        &req.session_id,
-                        v2::SessionUpdate::SessionRewound(v2::SessionRewound::new(
-                            req.cursor_id.clone(),
-                        )),
-                    )?;
+                    if source.supports_session_rewind() {
+                        bus::publish((
+                            req.session_id.clone(),
+                            None,
+                            v2::SessionUpdate::SessionRewound(v2::SessionRewound::new(
+                                req.cursor_id.clone(),
+                            )),
+                        ));
+                    }
                     responder.respond(v2::RewindSessionResponse::new())?;
                     Ok(())
                 },
@@ -904,7 +910,12 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     .meta(req.meta);
                     match crate::providers_admin::apply_set(&a_providers_set, request).await {
                         Ok(()) => {
-                            send_auth_status_update(&cx, &a_providers_set);
+                            send_auth_status_update(
+                                &cx,
+                                Arc::clone(&a_providers_set),
+                                &auth_sent_set,
+                            )
+                            .await;
                             send_quota_update(&cx, &a_quota_set, &quota_sent_set);
                             responder.respond(v2::SetProviderResponse::new())
                         }
@@ -927,7 +938,12 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     let id = req.provider_id.to_string();
                     match crate::providers_admin::apply_disable(&a_providers_disable, &id).await {
                         Ok(()) => {
-                            send_auth_status_update(&cx, &a_providers_disable);
+                            send_auth_status_update(
+                                &cx,
+                                Arc::clone(&a_providers_disable),
+                                &auth_sent_disable,
+                            )
+                            .await;
                             send_quota_update(&cx, &a_quota_disable, &quota_sent_disable);
                             responder.respond(v2::DisableProviderResponse::new())
                         }
@@ -949,10 +965,10 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                             cx: ConnectionTo<Client>| {
                     // The only advertised method is `terminal`, which the client runs itself;
                     // there is nothing left for the agent to do here.
-                    let result = responder.respond(v2::LoginAuthResponse::new());
-                    send_auth_status_update(&cx, &a_auth_login);
+                    send_auth_status_update(&cx, Arc::clone(&a_auth_login), &auth_sent_login)
+                        .await;
                     send_quota_update(&cx, &a_quota_login, &quota_sent_login);
-                    result
+                    responder.respond(v2::LoginAuthResponse::new())
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -962,10 +978,10 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                             cx: ConnectionTo<Client>| {
                     // Credentials live in `models.json`, which only `providers/disable` and the
                     // setup flow change; logout has nothing of its own to revoke here.
-                    let result = responder.respond(v2::LogoutAuthResponse::new());
-                    send_auth_status_update(&cx, &a_auth_logout);
+                    send_auth_status_update(&cx, Arc::clone(&a_auth_logout), &auth_sent_logout)
+                        .await;
                     send_quota_update(&cx, &a_quota_logout, &quota_sent_logout);
-                    result
+                    responder.respond(v2::LogoutAuthResponse::new())
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -973,11 +989,16 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                 async move |_req: v2::AuthStatusRequest,
                             responder: Responder<v2::AuthStatusResponse>,
                             _cx: ConnectionTo<Client>| {
+                    let (state, accounts) =
+                        super::coding_agent::auth_snapshot(Arc::clone(&a_auth)).await;
+                    let state = convert::auth_state_from_v1(state);
+                    let accounts = auth_accounts_v2_from(accounts);
+                    *auth_sent_status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some((state.clone(), accounts.clone()));
                     responder.respond(
-                        v2::AuthStatusResponse::new(convert::auth_state_from_v1(
-                            a_auth.auth_state(),
-                        ))
-                        .accounts(auth_accounts_v2(&a_auth)),
+                        v2::AuthStatusResponse::new(state).accounts(accounts),
                     )
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -1140,7 +1161,12 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                     )
                     .await;
                     if mutated && result.is_ok() {
-                        send_auth_status_update(&cx, &a_providers_ext);
+                        send_auth_status_update(
+                            &cx,
+                            Arc::clone(&a_providers_ext),
+                            &auth_sent_ext,
+                        )
+                        .await;
                         send_quota_update(&cx, &a_quota_ext, &quota_sent_ext);
                     }
                     result
@@ -1150,9 +1176,10 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
     )
 }
 
-fn auth_accounts_v2(agent: &AcpCodingAgent) -> Vec<v2::AuthAccount> {
-    agent
-        .auth_accounts()
+fn auth_accounts_v2_from(
+    accounts: Vec<super::coding_agent::AuthAccountInfo>,
+) -> Vec<v2::AuthAccount> {
+    accounts
         .into_iter()
         .map(|account| {
             let mut out = v2::AuthAccount::new(account.label);
@@ -1167,10 +1194,25 @@ fn auth_accounts_v2(agent: &AcpCodingAgent) -> Vec<v2::AuthAccount> {
         .collect()
 }
 
-fn send_auth_status_update(cx: &ConnectionTo<Client>, agent: &AcpCodingAgent) {
+async fn send_auth_status_update(
+    cx: &ConnectionTo<Client>,
+    agent: Arc<AcpCodingAgent>,
+    sent: &Arc<Mutex<Option<(v2::AuthState, Vec<v2::AuthAccount>)>>>,
+) {
+    let (state, accounts) = super::coding_agent::auth_snapshot(agent).await;
+    let snapshot = (
+        convert::auth_state_from_v1(state),
+        auth_accounts_v2_from(accounts),
+    );
+    let mut last = sent
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if last.as_ref() == Some(&snapshot) {
+        return;
+    }
+    *last = Some(snapshot.clone());
     let _ = cx.send_notification(
-        v2::AuthStatusUpdateNotification::new(convert::auth_state_from_v1(agent.auth_state()))
-            .accounts(auth_accounts_v2(agent)),
+        v2::AuthStatusUpdateNotification::new(snapshot.0).accounts(snapshot.1),
     );
 }
 
@@ -1188,6 +1230,9 @@ fn send_quota_update(
     let mut last = sent
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if last.is_none() && pools.is_empty() {
+        return;
+    }
     if last.as_ref() == Some(&pools) {
         return;
     }

@@ -542,6 +542,20 @@ impl ModelConfig {
         keys
     }
 
+    /// Read-only variant for probes: never creates or writes the config file.
+    pub fn load_with_env_readonly() -> Self {
+        let mut config = match Self::default_path() {
+            Some(path) if path.exists() => Self::try_load(&path).unwrap_or_else(Self::default),
+            _ => Self::default(),
+        };
+        let catalog = ModelCatalog::global();
+        catalog.ensure_loaded();
+        let providers = setup::catalog_providers(&catalog.snapshot());
+        let detected = setup::detect_env(&providers, |name| std::env::var(name).ok());
+        config.enable_detected_providers(&detected);
+        config
+    }
+
     /// 加载配置，并用已导出的 provider 密钥补齐配置（“0 配置”使用）。
     ///
     /// 只补配置里还没有的 provider（用户手写的 base_url / 模型列表优先），且不写盘：

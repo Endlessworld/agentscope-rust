@@ -149,6 +149,9 @@ pub struct ThreadStateView {
     pub status: Lifecycle,
     /// Committed native journal entries; independent of the turn revision.
     pub journal_position: u64,
+    /// Journal branch the thread's current timeline lives on.
+    #[serde(default)]
+    pub journal_branch: String,
     /// Monotonic fencing counter of this thread.
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

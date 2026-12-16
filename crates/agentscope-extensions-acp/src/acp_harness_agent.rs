@@ -947,14 +947,14 @@ fn serve_agent() -> AcpCodingAgent {
         // `auth/status` 报告真实状态：有真实凭据（含环境变量）为 authenticated，
         // 一处凭据也没有时才是 unauthenticated（客户端据此提示 `--setup`）。
         .auth_probe(|| {
-            if ModelConfig::load_or_create_with_env().has_credential() {
+            if ModelConfig::load_with_env_readonly().has_credential() {
                 AuthState::Authenticated
             } else {
                 AuthState::Unauthenticated
             }
         })
         .auth_accounts_probe(|| {
-            let config = ModelConfig::load_or_create_with_env();
+            let config = ModelConfig::load_with_env_readonly();
             config
                 .sorted_keys()
                 .into_iter()

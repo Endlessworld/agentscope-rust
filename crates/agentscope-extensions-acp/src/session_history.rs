@@ -21,6 +21,10 @@ pub(crate) struct TurnRecord {
     pub(crate) started_at_ms: i64,
     pub(crate) updated_at_ms: i64,
     pub(crate) stop_reason: Option<String>,
+    /// Transcript length once this turn settled, so a rewind can drop turns past the cut.
+    /// Missing on records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message_end: Option<usize>,
 }
 
 impl TurnRecord {
@@ -69,7 +73,7 @@ impl SessionHistory {
         file.write_all(&buffer).map_err(|error| error.to_string())
     }
 
-    /// Truncates the transcript to the first \`keep\` messages, replacing the file atomically.
+    /// Truncates the transcript to the first `keep` messages, replacing the file atomically.
     ///
     /// Returns the number of messages kept. Appending after a truncation continues from there.
     pub(crate) fn truncate_messages(&self, keep: usize) -> std::result::Result<usize, String> {
@@ -126,6 +130,37 @@ impl SessionHistory {
         serde_json::from_str(&text).map_err(|error| error.to_string())
     }
 
+    /// Drops turns that ended past `keep_messages`, then writes the remaining list.
+    pub(crate) fn truncate_turns(
+        &self,
+        keep_messages: usize,
+        total_messages: usize,
+    ) -> std::result::Result<(), String> {
+        let turns = self.turns()?;
+        let kept: Vec<TurnRecord> = turns
+            .into_iter()
+            .filter(|turn| match turn.message_end {
+                Some(end) => end <= keep_messages,
+                // Legacy/running records carry no boundary: keep them only when the cut keeps
+                // the whole transcript, otherwise they belong to history being discarded.
+                None => keep_messages >= total_messages,
+            })
+            .collect();
+        self.write_turns(&kept)
+    }
+
+    /// Replaces the whole turn list atomically.
+    pub(crate) fn replace_turns(&self, turns: &[TurnRecord]) -> std::result::Result<(), String> {
+        self.write_turns(turns)
+    }
+
+    fn write_turns(&self, turns: &[TurnRecord]) -> std::result::Result<(), String> {
+        let text = serde_json::to_string_pretty(turns).map_err(|error| error.to_string())?;
+        let staging = self.turns_path().with_extension("json.staging");
+        fs::write(&staging, text).map_err(|error| error.to_string())?;
+        fs::rename(&staging, self.turns_path()).map_err(|error| error.to_string())
+    }
+
     /// Inserts or replaces the record of one turn.
     ///
     /// The file is replaced whole (write a sibling, then rename) so a crash leaves either the
@@ -139,10 +174,7 @@ impl SessionHistory {
             Some(existing) => *existing = record,
             None => turns.push(record),
         }
-        let text = serde_json::to_string_pretty(&turns).map_err(|error| error.to_string())?;
-        let staging = self.turns_path().with_extension("json.staging");
-        fs::write(&staging, text).map_err(|error| error.to_string())?;
-        fs::rename(&staging, self.turns_path()).map_err(|error| error.to_string())
+        self.write_turns(&turns)
     }
 }
 
@@ -171,6 +203,7 @@ mod tests {
             started_at_ms: at,
             updated_at_ms: at,
             stop_reason: None,
+            message_end: None,
         }
     }
 
@@ -244,6 +277,34 @@ mod tests {
         let after = history.messages().expect("read");
         assert_eq!(after.len(), 2);
         assert_eq!(history.truncate_messages(99).expect("truncate"), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn truncating_turns_drops_records_past_the_cut_and_keeps_legacy_only_on_full_cut() {
+        let root = scratch("truncate-turns");
+        let history = SessionHistory::open(&root, "session-1").expect("open");
+        let mut first = record("t1", "completed", 1);
+        first.message_end = Some(2);
+        let mut second = record("t2", "completed", 2);
+        second.message_end = Some(5);
+        history.record_turn(first).expect("record");
+        history.record_turn(second).expect("record");
+        history
+            .record_turn(record("legacy", "completed", 3))
+            .expect("record");
+        history.truncate_turns(2, 5).expect("truncate");
+        let kept = history.turns().expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].turn_id, "t1");
+        history.truncate_turns(5, 5).expect("truncate");
+        let all = history.turns().expect("read");
+        assert_eq!(all.len(), 1, "legacy turns stay only while history is intact");
+        let replacement = record("t3", "completed", 4);
+        history.replace_turns(std::slice::from_ref(&replacement)).expect("replace");
+        let replaced = history.turns().expect("read");
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].turn_id, "t3");
         let _ = fs::remove_dir_all(root);
     }
 

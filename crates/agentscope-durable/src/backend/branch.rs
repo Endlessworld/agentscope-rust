@@ -246,6 +246,73 @@ pub(super) fn rewind(
         }
         thread.settled = ids.len() as u64;
         let now = txn.now();
+        // Rewinding removes history that started background work: cancel unfinished turns of
+        // child threads delegated from this thread (and nested descendants) as well.
+        let mut all_threads: Vec<ThreadData> = Vec::new();
+        scan_keys(txn, &thread_prefix(), None, |txn, part| {
+            if let Some(data) = load_json::<ThreadData>(txn, part)? {
+                all_threads.push(data);
+            }
+            Ok(true)
+        })?;
+        let mut cancelled_threads = vec![thread_key.thread_id.clone()];
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            for data in &all_threads {
+                let child_id = &data.definition.key.thread_id;
+                if cancelled_threads.iter().any(|known| known == child_id) {
+                    continue;
+                }
+                let mut belongs = false;
+                for turn_id in queue_ids(txn, child_id)? {
+                    let Some(turn) = load_turn(txn, &turn_id)? else {
+                        continue;
+                    };
+                    let Some(parent) = &turn.parent else {
+                        continue;
+                    };
+                    if parent.thread.session == thread_key.session
+                        && cancelled_threads
+                            .iter()
+                            .any(|known| known == &parent.thread.thread_id)
+                    {
+                        belongs = true;
+                        break;
+                    }
+                }
+                if belongs {
+                    cancelled_threads.push(child_id.clone());
+                    expanded = true;
+                }
+            }
+        }
+        for child_id in cancelled_threads.iter().skip(1) {
+            let Some(mut child) = load_thread(txn, child_id)? else {
+                continue;
+            };
+            let child_ids = queue_ids(txn, child_id)?;
+            for turn_id in &child_ids {
+                let Some(mut turn) = load_turn(txn, turn_id)? else {
+                    continue;
+                };
+                if turn.status.terminal() {
+                    continue;
+                }
+                turn.status = TurnStatus::Cancelled;
+                turn.cancel = true;
+                turn.owner = None;
+                turn.expires_at = 0;
+                turn.pause_requested = false;
+                turn.waiting = None;
+                turn.next_attempt_at = 0;
+                turn.revision += 1;
+                save_turn(txn, &turn)?;
+            }
+            child.settled = child_ids.len() as u64;
+            schedule_thread(txn, &child, None, now)?;
+            save_thread(txn, &child)?;
+        }
         schedule_thread(txn, &thread, None, now)?;
         append_event(
             txn,

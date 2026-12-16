@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use agent_client_protocol::v1::schema::{
     AgentAuthCapabilities, AgentCapabilities, ArchiveSessionRequest, ArchiveSessionResponse,
     AuthMethod, AuthMethodTerminal, AuthState, AuthStatusCapabilities, AuthStatusRequest,
+    AuthStatusUpdateNotification,
     AuthStatusResponse, CancelNotification, CloseSessionRequest, CloseSessionResponse,
     ContentBlock, DeleteSessionRequest, DeleteSessionResponse, DisableProviderRequest,
     DisableProviderResponse, ForkSessionRequest, ForkSessionResponse, Implementation,
@@ -292,6 +293,55 @@ pub struct AuthAccountInfo {
     pub active: Option<bool>,
 }
 
+/// Reads the auth state and accounts off the async runtime: the probe touches the config file
+/// and model catalog, which must not block the protocol handler thread.
+pub(crate) async fn auth_snapshot(
+    agent: Arc<AcpCodingAgent>,
+) -> (AuthState, Vec<AuthAccountInfo>) {
+    tokio::task::spawn_blocking(move || (agent.auth_state(), agent.auth_accounts()))
+        .await
+        .unwrap_or((AuthState::NotRequired, Vec::new()))
+}
+
+pub(crate) fn auth_accounts_to_v1(
+    accounts: Vec<AuthAccountInfo>,
+) -> Vec<agent_client_protocol::v1::schema::AuthAccount> {
+    accounts
+        .into_iter()
+        .map(|account| {
+            let mut out = agent_client_protocol::v1::schema::AuthAccount::new(account.label);
+            if let Some(description) = account.description {
+                out = out.description(description);
+            }
+            if let Some(active) = account.active {
+                out = out.active(active);
+            }
+            out
+        })
+        .collect()
+}
+
+/// `auth/status_update` only when the snapshot changed since the last one sent on this connection.
+async fn auth_update_if_changed(
+    agent: Arc<AcpCodingAgent>,
+    sent: &Arc<Mutex<Option<(AuthState, Vec<AuthAccountInfo>)>>>,
+) -> Option<AuthStatusUpdateNotification> {
+    if !agent.client_support.is_initialized() {
+        return None;
+    }
+    let snapshot = auth_snapshot(agent).await;
+    let mut last = sent
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if last.as_ref() == Some(&snapshot) {
+        return None;
+    }
+    *last = Some(snapshot.clone());
+    Some(
+        AuthStatusUpdateNotification::new(snapshot.0).accounts(auth_accounts_to_v1(snapshot.1)),
+    )
+}
+
 /// Builds the `-32003` error with the optional pool/meter/reset data the schema defines.
 pub fn quota_exceeded_error(
     pool_id: Option<&str>,
@@ -328,6 +378,11 @@ fn quota_update_if_changed(
     let mut last = sent
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // No snapshot yet and nothing to publish: do not push an empty update before the client
+    // ever asked for quota/status.
+    if last.is_none() && pools.is_empty() {
+        return None;
+    }
     if last.as_ref() == Some(&pools) {
         return None;
     }
@@ -540,19 +595,7 @@ impl AcpCodingAgent {
 
     /// v1 auth/status and auth/status_update accounts.
     pub fn auth_accounts_v1(&self) -> Vec<agent_client_protocol::v1::schema::AuthAccount> {
-        self.auth_accounts()
-            .into_iter()
-            .map(|account| {
-                let mut out = agent_client_protocol::v1::schema::AuthAccount::new(account.label);
-                if let Some(description) = account.description {
-                    out = out.description(description);
-                }
-                if let Some(active) = account.active {
-                    out = out.active(active);
-                }
-                out
-            })
-            .collect()
+        auth_accounts_to_v1(self.auth_accounts())
     }
 
     /// Overrides the quota snapshot reported by `quota/status`.
@@ -1397,6 +1440,12 @@ impl AcpCodingAgent {
         let quota_sent_set = Arc::clone(&quota_sent);
         let quota_sent_disable = Arc::clone(&quota_sent);
         let quota_sent_ext = Arc::clone(&quota_sent);
+        let auth_sent: Arc<Mutex<Option<(AuthState, Vec<AuthAccountInfo>)>>> =
+            Arc::new(Mutex::new(None));
+        let auth_sent_status = Arc::clone(&auth_sent);
+        let auth_sent_set = Arc::clone(&auth_sent);
+        let auth_sent_disable = Arc::clone(&auth_sent);
+        let auth_sent_ext = Arc::clone(&auth_sent);
         let handlers = DynConnectTo::new(
             Agent
             .v1()
@@ -2008,33 +2057,29 @@ impl AcpCodingAgent {
                             agent_client_protocol::Error::invalid_params().data(error),
                         );
                     }
-                    // Rewind cancels any in-flight prompt first and waits until it stops writing.
-                    if !source
-                        .cancel_and_wait(std::time::Duration::from_secs(15))
-                        .await
-                    {
-                        return responder.respond_with_error(
-                            agent_client_protocol::Error::invalid_params()
-                                .data("session is still stopping"),
-                        );
-                    }
-                    let _ = source.cancel_queued().await;
-                    source.cancel_subagents();
                     let request_id = format!("rewind-{}", uuid::Uuid::new_v4());
                     if let Err(error) = source.rewind_to_cursor(&cursor, &request_id).await {
-                        return responder.respond_with_error(
-                            agent_client_protocol::Error::invalid_params().data(error),
-                        );
+                        let error = match error {
+                            crate::turn_driver::DriverError::InvalidCursor(message) => {
+                                agent_client_protocol::Error::invalid_params().data(message)
+                            }
+                            other => agent_client_protocol::Error::internal_error()
+                                .data(other.to_string()),
+                        };
+                        return responder.respond_with_error(error);
                     }
-                    let notification = agent_client_protocol::v1::schema::SessionNotification::new(
-                        req.session_id.clone(),
-                        agent_client_protocol::v1::schema::SessionUpdate::SessionRewound(
-                            agent_client_protocol::v1::schema::SessionRewound::new(
-                                req.cursor_id.clone(),
-                            ),
-                        ),
-                    );
-                    cx.send_notification(notification)?;
+                    if source.supports_session_rewind() {
+                        let notification =
+                            agent_client_protocol::v1::schema::SessionNotification::new(
+                                req.session_id.clone(),
+                                agent_client_protocol::v1::schema::SessionUpdate::SessionRewound(
+                                    agent_client_protocol::v1::schema::SessionRewound::new(
+                                        req.cursor_id.clone(),
+                                    ),
+                                ),
+                            );
+                        cx.send_notification(notification)?;
+                    }
                     responder.respond(
                         agent_client_protocol::v1::schema::RewindSessionResponse::new(),
                     )?;
@@ -2116,9 +2161,14 @@ impl AcpCodingAgent {
                     // The protocol forbids using `auth/status` to *demand* authentication, so
                     // this only reports what the host says: credentials present -> `authenticated`,
                     // none at all -> `unauthenticated` (the client may then offer `--setup`).
+                    let snapshot = auth_snapshot(Arc::clone(&a_auth)).await;
+                    *auth_sent_status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(snapshot.clone());
                     responder.respond(
-                        AuthStatusResponse::new(a_auth.auth_state())
-                            .accounts(a_auth.auth_accounts_v1()),
+                        AuthStatusResponse::new(snapshot.0)
+                            .accounts(auth_accounts_to_v1(snapshot.1)),
                     )
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -2145,12 +2195,14 @@ impl AcpCodingAgent {
                     let id = req.provider_id.to_string();
                     match crate::providers_admin::apply_set(&a_providers_set, req).await {
                         Ok(()) => {
-                            let _ = cx.send_notification(
-                                agent_client_protocol::v1::schema::AuthStatusUpdateNotification::new(
-                                    a_providers_set.auth_state(),
-                                )
-                                .accounts(a_providers_set.auth_accounts_v1()),
-                            );
+                            if let Some(update) = auth_update_if_changed(
+                                Arc::clone(&a_providers_set),
+                                &auth_sent_set,
+                            )
+                            .await
+                            {
+                                let _ = cx.send_notification(update);
+                            }
                             if let Some(update) =
                                 quota_update_if_changed(&a_quota_set, &quota_sent_set)
                             {
@@ -2178,12 +2230,14 @@ impl AcpCodingAgent {
                     let id = req.provider_id.to_string();
                     match crate::providers_admin::apply_disable(&a_providers_disable, &id).await {
                         Ok(()) => {
-                            let _ = cx.send_notification(
-                                agent_client_protocol::v1::schema::AuthStatusUpdateNotification::new(
-                                    a_providers_disable.auth_state(),
-                                )
-                                .accounts(a_providers_disable.auth_accounts_v1()),
-                            );
+                            if let Some(update) = auth_update_if_changed(
+                                Arc::clone(&a_providers_disable),
+                                &auth_sent_disable,
+                            )
+                            .await
+                            {
+                                let _ = cx.send_notification(update);
+                            }
                             if let Some(update) =
                                 quota_update_if_changed(&a_quota_disable, &quota_sent_disable)
                             {
@@ -2217,12 +2271,14 @@ impl AcpCodingAgent {
                     let result =
                         handle_providers_ext(a_providers_ext.clone(), req, responder).await;
                     if mutated && result.is_ok() {
-                        let _ = cx.send_notification(
-                            agent_client_protocol::v1::schema::AuthStatusUpdateNotification::new(
-                                a_providers_ext.auth_state(),
-                            )
-                            .accounts(a_providers_ext.auth_accounts_v1()),
-                        );
+                        if let Some(update) = auth_update_if_changed(
+                            Arc::clone(&a_providers_ext),
+                            &auth_sent_ext,
+                        )
+                        .await
+                        {
+                            let _ = cx.send_notification(update);
+                        }
                         if let Some(update) =
                             quota_update_if_changed(&a_quota_ext, &quota_sent_ext)
                         {

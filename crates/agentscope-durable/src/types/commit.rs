@@ -453,6 +453,15 @@ pub struct CheckpointCandidate {
     pub metadata: CheckpointMetadata,
     pub settled: bool,
     pub eligibility: CheckpointEligibility,
+    /// History position this candidate was recorded at.
+    #[serde(default)]
+    pub position: u64,
+    /// Journal position covered by the checkpoint.
+    #[serde(default)]
+    pub journal_position: u64,
+    /// Journal branch the checkpoint belongs to.
+    #[serde(default)]
+    pub branch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -462,6 +471,9 @@ pub struct CheckpointView {
     pub metadata: CheckpointMetadata,
     pub checkpoint: Value,
     pub journal_position: u64,
+    /// Journal branch this checkpoint belongs to.
+    #[serde(default)]
+    pub branch: String,
     /// History position this checkpoint was recorded at (the key suffix).
     #[serde(default)]
     pub position: u64,

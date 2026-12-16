@@ -149,6 +149,8 @@ pub struct Guarantees {
 pub enum DriverError {
     /// The driver has no runtime for this session yet.
     Unavailable(String),
+    /// The client supplied a cursor that is unknown, expired or no longer usable.
+    InvalidCursor(String),
     /// The turn failed for a reason the client should see.
     Failed(String),
 }
@@ -156,7 +158,9 @@ pub enum DriverError {
 impl fmt::Display for DriverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(message) | Self::Failed(message) => f.write_str(message),
+            Self::Unavailable(message) | Self::InvalidCursor(message) | Self::Failed(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -184,8 +188,17 @@ pub trait TurnDriver: Send + Sync {
     /// Marks a turn a dead process left unfinished as interrupted and settles its tool calls.
     async fn resume(&self) -> Result<ResumeOutcome, DriverError>;
 
+    /// Checks that a cut can be rewound to without changing any state.
+    async fn validate_rewind(&self, _cut: crate::cursors::ForkCut) -> Result<(), DriverError> {
+        Ok(())
+    }
+
     /// Truncates persisted history to the cut and resets any in-memory conversation state.
-    async fn rewind(&self, _cut: crate::cursors::ForkCut) -> Result<(), DriverError> {
+    async fn rewind(
+        &self,
+        _cut: crate::cursors::ForkCut,
+        _request_id: &str,
+    ) -> Result<(), DriverError> {
         Err(DriverError::Unavailable(
             "this driver cannot rewind a session".to_string(),
         ))

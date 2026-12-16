@@ -9,10 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(feature = "durable")]
-use crate::turn_driver::{
-    DriverError, Guarantees, ReplayItem, ResumeOutcome, TurnOutcome, TurnView,
-};
-use crate::turn_driver::{DriverInput, EventSink, PromptCaps, TurnDriver};
+use crate::turn_driver::{Guarantees, ReplayItem, ResumeOutcome, TurnOutcome, TurnView};
+use crate::turn_driver::{DriverError, DriverInput, EventSink, PromptCaps, TurnDriver};
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, CreateElicitationResponse, MessageId, PermissionOption,
     PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
@@ -1508,7 +1506,8 @@ impl DurableDriver {
         let thread = self.durable_thread()?;
         match backend.thread_state(&thread).await {
             Ok(state) => Ok(Some(state.journal_position)),
-            Err(_) => Ok(None),
+            Err(error) if error.code() == agentscope_durable::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -2536,14 +2535,57 @@ impl TurnDriver for DurableDriver {
         ))
     }
 
-    async fn rewind(
+    async fn validate_rewind(
         &self,
         cut: crate::cursors::ForkCut,
     ) -> std::result::Result<(), DriverError> {
-        let request_id = format!("rewind-{}", uuid::Uuid::new_v4());
-        self.rewind_at(&request_id, cut.journal_seq)
+        let limit = cut.journal_seq.ok_or_else(|| {
+            DriverError::InvalidCursor("durable rewind requires a journal position".to_string())
+        })?;
+        let backend = self.durable_backend().map_err(DriverError::Failed)?;
+        let source_thread = self.durable_thread().map_err(DriverError::Failed)?;
+        let state = backend.thread_state(&source_thread).await.map_err(|error| {
+            if error.code() == agentscope_durable::ErrorCode::NotFound {
+                DriverError::InvalidCursor(error.to_string())
+            } else {
+                DriverError::Failed(error.to_string())
+            }
+        })?;
+        if limit > state.journal_position {
+            return Err(DriverError::InvalidCursor(
+                "session cursor is ahead of the committed history".to_string(),
+            ));
+        }
+        let runtime = DurableRuntime::new(Arc::clone(&backend), control_id("acp-rewind-check"));
+        runtime
+            .validate_rewind_target(&source_thread, limit)
             .await
-            .map_err(DriverError::Failed)
+            .map_err(|error| {
+                if error.code() == agentscope_durable::ErrorCode::NotFound {
+                    DriverError::InvalidCursor(error.to_string())
+                } else {
+                    DriverError::Failed(error.to_string())
+                }
+            })
+    }
+
+    async fn rewind(
+        &self,
+        cut: crate::cursors::ForkCut,
+        request_id: &str,
+    ) -> std::result::Result<(), DriverError> {
+        self.rewind_at(request_id, cut.journal_seq)
+            .await
+            .map_err(|error| {
+                if error.starts_with("NOT_FOUND")
+                    || error.contains("requires a journal position")
+                    || error.contains("ahead of the thread journal")
+                {
+                    DriverError::InvalidCursor(error)
+                } else {
+                    DriverError::Failed(error)
+                }
+            })
     }
 
     fn guarantees(&self) -> Guarantees {
@@ -2725,16 +2767,22 @@ fn copy_native_history(
     }
     let to = base.join(target);
     if let Some(limit) = max_messages {
-        let messages = crate::session_history::SessionHistory::open(root, source)?.messages()?;
+        let source_history = crate::session_history::SessionHistory::open(root, source)?;
+        let messages = source_history.messages()?;
+        let total_messages = messages.len();
         let history = crate::session_history::SessionHistory::open(root, target)?;
         for message in messages.into_iter().take(limit) {
             history.append_message(&message)?;
         }
-        let turns = from.join("turns.json");
-        if turns.is_file() {
-            std::fs::copy(&turns, to.join("turns.json"))
-                .map_err(|error| format!("could not copy {}: {error}", turns.display()))?;
-        }
+        let turns: Vec<_> = source_history
+            .turns()?
+            .into_iter()
+            .filter(|turn| match turn.message_end {
+                Some(end) => end <= limit,
+                None => limit >= total_messages,
+            })
+            .collect();
+        history.replace_turns(&turns)?;
         return Ok(());
     }
     std::fs::create_dir_all(&to)
@@ -3306,10 +3354,19 @@ impl AcpAgentSession {
     ) -> std::result::Result<(), String> {
         #[cfg(feature = "durable")]
         if let Some(durable) = &self.durable {
+            let journal_seq = match cut.as_ref() {
+                Some(cut) => Some(
+                    cut.journal_seq
+                        .ok_or_else(|| "durable fork requires a journal position".to_string())?,
+                ),
+                None => None,
+            };
             return durable
-                .fork_into_at(target, request_id, cut.and_then(|c| c.journal_seq))
+                .fork_into_at(target, request_id, journal_seq)
                 .await;
         }
+        #[cfg(not(feature = "durable"))]
+        let _ = request_id;
         copy_native_history(
             &self.cwd.join(".agentscope"),
             &self.session_id.to_string(),
@@ -3354,23 +3411,43 @@ impl AcpAgentSession {
         store.rewind_cut(id)
     }
 
+    /// Whether this session advertised rewind support to the client.
+    pub(crate) fn supports_session_rewind(&self) -> bool {
+        self.support.supports_session_rewind()
+    }
+
     /// Rewinds persisted history to the cursor and invalidates that cursor and all later ones.
     pub(crate) async fn rewind_to_cursor(
         &self,
         cursor_id: &str,
-        _request_id: &str,
-    ) -> std::result::Result<(), String> {
+        request_id: &str,
+    ) -> std::result::Result<(), DriverError> {
         let cut = {
             let store = self
                 .cursors
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.rewind_cut(cursor_id)?
+            store.rewind_cut(cursor_id).map_err(DriverError::InvalidCursor)?
         };
-        self.driver
-            .rewind(cut)
-            .await
-            .map_err(|error| error.to_string())?;
+        // Check the target before any destructive work: a stale or unsupported cursor must not
+        // cancel a running prompt, queued turns or subagents on its way to failing.
+        self.driver.validate_rewind(cut).await?;
+        // Stop the foreground prompt first, then take the admission lock so no new prompt can
+        // interleave between the cancel and the truncation.
+        if !self.cancel_and_wait(std::time::Duration::from_secs(15)).await {
+            return Err(DriverError::Failed("session is still stopping".to_string()));
+        }
+        let _guard = Arc::clone(&self.turn.prompt_lock).lock_owned().await;
+        let _ = self.cancel_queued().await;
+        self.cancel_subagents();
+        let cut = {
+            let store = self
+                .cursors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.rewind_cut(cursor_id).map_err(DriverError::InvalidCursor)?
+        };
+        self.driver.rewind(cut, request_id).await?;
         {
             let mut store = self
                 .cursors
@@ -3380,7 +3457,7 @@ impl AcpAgentSession {
         }
         self.last_input_tokens
             .store(0, std::sync::atomic::Ordering::SeqCst);
-        self.cancel_subagents();
+        let _ = request_id;
         Ok(())
     }
 
@@ -5174,12 +5251,14 @@ impl AcpAgentSession {
             for card in self.replay_subagent_cards().await {
                 emit(card);
             }
-            if let Some(anchor) = last_anchor {
-                let cut = crate::cursors::ForkCut {
-                    history_messages: message_count,
-                    journal_seq,
-                };
-                emit(self.cursor_notification(anchor, cut));
+            if self.support.supports_session_cursors() {
+                if let Some(anchor) = last_anchor {
+                    let cut = crate::cursors::ForkCut {
+                        history_messages: message_count,
+                        journal_seq,
+                    };
+                    emit(self.cursor_notification(anchor, cut));
+                }
             }
         }
     }
@@ -5207,12 +5286,14 @@ impl AcpAgentSession {
         for card in self.replay_subagent_cards().await {
             emit(card);
         }
-        if let Some(anchor) = last_anchor {
-            let cut = crate::cursors::ForkCut {
-                history_messages: message_count,
-                journal_seq: None,
-            };
-            emit(self.cursor_notification(anchor, cut));
+        if self.support.supports_session_cursors() {
+            if let Some(anchor) = last_anchor {
+                let cut = crate::cursors::ForkCut {
+                    history_messages: message_count,
+                    journal_seq: None,
+                };
+                emit(self.cursor_notification(anchor, cut));
+            }
         }
     }
 
@@ -5237,6 +5318,7 @@ impl AcpAgentSession {
         // hold the whole replay twice (once as the transcript, once as a vector of chunks).
         let mut count = 0usize;
         let mut last_anchor: Option<agent_client_protocol::v1::schema::CursorAnchor> = None;
+        let mut anchor_count = 0usize;
         for message in messages {
             count += 1;
             // One message id per historical message: clients group chunks by it exactly as
@@ -5291,12 +5373,13 @@ impl AcpAgentSession {
                 if let Some(update) = update {
                     if let Some(anchor) = crate::cursors::anchor_of_update(&update) {
                         last_anchor = Some(anchor);
+                        anchor_count = count;
                     }
                     emit(SessionNotification::new(self.session_id.clone(), update));
                 }
             }
         }
-        (last_anchor, count)
+        (last_anchor, anchor_count.max(1).min(count))
     }
 
     /// Replays the subagent cards of a loaded session.

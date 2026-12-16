@@ -314,7 +314,11 @@ impl DurableRuntime {
             self.backend.create_thread(spec.clone()).await?;
         }
         let checkpoint = if let Some(limit) = cut {
-            match self.checkpoint_at_or_before(source_thread, limit).await? {
+            match self
+                .checkpoint_at_or_before(source_thread, limit)
+                .await?
+                .filter(|view| view.journal_position == limit)
+            {
                 Some(view) => view,
                 None => {
                     return Err(DurableError::invalid(
@@ -383,6 +387,33 @@ impl DurableRuntime {
         Ok(())
     }
 
+    /// Checks that a cursor position can be rewound to without changing state.
+    pub async fn validate_rewind_target(
+        &self,
+        thread: &ThreadKey,
+        journal_position: u64,
+    ) -> Result<()> {
+        let state = self.backend.thread_state(thread).await?;
+        if journal_position > state.journal_position {
+            return Err(DurableError::invalid(
+                "Cursor is ahead of the thread journal",
+            ));
+        }
+        // Require a checkpoint at the exact cursor position: an older checkpoint would silently
+        // truncate journal facts the cursor still covers.
+        if self
+            .checkpoint_at_or_before(thread, journal_position)
+            .await?
+            .filter(|view| view.journal_position == journal_position)
+            .is_none()
+        {
+            return Err(DurableError::not_found(
+                "No checkpoint covers the requested cursor",
+            ));
+        }
+        Ok(())
+    }
+
     /// Rewinds a thread to the newest settled checkpoint at or before the cursor position.
     ///
     /// The backend truncates the journal and checkpoint history in place; callers must drop any
@@ -397,6 +428,7 @@ impl DurableRuntime {
         let checkpoint = self
             .checkpoint_at_or_before(thread, journal_position)
             .await?
+            .filter(|view| view.journal_position == journal_position)
             .ok_or_else(|| {
                 DurableError::invalid("No checkpoint covers the requested cursor")
             })?;
@@ -416,7 +448,46 @@ impl DurableRuntime {
         thread: &ThreadKey,
         limit: u64,
     ) -> Result<Option<CheckpointView>> {
-        let definition = self.backend.thread(thread).await?.definition;
+        let state = self.backend.thread_state(thread).await?;
+        let definition = state.definition;
+        let branch = state.journal_branch;
+        let mut after = 0u64;
+        let mut best: Option<(u64, u64)> = None;
+        let mut metadata_only = true;
+        loop {
+            match self.backend.checkpoint_history(thread, after, 100).await {
+                Ok(page) if page.is_empty() => break,
+                Ok(page) => {
+                    let mut next = after;
+                    for candidate in page {
+                        next = next.max(candidate.position);
+                        if candidate.settled
+                            && candidate.branch == branch
+                            && candidate.metadata.matches(&definition)
+                            && candidate.journal_position <= limit
+                            && !best.is_some_and(|(_, position)| position >= candidate.journal_position)
+                        {
+                            best = Some((candidate.position, candidate.journal_position));
+                        }
+                    }
+                    if next <= after {
+                        break;
+                    }
+                    after = next;
+                }
+                Err(_) => {
+                    metadata_only = false;
+                    break;
+                }
+            }
+        }
+        if metadata_only {
+            return match best {
+                Some((position, _)) => Ok(Some(self.backend.checkpoint(thread, position).await?)),
+                None => Ok(None),
+            };
+        }
+        // Backends without checkpoint_history fall back to inspecting each checkpoint.
         let mut after = 0u64;
         let mut best: Option<CheckpointView> = None;
         loop {
@@ -429,6 +500,7 @@ impl DurableRuntime {
                 next = next.max(position);
                 let view = self.backend.checkpoint(thread, position).await?;
                 if view.settled
+                    && view.branch == branch
                     && view.metadata.matches(&definition)
                     && view.journal_position <= limit
                     && !best.as_ref().is_some_and(|current| current.journal_position >= view.journal_position)

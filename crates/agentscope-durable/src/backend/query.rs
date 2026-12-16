@@ -26,6 +26,7 @@ pub(super) fn thread_state(store: &dyn RecordStore, thread: &ThreadKey) -> Resul
             definition: data.definition.clone(),
             status: data.status,
             journal_position: data.journal_position,
+            journal_branch: data.journal_branch.clone(),
             epoch: data.epoch,
             owner: current.as_ref().and_then(|turn| turn.owner.clone()),
             lease_until: current.as_ref().map(|turn| turn.expires_at).unwrap_or(0),
@@ -332,6 +333,9 @@ pub(super) fn checkpoint_history(
                 metadata: record.metadata,
                 settled,
                 eligibility,
+                position,
+                journal_position: record.journal_position,
+                branch: record.branch,
             });
         }
         Ok(candidates)
@@ -356,6 +360,7 @@ pub(super) fn checkpoint(
             metadata: record.metadata,
             checkpoint,
             journal_position: record.journal_position,
+            branch: record.branch,
             position,
             settled: record.settled,
         })
