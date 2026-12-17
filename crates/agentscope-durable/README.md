@@ -11,7 +11,7 @@
 
 ```toml
 [dependencies]
-agentscope-durable = "0.3.0"
+agentscope-durable = "0.4.0"
 ```
 
 ## 内容

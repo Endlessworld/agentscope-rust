@@ -420,66 +420,69 @@ jobs:
 
             **ACP / IDE 接入**
 
-            - ACP v2 协议实现（会话 / 终端 / 子代理 / 队列），v1/v2 同进程按 `protocolVersion` 路由；
-              新增 `session/fork`（含系统提示与 MCP 继承）与 `session/load` 的 thinking 块回放。
-            - `initialize` 广告私有扩展特性清单；`providers/set` 透传 `_meta`，模型表与启停状态正常落盘；
-              子代理流式内容保留子会话 `sessionId`。
-            - `execute` 工具：命令进程注册表、客户端取消、按 32KB/50ms 合批的流式输出，支持模型生成的短标题。
-            - 双工作区 roots 声明与扩展 `fs/list`；stdio 传输改用 256KB 管道。
+            - 新增 `session/rewind` 会话回退；支持 quota 通知与按 cursor 分叉会话；`auth/status` 推送账户信息与状态变更通知。
+            - 升级 `agent-client-protocol` 5.9.0（schema 1.25.0），接入转正后的 `session/set_title`、plan operations 等能力。
+            - 模型 / 工具调用耗时与 token 明细上报（usage 通知 `_meta.animus`）；MCP over ACP 请求回传 `sessionId` 与 `toolCallId`。
+            - 子代理崩溃 / 停止后可恢复续跑：`TaskStatus::Interrupted`（非终态）、实例粒度子会话，
+              `session/load` 与 v1/v2 `session/resume` 自动重建并续跑，回放 `_meta.interrupted` 卡片。
+            - 向 OpenIDEA 上报存活子代理（`openidea_background_tasks`），避免主轮结束后进程被空闲释放。
 
             **durable 运行时**
 
-            - 三段式账本、无 broker Hands、job 面四个动作、delegation 目标带 `detached` / `wakeOnCompletion`。
-            - 队列输入控制：`steer` / 排队输入编辑 / 排队转插话 / 取消活动 turn（#4522）；工具输出分页（#4443）。
-            - checkpoint 前缀帧（P-frame）：累计分配 -82%、磁盘 -37%；提交缓存跳过重复 journal 读。
-            - 子代理作业控制面与会话事件推送（#4572 / #4573）；session 级 fork、轮询容忍与可选异步等待。
-            - journal 按宿主/版本隔离，`durable.v1` 契约校验。
+            - 工具 phase / 应用状态 / NativeToolRecovery（B1–B4）：`commit.changes`（`phaseChanges`）、`frame.toolPhases`
+              等 wire schema 增量；工具外部路由与 `HandsToolResolver`（DURABLE-15）。
+            - `durable-http` 补 usage / task-graph、`application_state` / `checkpoint_history` 路由。
+            - 取消 / 唤醒 / 结算 / 关闭 / 计划门禁修复（F-01–F-10）并补齐 TLA+ 模型（7 份规格）。
+            - SQLite 会话路径前缀范围查询；改写消息只记录 `x.rust.message.updated`，避免 durable 误判新工具结果。
 
             **core / harness**
 
-            - 对话内自压缩，压缩判断只认 provider 计数；迭代上限请求一次总结；预算超限压缩后最佳努力发送。
-            - 流式结构化输出；工具声明式元数据与结构化返回；工具错误分类、重复失败守卫、journal 重放索引。
-            - 目录索引 `catalog.v1.idx`；system prompt 两段化保住 prompt cache 前缀。
-            - 学习式上下文窗口（未知窗口 64k 回退）、子代理回合预算按进展续期、未确认完成队列成为唤醒真源。
-            - 团队协调补齐看板/邮箱/计划能力；Windows 预热 pwsh 进程池；工具结果驱逐/剪枝按声明元数据。
-            - transcript 输入去重中间件（#4535）。
+            - `ON_FINAL_ANSWER` 最终答案闸门与认证交付（CORE-48）；`#[tool]` 支持 `async fn`（CORE-14）。
+            - 显式 prompt cache 断点保留与 Anthropic 缓存预算（#4555）；`todo_write` 短回执与尾部任务状态投影（CORE-47）。
+            - `read_file` 支持目录读取（子目录文件数 + 文件行数 / 字符数统计）、结构大纲模式与内容行号；
+              `edit_file` 改为 `files` 按文件分组的批量入参（反序列化兼容旧形态）。
+            - `execute`：background 调用立即转后台，输出截断保留头尾、杀进程组、可注入 shell 前缀（`--shell-prefix`），
+              pwsh 过滤 CLIXML 并保留错误原文。
+            - 上下文压力按本轮模型窗口重算阈值（HARNESS-44）；memory flush / consolidation 体积封顶与水位续读；
+              子代理失败 / 取消按落盘状态结算并安全通知（#4102）。
+            - 已输出部分内容后遇可重试传输错误保留部分回复；补充新模型上下文窗口并合并输出上限继承（MODEL-41/42）。
+            - 上下文 / 任务等状态提醒继续走尾部追加，守住 prompt cache 前缀。
 
             **模型 provider**
 
-            - Gemini thinking 分代际、DashScope 音频块与 qwen4 多模态路由；OpenAI `finish_reason` 容错与带内错误。
-            - 流式工具调用分片按调用合并、缺失 id 时合成稳定备用 id；截断流恢复时补齐中断调用元数据。
+            - OpenAI schema 展平、reasoning 回放隔离、`tool_results` 展开与 DashScope 缓存策略。
+            - OpenAI completion 的 reasoning_tokens 映射进 ChatUsage；更多模型家族上下文窗口纳入学习表。
 
             **扩展**
 
-            - 新增 `agentscope-extensions-script`（rquickjs）并接入 ACP。
-            - sandbox k8s claim TTL 暴露到 spec；judge 支持自定义 endpoint path；agui 消息 name 映射与出站媒体三源；
-              postgresql 前缀 LIKE 转义。
+            - 新增 `agentscope-extensions-a2ui`（A2UI v1.0 协议扩展）；工作区依赖 `jsonschema` 0.30 → 0.66。
+            - sandbox RETAIN 释放策略、失败清理、`bind_mounts` 与后端修复（HARNESS-52/53、SANDBOX-12/30）。
+            - agui 透传完整历史输入并仅在入口去重（PROTO-X13）；chat-completions-web `content` 支持 part 数组与远程图片开关；
+              judge jev 支持图像资产与 bbox 问答；rag 向量库新增 `delete_by_doc_id` 契约。
+            - MySQL / PostgreSQL 保存空列表清空既有条目（MYSQL-27 / PG-22）；agent-protocol 补齐 `TaskStatus::Interrupted` 映射。
 
             ## 主要 Bug 修复
 
-            - 子代理崩溃可诊断（panic hook、Windows 未处理异常过滤器、16MB 栈）并按 turn 串行化，
-              避免进程静默消失与 journal 写者冲突。
-            - 修复 ACP v2 帧总线重复 attach 导致旧转发任务泄漏、前端正文成倍重复。
-            - `turn/output` 纳入 projection 折叠，修复 checkpoint `state digest` 误报。
-            - journal 工具 offload 的延后事实不再冒充会话消息；checkpoint digest 按帧内对话校验。
-            - 工具结果不再因 U+0000 断送会话；`web_fetch` 容忍裸百分号。
-            - 子代理完成提示不再永久写入上下文；子代理/团队/计划状态提醒改为尾部追加，守住 prompt cache 前缀。
-            - 文件枚举按归一化键合并并拒绝穿透 root（#4071）；journal 发现跳过外来 head、投影保留权限。
-            - 模型请求 499 纳入可重试状态；子代理预算与模型声明不再被子代理/父级互相覆盖。
-            - 调度器未注册任务触发失败、await 截止时间不随轮询续期（#4532 #4508）。
-            - 媒体门禁按模型 id 判定，未知模型不再被当成纯文本。
+            - 修复 durable 恢复与快照续读的 checkpoint digest 失配（恢复提交无 `turnId`、全量 checkpoint 后的投影状态）；
+              改写消息只写 `x.rust.message.updated`，不再误判新工具结果；快照回放失败且未回收时从链头重建。
+            - 修复 ACP `session/rewind` 回退游标、quota 通知、认证状态与 durable 检查点审核问题。
+            - 修复子代理停止 / 崩溃后卡片停在 running 或落入 Failed 的问题（转为 `Interrupted` 并可恢复续跑）。
+            - 修复 pwsh 语法错误被静默当成成功、CLIXML 污染 `execute` 输出的问题。
+            - 修复已输出部分内容时遇可重试传输错误导致整轮失败、已输出内容未持久化的问题。
+            - 修复 cancel 优先于 pause/resume、Resume 与 commit 共用唤醒见证等 durable 状态机缺陷（F-01–F-10）。
+            - 修复 `edit_file` 跨文件批量入参与 ACP locations 提取；`read_file` 目录读取失败回退列表。
 
             ## 升级须知
 
-            - crates.io 上全部 crate 同步到 `0.3.0`（含 `agentscope-core` / `agentscope-harness` / durable 与
-              extension 系列）；升级依赖时请整组同步，内部 path 依赖的版本要求已一并更新。
-            - 预编译 ACP 包从旧的 `lite`（仅原生驱动）改为 `sqlite` 构建：默认带 durable 运行时与 SQLite 会话后端，
-              同时包含 ACP v2 与内嵌脚本引擎；不再提供「无 durable」预编译包，需要时用
-              `cargo xtask acp build native|durable --profile release` 自建。
-            - `execute` 工具的 `title` 参数改为必填（仅 UI 元数据，不影响执行）。
-            - 会话格式仍为 v2（与 0.2.0 相同），0.2.0 写入的会话可直接读取。
+            - crates.io 上全部 crate 同步到 `0.4.0`（含新增 `agentscope-extensions-a2ui`）；升级依赖时请整组同步，
+              内部 path 依赖的版本要求已一并更新。
+            - 预编译 ACP 包保持 `embedded` profile + `sqlite` 变体构建（durable 运行时 + SQLite 会话后端 + ACP v2 + 内嵌脚本引擎）。
+            - `edit_file` 的 schema 改为 `files` 按文件分组的批量格式（旧 `operations` / 扁平形态仅在反序列化层兼容）；
+              `read_file` 内容输出带行号并支持结构大纲模式。
+            - `TaskStatus` 新增 `Interrupted`（非终态）；改写消息的 journal 事件为 `x.rust.message.updated`，消费方需容忍新事件。
+            - `agent-client-protocol` 升级到 5.9.0（schema 1.25.0）；会话格式仍为 v2（与 0.3.0 相同），0.3.0 写入的会话可直接读取。
 
-            完整体检对比见下方 **Full Changelog**（`v0.2.0...v0.3.0`）。
+            完整体检对比见下方 **Full Changelog**（`v0.3.0...v0.4.0`）。
 
             下载后解压，包含：
 

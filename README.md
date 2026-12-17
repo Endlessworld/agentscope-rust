@@ -173,17 +173,18 @@ agentscope-rust/
 
 ### 从 crates.io 引入
 
-workspace 已具备发布元数据，当前版本为 `0.3.0`：
+workspace 已具备发布元数据，当前版本为 `0.4.0`：
 
 ```toml
 [dependencies]
-agentscope-core = "0.3.0"
-agentscope-harness = "0.3.0"
+agentscope-core = "0.4.0"
+agentscope-harness = "0.4.0"
 ```
 
 > `0.2.0` 是**硬切换**版本：会话格式升到 v2、`session` → `journal` / `thread` 全量重命名、
 > 删除 `AgentSession` / `SessionAnswer` / `controlplane`。升级前先读 [`docs/rust/release-0.2.0/MIGRATION_0.2.0.md`](docs/rust/release-0.2.0/MIGRATION_0.2.0.md)。
 > `0.3.0` 保持会话格式 v2，升级须知见 [`docs/rust/release-0.3.0/MIGRATION_0.3.0.md`](docs/rust/release-0.3.0/MIGRATION_0.3.0.md)。
+> `0.4.0` 保持会话格式 v2，升级须知见 [`docs/rust/release-0.4.0/MIGRATION_0.4.0.md`](docs/rust/release-0.4.0/MIGRATION_0.4.0.md)。
 
 ### 从源码构建
 
@@ -322,6 +323,7 @@ cargo xtask acp upx sqlite --profile embedded    # UPX 打包 + 完整性校验�
 | `docs/migrations/MIGRATION_GAP_TRACKER.md` | core / harness 迁移进度与缺口清单 |
 | `docs/rust/release-0.2.0/MIGRATION_0.2.0.md` | 0.2.0 迁移须知：会话格式 v2 硬切、重命名/删除的 API、升级与回退 |
 | `docs/rust/release-0.3.0/MIGRATION_0.3.0.md` | 0.3.0 升级须知：新能力清单、行为变更、ACP 预编译包切到 sqlite |
+| `docs/rust/release-0.4.0/MIGRATION_0.4.0.md` | 0.4.0 升级须知：新能力清单、行为变更、工具入参与事件/状态变化 |
 | `docs/migrations/extensions/EXTENSIONS_MIGRATION_PLAN.md` | 26 个扩展 crate 的迁移编排与回执约定 |
 | `docs/migrations/extensions/*__GAP_TRACKER.md` | 各扩展模块的进度 tracker（单一事实来源） |
 | `docs/migrations/DURABLE_MIGRATION_PLAN.md` · `docs/migrations/extensions/DURABLE_API_DESIGN.md` | durable 运行时的 D1–D7 决策、里程碑与 API |
