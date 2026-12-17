@@ -199,7 +199,9 @@ mod tests {
 
     #[test]
     fn session_rewind_requires_both_cursors_and_rewind() {
-        use agent_client_protocol::v1::schema::{SessionCursorsCapabilities, SessionRewindCapabilities};
+        use agent_client_protocol::v1::schema::{
+            SessionCursorsCapabilities, SessionRewindCapabilities,
+        };
 
         let support = ClientSupport::new();
         support.set_capabilities(

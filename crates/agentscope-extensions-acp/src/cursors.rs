@@ -135,7 +135,10 @@ pub fn anchor_of_update(update: &SessionUpdate) -> Option<CursorAnchor> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{ContentChunk, ContentBlock, TextContent, MessageId, ToolCall, ToolCallStatus, ToolCallUpdate};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, MessageId, TextContent, ToolCall, ToolCallStatus,
+        ToolCallUpdate,
+    };
 
     fn msg_anchor(id: &str) -> CursorAnchor {
         CursorAnchor::AgentMessage(CursorMessageAnchor::new(
@@ -147,39 +150,65 @@ mod tests {
     #[test]
     fn register_and_resolve_returns_cut() {
         let mut store = CursorStore::default();
-        let cut = ForkCut { history_messages: 4, journal_seq: Some(12) };
+        let cut = ForkCut {
+            history_messages: 4,
+            journal_seq: Some(12),
+        };
         let id = store.register(msg_anchor("m1"), true, false, cut);
         assert_eq!(store.fork_cut(&id), Ok(cut));
         assert!(store.rewind_cut(&id).is_err());
         assert!(store.fork_cut("missing").is_err());
         store.clear();
         assert!(store.fork_cut(&id).is_err());
-        let next = store.register(msg_anchor("m2"), false, false, ForkCut { history_messages: 5, journal_seq: None });
-        assert_ne!(next, id, "ids are never reused after a replay clears the store");
+        let next = store.register(
+            msg_anchor("m2"),
+            false,
+            false,
+            ForkCut {
+                history_messages: 5,
+                journal_seq: None,
+            },
+        );
+        assert_ne!(
+            next, id,
+            "ids are never reused after a replay clears the store"
+        );
         assert!(store.fork_cut(&next).is_err());
     }
 
     #[test]
     fn rewind_requires_the_flag_and_invalidates_from_the_target() {
         let mut store = CursorStore::default();
-        let cut = ForkCut { history_messages: 2, journal_seq: Some(3) };
+        let cut = ForkCut {
+            history_messages: 2,
+            journal_seq: Some(3),
+        };
         let first = store.register(msg_anchor("m1"), true, true, cut);
         let second = store.register(msg_anchor("m2"), true, true, cut);
         let third = store.register(msg_anchor("m3"), true, true, cut);
         assert_eq!(store.rewind_cut(&first), Ok(cut));
-        assert_eq!(store.fork_cut(&first), Ok(cut), "fork does not consume the cursor");
+        assert_eq!(
+            store.fork_cut(&first),
+            Ok(cut),
+            "fork does not consume the cursor"
+        );
         store.invalidate_from(&second);
         assert!(store.fork_cut(&second).is_err());
         assert!(store.rewind_cut(&second).is_err());
         assert!(store.fork_cut(&third).is_err());
-        assert_eq!(store.fork_cut(&first), Ok(cut), "earlier cursors stay valid");
+        assert_eq!(
+            store.fork_cut(&first),
+            Ok(cut),
+            "earlier cursors stay valid"
+        );
         assert_eq!(store.len(), 1);
     }
 
     #[test]
     fn anchors_follow_message_chunks_and_tool_calls() {
         let chunk = SessionUpdate::AgentMessageChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new("hi"))).message_id(MessageId::new("m-1")),
+            ContentChunk::new(ContentBlock::Text(TextContent::new("hi")))
+                .message_id(MessageId::new("m-1")),
         );
         assert_eq!(anchor_of_update(&chunk), Some(msg_anchor("m-1")));
         let call = SessionUpdate::ToolCall(
@@ -192,11 +221,16 @@ mod tests {
                 CursorAnchorPosition::After,
             )))
         );
-        let update = SessionUpdate::ToolCallUpdate(
-            ToolCallUpdate::new("call-1", agent_client_protocol::v1::schema::ToolCallUpdateFields::default()),
-        );
-        assert!(matches!(anchor_of_update(&update), Some(CursorAnchor::ToolCall(_))));
-        let usage = SessionUpdate::UsageUpdate(agent_client_protocol::v1::schema::UsageUpdate::new(1, 2));
+        let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "call-1",
+            agent_client_protocol::v1::schema::ToolCallUpdateFields::default(),
+        ));
+        assert!(matches!(
+            anchor_of_update(&update),
+            Some(CursorAnchor::ToolCall(_))
+        ));
+        let usage =
+            SessionUpdate::UsageUpdate(agent_client_protocol::v1::schema::UsageUpdate::new(1, 2));
         assert_eq!(anchor_of_update(&usage), None);
     }
 }

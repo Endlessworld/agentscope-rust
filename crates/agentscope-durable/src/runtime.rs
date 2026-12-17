@@ -429,9 +429,7 @@ impl DurableRuntime {
             .checkpoint_at_or_before(thread, journal_position)
             .await?
             .filter(|view| view.journal_position == journal_position)
-            .ok_or_else(|| {
-                DurableError::invalid("No checkpoint covers the requested cursor")
-            })?;
+            .ok_or_else(|| DurableError::invalid("No checkpoint covers the requested cursor"))?;
         self.backend
             .rewind_thread(
                 thread,
@@ -465,7 +463,8 @@ impl DurableRuntime {
                             && candidate.branch == branch
                             && candidate.metadata.matches(&definition)
                             && candidate.journal_position <= limit
-                            && !best.is_some_and(|(_, position)| position >= candidate.journal_position)
+                            && !best
+                                .is_some_and(|(_, position)| position >= candidate.journal_position)
                         {
                             best = Some((candidate.position, candidate.journal_position));
                         }
@@ -503,7 +502,9 @@ impl DurableRuntime {
                     && view.branch == branch
                     && view.metadata.matches(&definition)
                     && view.journal_position <= limit
-                    && !best.as_ref().is_some_and(|current| current.journal_position >= view.journal_position)
+                    && !best
+                        .as_ref()
+                        .is_some_and(|current| current.journal_position >= view.journal_position)
                 {
                     best = Some(view);
                 }

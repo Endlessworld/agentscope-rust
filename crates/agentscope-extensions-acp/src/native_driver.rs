@@ -393,10 +393,7 @@ impl TurnDriver for NativeDriver {
         _request_id: &str,
     ) -> std::result::Result<(), DriverError> {
         let history = self.history()?;
-        let total_messages = history
-            .messages()
-            .map_err(DriverError::Failed)?
-            .len();
+        let total_messages = history.messages().map_err(DriverError::Failed)?.len();
         history
             .truncate_messages(cut.history_messages)
             .map_err(DriverError::Failed)?;
@@ -447,14 +444,24 @@ mod tests {
         let root = scratch("rewind");
         let driver = driver(&root, "s1");
         for message in [Msg::user("one"), Msg::assistant("two"), Msg::user("three")] {
-            driver.history().expect("open").append_message(&message).expect("append");
+            driver
+                .history()
+                .expect("open")
+                .append_message(&message)
+                .expect("append");
         }
         *driver
             .delivered
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = 3;
         driver
-            .rewind(ForkCut { history_messages: 1, journal_seq: None }, "test-rewind")
+            .rewind(
+                ForkCut {
+                    history_messages: 1,
+                    journal_seq: None,
+                },
+                "test-rewind",
+            )
             .await
             .expect("rewind");
         assert_eq!(driver.replay().await.expect("replay").len(), 1);

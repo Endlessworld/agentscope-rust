@@ -1204,16 +1204,13 @@ async fn send_auth_status_update(
         convert::auth_state_from_v1(state),
         auth_accounts_v2_from(accounts),
     );
-    let mut last = sent
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if last.as_ref() == Some(&snapshot) {
         return;
     }
     *last = Some(snapshot.clone());
-    let _ = cx.send_notification(
-        v2::AuthStatusUpdateNotification::new(snapshot.0).accounts(snapshot.1),
-    );
+    let _ = cx
+        .send_notification(v2::AuthStatusUpdateNotification::new(snapshot.0).accounts(snapshot.1));
 }
 
 /// Pushes `quota/status_update` only when the snapshot differs from the last one sent on
@@ -1227,9 +1224,7 @@ fn send_quota_update(
         return;
     }
     let pools = agent.quota_pools();
-    let mut last = sent
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if last.is_none() && pools.is_empty() {
         return;
     }

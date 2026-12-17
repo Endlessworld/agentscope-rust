@@ -267,13 +267,17 @@ mod tests {
         let root = scratch("truncate");
         let history = SessionHistory::open(&root, "session-1").expect("open");
         history.append_message(&Msg::user("one")).expect("append");
-        history.append_message(&Msg::assistant("two")).expect("append");
+        history
+            .append_message(&Msg::assistant("two"))
+            .expect("append");
         history.append_message(&Msg::user("three")).expect("append");
         assert_eq!(history.truncate_messages(1).expect("truncate"), 1);
         let kept = history.messages().expect("read");
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].role(), MsgRole::User);
-        history.append_message(&Msg::assistant("four")).expect("append");
+        history
+            .append_message(&Msg::assistant("four"))
+            .expect("append");
         let after = history.messages().expect("read");
         assert_eq!(after.len(), 2);
         assert_eq!(history.truncate_messages(99).expect("truncate"), 2);
@@ -299,9 +303,15 @@ mod tests {
         assert_eq!(kept[0].turn_id, "t1");
         history.truncate_turns(5, 5).expect("truncate");
         let all = history.turns().expect("read");
-        assert_eq!(all.len(), 1, "legacy turns stay only while history is intact");
+        assert_eq!(
+            all.len(),
+            1,
+            "legacy turns stay only while history is intact"
+        );
         let replacement = record("t3", "completed", 4);
-        history.replace_turns(std::slice::from_ref(&replacement)).expect("replace");
+        history
+            .replace_turns(std::slice::from_ref(&replacement))
+            .expect("replace");
         let replaced = history.turns().expect("read");
         assert_eq!(replaced.len(), 1);
         assert_eq!(replaced[0].turn_id, "t3");

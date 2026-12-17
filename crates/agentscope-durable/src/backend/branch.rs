@@ -176,9 +176,7 @@ pub(super) fn rewind(
             return Err(DurableError::conflict("Thread is closed"));
         }
         if current_turn(txn, &thread)?.is_some() {
-            return Err(DurableError::conflict(
-                "Rewind requires an idle thread",
-            ));
+            return Err(DurableError::conflict("Rewind requires an idle thread"));
         }
         if thread.journal_position != expected_position {
             return Err(DurableError::conflict("Journal position changed"));
@@ -212,8 +210,11 @@ pub(super) fn rewind(
         }
 
         let journal_prefix_key = journal_prefix(&thread_key.thread_id, &thread.journal_branch);
-        let journal_after =
-            journal_part(&thread_key.thread_id, &thread.journal_branch, record.journal_position);
+        let journal_after = journal_part(
+            &thread_key.thread_id,
+            &thread.journal_branch,
+            record.journal_position,
+        );
         delete_keys_after(txn, &journal_prefix_key, &journal_after)?;
         let history_prefix = checkpoint_history_prefix(&thread_key.thread_id);
         let history_after = checkpoint_history_part(&thread_key.thread_id, target_position);

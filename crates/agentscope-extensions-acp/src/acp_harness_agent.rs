@@ -1180,7 +1180,8 @@ mod tests {
 
     #[test]
     fn quota_env_json_parses_response_or_array_and_ignores_invalid() {
-        let response = r#"{"pools":[{"poolId":"plan","meters":[{"meterId":"five_hour","usedPercent":42}]}]}"#;
+        let response =
+            r#"{"pools":[{"poolId":"plan","meters":[{"meterId":"five_hour","usedPercent":42}]}]}"#;
         let parsed = parse_quota_snapshot(response);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].pool_id.to_string(), "plan");

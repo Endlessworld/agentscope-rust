@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::turn_driver::{DriverError, DriverInput, EventSink, PromptCaps, TurnDriver};
 #[cfg(feature = "durable")]
 use crate::turn_driver::{Guarantees, ReplayItem, ResumeOutcome, TurnOutcome, TurnView};
-use crate::turn_driver::{DriverError, DriverInput, EventSink, PromptCaps, TurnDriver};
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, CreateElicitationResponse, MessageId, PermissionOption,
     PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
@@ -1485,8 +1485,8 @@ impl DurableDriver {
         request_id: &str,
         journal_seq: Option<u64>,
     ) -> std::result::Result<(), String> {
-        let limit = journal_seq
-            .ok_or_else(|| "durable rewind requires a journal position".to_string())?;
+        let limit =
+            journal_seq.ok_or_else(|| "durable rewind requires a journal position".to_string())?;
         let backend = self.durable_backend()?;
         let runtime = DurableRuntime::new(Arc::clone(&backend), control_id("acp-rewind"));
         let source_thread = self.durable_thread()?;
@@ -2544,13 +2544,16 @@ impl TurnDriver for DurableDriver {
         })?;
         let backend = self.durable_backend().map_err(DriverError::Failed)?;
         let source_thread = self.durable_thread().map_err(DriverError::Failed)?;
-        let state = backend.thread_state(&source_thread).await.map_err(|error| {
-            if error.code() == agentscope_durable::ErrorCode::NotFound {
-                DriverError::InvalidCursor(error.to_string())
-            } else {
-                DriverError::Failed(error.to_string())
-            }
-        })?;
+        let state = backend
+            .thread_state(&source_thread)
+            .await
+            .map_err(|error| {
+                if error.code() == agentscope_durable::ErrorCode::NotFound {
+                    DriverError::InvalidCursor(error.to_string())
+                } else {
+                    DriverError::Failed(error.to_string())
+                }
+            })?;
         if limit > state.journal_position {
             return Err(DriverError::InvalidCursor(
                 "session cursor is ahead of the committed history".to_string(),
@@ -3361,9 +3364,7 @@ impl AcpAgentSession {
                 ),
                 None => None,
             };
-            return durable
-                .fork_into_at(target, request_id, journal_seq)
-                .await;
+            return durable.fork_into_at(target, request_id, journal_seq).await;
         }
         #[cfg(not(feature = "durable"))]
         let _ = request_id;
@@ -3427,14 +3428,19 @@ impl AcpAgentSession {
                 .cursors
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.rewind_cut(cursor_id).map_err(DriverError::InvalidCursor)?
+            store
+                .rewind_cut(cursor_id)
+                .map_err(DriverError::InvalidCursor)?
         };
         // Check the target before any destructive work: a stale or unsupported cursor must not
         // cancel a running prompt, queued turns or subagents on its way to failing.
         self.driver.validate_rewind(cut).await?;
         // Stop the foreground prompt first, then take the admission lock so no new prompt can
         // interleave between the cancel and the truncation.
-        if !self.cancel_and_wait(std::time::Duration::from_secs(15)).await {
+        if !self
+            .cancel_and_wait(std::time::Duration::from_secs(15))
+            .await
+        {
             return Err(DriverError::Failed("session is still stopping".to_string()));
         }
         let _guard = Arc::clone(&self.turn.prompt_lock).lock_owned().await;
@@ -3445,7 +3451,9 @@ impl AcpAgentSession {
                 .cursors
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.rewind_cut(cursor_id).map_err(DriverError::InvalidCursor)?
+            store
+                .rewind_cut(cursor_id)
+                .map_err(DriverError::InvalidCursor)?
         };
         self.driver.rewind(cut, request_id).await?;
         {
@@ -3508,8 +3516,7 @@ impl AcpAgentSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .register(anchor.clone(), true, rewind, cut);
-        let mut capabilities =
-            CursorCapabilities::new().fork(CursorForkCapabilities::new());
+        let mut capabilities = CursorCapabilities::new().fork(CursorForkCapabilities::new());
         if rewind {
             capabilities = capabilities.rewind(CursorRewindCapabilities::new());
         }
@@ -5246,8 +5253,7 @@ impl AcpAgentSession {
                 }
             };
             let journal_seq = journal.head().await.ok().map(|head| head.seq);
-            let (last_anchor, message_count) =
-                self.replay_messages(transcript.messages, &mut emit);
+            let (last_anchor, message_count) = self.replay_messages(transcript.messages, &mut emit);
             for card in self.replay_subagent_cards().await {
                 emit(card);
             }
@@ -5306,7 +5312,10 @@ impl AcpAgentSession {
         &self,
         messages: impl IntoIterator<Item = agentscope_core::message::Msg>,
         emit: &mut F,
-    ) -> (Option<agent_client_protocol::v1::schema::CursorAnchor>, usize)
+    ) -> (
+        Option<agent_client_protocol::v1::schema::CursorAnchor>,
+        usize,
+    )
     where
         F: FnMut(agent_client_protocol::v1::schema::SessionNotification) + Send,
     {

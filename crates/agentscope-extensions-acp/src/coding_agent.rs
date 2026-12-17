@@ -10,31 +10,29 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use agent_client_protocol::v1::schema::SessionForkCapabilities;
 use agent_client_protocol::v1::schema::{
     AgentAuthCapabilities, AgentCapabilities, ArchiveSessionRequest, ArchiveSessionResponse,
     AuthMethod, AuthMethodTerminal, AuthState, AuthStatusCapabilities, AuthStatusRequest,
-    AuthStatusUpdateNotification,
-    AuthStatusResponse, CancelNotification, CloseSessionRequest, CloseSessionResponse,
-    ContentBlock, DeleteSessionRequest, DeleteSessionResponse, DisableProviderRequest,
-    DisableProviderResponse, ForkSessionRequest, ForkSessionResponse, Implementation,
-    InitializeRequest, InitializeResponse,
-    ListProvidersRequest, ListProvidersResponse, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, LoadSessionResponse, McpCapabilities, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, QuotaCapabilities,
-    QuotaPool, QuotaStatusRequest, QuotaStatusResponse, QuotaStatusUpdateNotification,
-    ResumeSessionRequest,
+    AuthStatusResponse, AuthStatusUpdateNotification, CancelNotification, CloseSessionRequest,
+    CloseSessionResponse, ContentBlock, DeleteSessionRequest, DeleteSessionResponse,
+    DisableProviderRequest, DisableProviderResponse, ForkSessionRequest, ForkSessionResponse,
+    Implementation, InitializeRequest, InitializeResponse, ListProvidersRequest,
+    ListProvidersResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, McpCapabilities, NewSessionRequest, NewSessionResponse,
+    PromptCapabilities, PromptRequest, PromptResponse, QuotaCapabilities, QuotaPool,
+    QuotaStatusRequest, QuotaStatusResponse, QuotaStatusUpdateNotification, ResumeSessionRequest,
     ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionArchiveCapabilities,
     SessionArchiveFilter, SessionCapabilities, SessionCloseCapabilities, SessionDeleteCapabilities,
-    SessionId, SessionInfo, SessionListCapabilities,
-    SessionResumeCapabilities, SessionStatus, SessionStatusCapabilities, SessionStatusRequest,
-    SessionStatusResponse, SessionSystemPromptCapabilities, SessionTitleCapabilities,
-    SetProviderRequest, SetProviderResponse, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
-    SetSessionTitleRequest, SetSessionTitleResponse, StopReason, SystemPrompt, SystemPromptMode,
-    TextContent, UnarchiveSessionRequest, UnarchiveSessionResponse,
+    SessionId, SessionInfo, SessionListCapabilities, SessionResumeCapabilities, SessionStatus,
+    SessionStatusCapabilities, SessionStatusRequest, SessionStatusResponse,
+    SessionSystemPromptCapabilities, SessionTitleCapabilities, SetProviderRequest,
+    SetProviderResponse, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SetSessionModeRequest, SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse,
+    StopReason, SystemPrompt, SystemPromptMode, TextContent, UnarchiveSessionRequest,
+    UnarchiveSessionResponse,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo, DynConnectTo};
-use agent_client_protocol::v1::schema::SessionForkCapabilities;
 
 use agentscope_core::model::Model;
 use agentscope_extensions_model::OpenAiChatModel;
@@ -295,9 +293,7 @@ pub struct AuthAccountInfo {
 
 /// Reads the auth state and accounts off the async runtime: the probe touches the config file
 /// and model catalog, which must not block the protocol handler thread.
-pub(crate) async fn auth_snapshot(
-    agent: Arc<AcpCodingAgent>,
-) -> (AuthState, Vec<AuthAccountInfo>) {
+pub(crate) async fn auth_snapshot(agent: Arc<AcpCodingAgent>) -> (AuthState, Vec<AuthAccountInfo>) {
     tokio::task::spawn_blocking(move || (agent.auth_state(), agent.auth_accounts()))
         .await
         .unwrap_or((AuthState::NotRequired, Vec::new()))
@@ -330,16 +326,12 @@ async fn auth_update_if_changed(
         return None;
     }
     let snapshot = auth_snapshot(agent).await;
-    let mut last = sent
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if last.as_ref() == Some(&snapshot) {
         return None;
     }
     *last = Some(snapshot.clone());
-    Some(
-        AuthStatusUpdateNotification::new(snapshot.0).accounts(auth_accounts_to_v1(snapshot.1)),
-    )
+    Some(AuthStatusUpdateNotification::new(snapshot.0).accounts(auth_accounts_to_v1(snapshot.1)))
 }
 
 /// Builds the `-32003` error with the optional pool/meter/reset data the schema defines.
@@ -375,9 +367,7 @@ fn quota_update_if_changed(
         return None;
     }
     let pools = agent.quota_pools();
-    let mut last = sent
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // No snapshot yet and nothing to publish: do not push an empty update before the client
     // ever asked for quota/status.
     if last.is_none() && pools.is_empty() {
@@ -3220,9 +3210,9 @@ mod tests {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(None));
         // Before initialize nobody may be notified.
         assert!(quota_update_if_changed(&agent, &sent).is_none());
-        agent.client_support.set_capabilities(
-            agent_client_protocol::v1::schema::ClientCapabilities::new(),
-        );
+        agent
+            .client_support
+            .set_capabilities(agent_client_protocol::v1::schema::ClientCapabilities::new());
         let first = quota_update_if_changed(&agent, &sent).expect("first snapshot");
         assert_eq!(first.pools.len(), 1);
         assert!(
@@ -3233,9 +3223,7 @@ mod tests {
 
     #[test]
     fn quota_exceeded_error_carries_schema_data() {
-        use agent_client_protocol::v1::schema::{
-            QuotaExceededErrorData, QuotaPoolId,
-        };
+        use agent_client_protocol::v1::schema::{QuotaExceededErrorData, QuotaPoolId};
 
         let error = super::quota_exceeded_error(
             Some("plan"),
@@ -3246,7 +3234,10 @@ mod tests {
         let data: QuotaExceededErrorData =
             serde_json::from_value(error.data.expect("quota error data")).unwrap();
         assert_eq!(data.pool_id, Some(QuotaPoolId::new("plan")));
-        assert_eq!(data.meter_id.map(|id| id.to_string()).as_deref(), Some("five_hour"));
+        assert_eq!(
+            data.meter_id.map(|id| id.to_string()).as_deref(),
+            Some("five_hour")
+        );
         assert_eq!(data.resets_at.as_deref(), Some("2026-10-06T18:00:00Z"));
     }
 

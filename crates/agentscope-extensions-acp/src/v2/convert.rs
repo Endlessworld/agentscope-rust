@@ -234,11 +234,7 @@ pub(super) fn capabilities_from_v1(caps: &v1::AgentCapabilities) -> v2::AgentCap
                 .as_ref()
                 .map(|_| v2::ProvidersCapabilities::new()),
         )
-        .quota(
-            caps.quota
-                .as_ref()
-                .map(|_| v2::QuotaCapabilities::new()),
-        );
+        .quota(caps.quota.as_ref().map(|_| v2::QuotaCapabilities::new()));
     // 私有特性表原样带到 v2：客户端在 v2 连线上也用同一套特性做能力门控。
     if let Some(features) = caps
         .meta

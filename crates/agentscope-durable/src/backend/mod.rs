@@ -1586,41 +1586,44 @@ mod checkpoint_history_tests {
         };
         backend.create_thread(spec.clone()).await?;
 
-        let restoration = |request: &str,
-                             expected: u64,
-                             step: u64,
-                             seqs: &[u64]| crate::Restoration {
-            request_id: request.to_string(),
-            expected_position: expected,
-            target: spec.clone(),
-            checkpoint: serde_json::json!({ "step": step }),
-            journal: seqs
-                .iter()
-                .map(|seq| serde_json::json!({ "seq": seq, "type": "message" }))
-                .collect(),
-            resources: Vec::new(),
-            policy: None,
-        };
-        backend
-            .restore(restoration("r1", 0, 1, &[1, 2]))
-            .await?;
-        backend
-            .restore(restoration("r2", 2, 2, &[3, 4]))
-            .await?;
+        let restoration =
+            |request: &str, expected: u64, step: u64, seqs: &[u64]| crate::Restoration {
+                request_id: request.to_string(),
+                expected_position: expected,
+                target: spec.clone(),
+                checkpoint: serde_json::json!({ "step": step }),
+                journal: seqs
+                    .iter()
+                    .map(|seq| serde_json::json!({ "seq": seq, "type": "message" }))
+                    .collect(),
+                resources: Vec::new(),
+                policy: None,
+            };
+        backend.restore(restoration("r1", 0, 1, &[1, 2])).await?;
+        backend.restore(restoration("r2", 2, 2, &[3, 4])).await?;
         assert_eq!(backend.thread_state(&key).await?.journal_position, 4);
         assert_eq!(backend.checkpoints(&key, 0, 10).await?, vec![1, 2]);
 
         // A stale expected position is a conflict and leaves history untouched.
-        assert!(backend.rewind_thread(&key, "rew-bad", 999, 1).await.is_err());
+        assert!(backend
+            .rewind_thread(&key, "rew-bad", 999, 1)
+            .await
+            .is_err());
         assert_eq!(backend.thread_state(&key).await?.journal_position, 4);
-        assert!(backend.rewind_thread(&key, "rew-missing", 4, 99).await.is_err());
+        assert!(backend
+            .rewind_thread(&key, "rew-missing", 4, 99)
+            .await
+            .is_err());
         assert_eq!(backend.thread_state(&key).await?.journal_position, 4);
 
         backend.rewind_thread(&key, "rew-1", 4, 1).await?;
         let state = backend.thread_state(&key).await?;
         assert_eq!(state.journal_position, 2);
         assert_eq!(
-            state.checkpoint_metadata.as_ref().map(|meta| meta.position.as_str()),
+            state
+                .checkpoint_metadata
+                .as_ref()
+                .map(|meta| meta.position.as_str()),
             Some("1")
         );
         assert_eq!(backend.checkpoints(&key, 0, 10).await?, vec![1]);
@@ -1636,9 +1639,7 @@ mod checkpoint_history_tests {
         assert_eq!(reopened.checkpoints(&key, 0, 10).await?, vec![1]);
 
         // Appending a new baseline after the rewind starts at the truncated position.
-        backend
-            .restore(restoration("r3", 2, 3, &[5]))
-            .await?;
+        backend.restore(restoration("r3", 2, 3, &[5])).await?;
         let state = backend.thread_state(&key).await?;
         assert_eq!(state.journal_position, 3);
         let journal = backend.read_journal(&key, 0, 100).await?;
