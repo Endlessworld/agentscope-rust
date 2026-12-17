@@ -423,8 +423,8 @@ fn upx(profile: Profile, variant: Variant) -> Result<(), String> {
 const PUBLISH_ORDER: &[&str] = &[
     "agentscope-core",
     "agentscope-extensions-model",
-    "agentscope-harness",
     "agentscope-macros",
+    "agentscope-harness",
     "agentscope-durable",
     "agentscope-durable-sqlite",
     "agentscope-durable-worker",
