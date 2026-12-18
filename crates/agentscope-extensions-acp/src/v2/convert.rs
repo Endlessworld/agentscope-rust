@@ -382,11 +382,14 @@ pub(super) fn session_infos_from_v1(infos: Vec<v1::SessionInfo>) -> Vec<v2::Sess
 pub(super) fn notification_from_v1(
     notification: v1::SessionNotification,
 ) -> Option<v2::UpdateSessionNotification> {
+    let session_id = v2::SessionId::new(notification.session_id.to_string());
+    let meta = notification.meta;
     let update = update_from_v1(notification.update, &TurnIds::new(0))?;
-    Some(v2::UpdateSessionNotification::new(
-        v2::SessionId::new(notification.session_id.to_string()),
-        update,
-    ))
+    let converted = v2::UpdateSessionNotification::new(session_id, update);
+    Some(match meta {
+        Some(meta) => converted.meta(meta),
+        None => converted,
+    })
 }
 
 /// Builds the v2 permission prompt for a v1 tool call.

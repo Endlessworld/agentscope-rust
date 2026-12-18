@@ -1365,18 +1365,40 @@ fn config_value(value: &v2::SessionConfigOptionValue) -> Option<String> {
     }
 }
 
-/// Pushes one v1 notification over a v2 connection.
+/// Pushes one v1 notification through the v2 session bus.
 ///
 /// Used by the shared session machinery for updates that happen outside a prompt (config
-/// changes, notices, usage). A v1 update without a v2 counterpart is dropped.
-pub(crate) fn notify(
-    connection: &ConnectionTo<Client>,
-    notification: v1::SessionNotification,
-) -> agent_client_protocol::Result<()> {
-    match convert::notification_from_v1(notification) {
-        Some(notification) => connection.send_notification(notification),
-        None => Ok(()),
+/// changes, notices, usage, wakeup turns). A v1 update without a v2 counterpart is dropped.
+/// Publishing on the bus keeps the update's `_meta` (including `turnId`) and reaches whichever
+/// connection is currently attached to the session.
+pub(crate) fn notify(notification: v1::SessionNotification) -> agent_client_protocol::Result<()> {
+    if let Some(notification) = convert::notification_from_v1(notification) {
+        let session_id = notification.session_id;
+        bus::publish((session_id, notification.meta, notification.update));
     }
+    Ok(())
+}
+
+/// Publishes the running snapshot that opens a wakeup turn.
+pub(crate) fn publish_wakeup_running(session_id: &v1::SessionId) {
+    publish_state(
+        session_id,
+        v2::StateUpdate::Running(v2::RunningStateUpdate::new()),
+    );
+}
+
+/// Publishes the idle snapshot that closes a wakeup turn.
+pub(crate) fn publish_wakeup_idle(session_id: &v1::SessionId, stop: v1::StopReason) {
+    let idle = v2::IdleStateUpdate::new().stop_reason(convert::stop_reason_from_v1(stop));
+    publish_state(session_id, v2::StateUpdate::Idle(idle));
+}
+
+fn publish_state(session_id: &v1::SessionId, update: v2::StateUpdate) {
+    bus::publish((
+        v2::SessionId::new(session_id.to_string()),
+        None,
+        v2::SessionUpdate::StateUpdate(update),
+    ));
 }
 
 /// Publishes one raw `session/update` payload on a session's bus.

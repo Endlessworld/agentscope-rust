@@ -189,7 +189,19 @@ impl AcpClientHandle {
         match &self.connection {
             ClientConnection::V1(connection) => connection.send_notification(notification),
             #[cfg(feature = "acp-v2")]
-            ClientConnection::V2(connection) => crate::v2::notify(connection, notification),
+            ClientConnection::V2(_) => crate::v2::notify(notification),
+        }
+    }
+
+    /// Whether this handle speaks protocol v2.
+    pub(crate) fn is_v2(&self) -> bool {
+        #[cfg(feature = "acp-v2")]
+        {
+            matches!(self.connection, ClientConnection::V2(_))
+        }
+        #[cfg(not(feature = "acp-v2"))]
+        {
+            false
         }
     }
 
@@ -5171,10 +5183,19 @@ impl AcpAgentSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()?;
+        let is_v2 = client.is_v2();
+        if is_v2 {
+            #[cfg(feature = "acp-v2")]
+            crate::v2::publish_wakeup_running(&self.session_id);
+        }
         let emit = move |notification| {
             let _ = client.notify(notification);
         };
         let stop = self.run_prompt_inner(TurnInput::Wakeup, emit, None).await;
+        if is_v2 {
+            #[cfg(feature = "acp-v2")]
+            crate::v2::publish_wakeup_idle(&self.session_id, stop.clone());
+        }
         self.report_turn_memory(stop);
         Some(stop)
     }
