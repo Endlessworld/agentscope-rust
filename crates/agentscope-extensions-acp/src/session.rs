@@ -1388,6 +1388,28 @@ struct DrivePlan {
     wakeup: bool,
     caps: PromptCaps,
     pause_requested: Arc<std::sync::atomic::AtomicBool>,
+    warnings: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+/// Reads the warnings a settled turn's output carries into the session's shared slot.
+#[cfg(feature = "durable")]
+fn collect_turn_warnings(
+    slot: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    output: &serde_json::Value,
+) {
+    let Some(warnings) = output
+        .get("metadata")
+        .and_then(|metadata| metadata.get(agentscope_durable::TURN_WARNINGS_KEY))
+        .and_then(|warnings| warnings.as_array())
+    else {
+        return;
+    };
+    if warnings.is_empty() {
+        return;
+    }
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .extend(warnings.iter().cloned());
 }
 
 #[cfg(feature = "durable")]
@@ -1586,6 +1608,7 @@ impl DurableDriver {
         let cancellation = input.cancellation;
         let caps = input.caps;
         let pause_requested = Arc::clone(&input.pause_requested);
+        let warnings = Arc::clone(&input.warnings);
         // Only the pre-admission failures below report it: a turn that reaches `drive_turn`
         // accumulates its own usage there.
         let turn_usage = ChatUsage::default();
@@ -1709,6 +1732,7 @@ impl DurableDriver {
             wakeup: wakeup_turn,
             caps,
             pause_requested,
+            warnings,
         };
         self.drive_turn(runtime, turn_id, plan, sink).await
     }
@@ -1732,6 +1756,7 @@ impl DurableDriver {
             wakeup: wakeup_turn,
             caps,
             pause_requested,
+            warnings,
         } = plan;
         // Every update this turn publishes is tagged with the turn it belongs to. A client
         // renders a prompt and the turns queued behind it as one stream, so an update without
@@ -2339,6 +2364,7 @@ impl DurableDriver {
                             message_id_opt.clone(),
                         ));
                     }
+                    collect_turn_warnings(&warnings, &current.output);
                     driver.finish().await;
                     return Ok(TurnOutcome {
                         stop_reason: StopReason::EndTurn,
@@ -2717,6 +2743,9 @@ pub(crate) struct TurnState {
     /// Token usage accumulated during the turn that is running (reset per turn),
     /// reported back as `PromptResponse.usage`.
     usage: ChatUsage,
+    /// Warnings finished turns reported (unknown tool outcomes the model was shown); cleared
+    /// per prompt/resume so the response only carries the turns it drove.
+    warnings: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
 impl Default for TurnState {
@@ -2728,6 +2757,7 @@ impl Default for TurnState {
             running: Arc::new(AtomicBool::new(false)),
             pause_requested: Arc::new(AtomicBool::new(false)),
             usage: ChatUsage::default(),
+            warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -4091,6 +4121,11 @@ impl AcpAgentSession {
         self.turn
             .pause_requested
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.turn
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         let plan = DrivePlan {
             cancel_epoch: Arc::clone(&self.turn.cancel_epoch),
             admitted_epoch: self.turn.cancel_epoch.load(Ordering::SeqCst),
@@ -4104,6 +4139,7 @@ impl AcpAgentSession {
                 last_input_tokens: Arc::clone(&self.last_input_tokens),
             },
             pause_requested: Arc::clone(&self.turn.pause_requested),
+            warnings: Arc::clone(&self.turn.warnings),
         };
         let sink: EventSink = Arc::new(move |notification| emit(notification));
         durable
@@ -5777,6 +5813,11 @@ impl AcpAgentSession {
         // Turn-level usage: reset at the start of each prompt turn, accumulate
         // from every model call, and report back as `PromptResponse.usage`.
         self.turn.usage = ChatUsage::default();
+        self.turn
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         // A pause belongs to the turn that was running when the client asked for it. The next
         // prompt is a new turn and must not inherit the flag: it would refuse to continue an
         // unrelated interruption.
@@ -5864,6 +5905,7 @@ impl AcpAgentSession {
             wakeup: false,
             caps: caps.clone(),
             pause_requested: Arc::clone(&self.turn.pause_requested),
+            warnings: Arc::clone(&self.turn.warnings),
         };
         #[cfg(feature = "durable")]
         if let Some(durable) = &self.durable {
@@ -5883,6 +5925,7 @@ impl AcpAgentSession {
                     cancellation,
                     caps,
                     pause_requested: Arc::clone(&self.turn.pause_requested),
+                    warnings: Arc::clone(&self.turn.warnings),
                 },
                 Arc::clone(&sink),
             )
@@ -5965,6 +6008,16 @@ impl AcpAgentSession {
     /// `_meta.paused` so a client can tell a pause from a real cancellation.
     pub fn pause_pending(&self) -> bool {
         self.turn.pause_requested.load(Ordering::SeqCst)
+    }
+
+    /// Warnings the finished turn reported for the client: unknown tool outcomes the model
+    /// was shown and the turn still reports settled instead of refusing success.
+    pub fn turn_warnings_response(&self) -> Vec<serde_json::Value> {
+        self.turn
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Builds the ACP `UsageUpdate` notification: `used` is the tokens in

@@ -101,6 +101,11 @@ const UNKNOWN_OUTCOME: &str = "The turn cannot report success because a tool cal
      has an unknown outcome: an earlier attempt was interrupted before its result was recorded \
      and it was not re-executed, so its effect may or may not have happened.";
 
+/// Metadata key marking the synthetic notice that names unknown tool outcomes the model has
+/// to answer for before the turn may finish. Its value lists the call ids the notice names,
+/// which is how the next tick knows the model was shown them.
+const UNKNOWN_OUTCOME_NOTICE_KEY: &str = "agentscope.unknownToolOutcomeNotice";
+
 /// Runs turns of one harness definition by building the agent that executes them.
 ///
 /// The factory is called once per tick: an invocation runs over the committed state and never
@@ -353,6 +358,11 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         // resumed invocation would ask the model about an empty history and repeat work the
         // previous tick already committed.
         let agent = (self.build)();
+        // Tool calls whose unknown outcome this invocation's model has been (or is about to
+        // be) shown: the synthetic answers folded in below, an explicit notice from an
+        // earlier tick, and any result block already committed as interrupted. An unknown
+        // outcome the model never saw must not end the turn: the next tick shows it first.
+        let mut seen_unknown_calls: Option<BTreeSet<String>> = None;
         if let (Some(committed), Some(react)) = (host.state(), agent.agent()) {
             let mut state = committed.clone();
             // A committed tool result whose batch carried no state event leaves the checkpoint
@@ -362,6 +372,7 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
             if let Some(interrupted) = &interrupted {
                 resume_interrupted_output(&mut state, interrupted);
             }
+            seen_unknown_calls = Some(unknown_outcomes_seen(&state));
             *react
                 .state_handle()
                 .lock()
@@ -498,8 +509,22 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
                     }
                     if control.status == TurnStatus::Pausing {
                         if last_item_at.elapsed() >= PAUSE_GRACE {
-                            yielded = true;
-                            break;
+                            // A dispatched effect that has not produced its result yet is still
+                            // running inside this invocation. Yielding here would leave it
+                            // dispatched without a result: the pause itself would turn the
+                            // outcome Unknown. Let the effect finish first (its result resets
+                            // `last_item_at`) and pause at the next boundary instead. The
+                            // frame is re-read at most once per grace, never per poll.
+                            let in_flight = match ctx.backend.frame(lease).await {
+                                Ok(frame) => has_dispatched_in_flight(&frame),
+                                Err(_) => false,
+                            };
+                            if in_flight {
+                                last_item_at = tokio::time::Instant::now();
+                            } else {
+                                yielded = true;
+                                break;
+                            }
                         }
                         // A pause yields at the next boundary, never through a live model response:
                         // cutting the stream here would drop the assistant message the user is
@@ -592,31 +617,99 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         let cancelled = frame.turn.cancellation_requested || invocation_cancelled;
         let paused = frame.turn.status == TurnStatus::Pausing || yielded || interrupted;
 
-        // An effect whose outcome is unknown can never be applied, so this turn must not report
-        // success: a reply is not evidence that the effect happened. Answering honestly with a
-        // failure that names the calls that stayed unknown is what keeps a retry from looping
-        // and from claiming work nobody can verify.
-        if !cancelled && !paused {
-            let unknown: Vec<&str> = frame
+        // Unknown outcomes are not a reason to refuse a finished answer when the model has
+        // seen them: the turn reports success with warnings naming the calls. An outcome the
+        // model was never shown (an offloaded effect that turned `Unknown` after the answer)
+        // yields instead: the state carries a notice naming the calls and the next tick lets
+        // the model answer for them (retry what is safe, or tell the user what is unconfirmed).
+        let unknown_tools: Vec<&ToolExecution> = if cancelled || paused {
+            Vec::new()
+        } else {
+            frame
                 .tools
                 .iter()
                 .filter(|tool| {
                     tool.result.as_ref().map(|result| result.state) == Some(ExecutionState::Unknown)
                 })
-                .map(|tool| tool.request.execution_id.as_str())
-                .collect();
-            if failure.is_none() && !unknown.is_empty() {
-                failure = Some(format!("{UNKNOWN_OUTCOME} Calls: {}.", unknown.join(", ")));
+                .collect()
+        };
+        let mut warnings: Vec<Value> = Vec::new();
+        let mut acknowledged: Vec<String> = Vec::new();
+        let mut unseen_tools: Vec<&ToolExecution> = Vec::new();
+        let mut awaiting_unknown = false;
+        if failure.is_none() && !unknown_tools.is_empty() {
+            match &seen_unknown_calls {
+                Some(seen) => {
+                    unseen_tools = unknown_tools
+                        .iter()
+                        .copied()
+                        .filter(|tool| !seen.contains(&tool.request.call.call_id))
+                        .collect();
+                    if unseen_tools.is_empty() {
+                        if reply.is_some() {
+                            for tool in &unknown_tools {
+                                acknowledged.push(tool.request.execution_id.clone());
+                                warnings.push(tool_warning(tool));
+                            }
+                        }
+                    } else {
+                        awaiting_unknown = true;
+                    }
+                }
+                // No native state to show anything to a model: keep the old honest refusal.
+                None => {
+                    let calls: Vec<&str> = unknown_tools
+                        .iter()
+                        .map(|tool| tool.request.execution_id.as_str())
+                        .collect();
+                    failure = Some(format!("{UNKNOWN_OUTCOME} Calls: {}.", calls.join(", ")));
+                }
             }
         }
 
+        // Commit what the invocation recorded but did not flush — the step it opened just before
+        // the pause — and seal the run. The next tick resumes from the committed position, not a
+        // buffered one.
+        let mut state = agent
+            .agent()
+            .and_then(|react| react.state_handle().lock().ok().map(|state| state.clone()));
+        if awaiting_unknown {
+            match state.as_mut() {
+                // A pending tool call gets its synthetic answer folded in by the next tick; a
+                // notice there would sit between a tool call and its answer. A finished reply
+                // has no pending call, so the notice is what puts the unknown in front of the
+                // model.
+                Some(state) if crate::tool_facts::pending_calls(state).is_empty() => {
+                    append_unknown_outcome_notice(state, &unseen_tools);
+                }
+                Some(_) => {}
+                None => {
+                    // Without native state nothing can carry the notice into the next tick:
+                    // keep the honest failure instead of parking the turn forever.
+                    awaiting_unknown = false;
+                    let calls: Vec<&str> = unknown_tools
+                        .iter()
+                        .map(|tool| tool.request.execution_id.as_str())
+                        .collect();
+                    failure = Some(format!("{UNKNOWN_OUTCOME} Calls: {}.", calls.join(", ")));
+                }
+            }
+        }
+        if !warnings.is_empty() {
+            if let Some(message) = reply.as_mut() {
+                message.metadata.insert(
+                    agentscope_durable::TURN_WARNINGS_KEY.to_string(),
+                    serde_json::json!(warnings),
+                );
+            }
+        }
         // Close the native run with the status this invocation really reached: a host renders
         // the journal, and a run it never sees ending is indistinguishable from one that hung.
         // The recorder does not write these facts on its own (only a call that owns its recorder
         // does), so the tick that supplies it has to.
         let (status, detail) = if cancelled {
             ("cancelled", None)
-        } else if paused {
+        } else if paused || awaiting_unknown {
             ("suspended", None)
         } else if let Some(message) = failure.as_deref() {
             ("failed", Some(message))
@@ -626,12 +719,6 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         } else {
             ("failed", Some(NO_REPLY))
         };
-        // Commit what the invocation recorded but did not flush — the step it opened just before
-        // the pause — and seal the run. The next tick resumes from the committed position, not a
-        // buffered one.
-        let state = agent
-            .agent()
-            .and_then(|react| react.state_handle().lock().ok().map(|state| state.clone()));
         match state {
             Some(state) => recorder
                 .finish_with_error(&state, status, detail)
@@ -660,7 +747,7 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         }
         // A pause is the runtime's to complete when the lease is handed back; settling the reply
         // here would overwrite the pause the host asked for.
-        if paused {
+        if paused || awaiting_unknown {
             return Ok(());
         }
         if let Some(message) = failure {
@@ -670,7 +757,19 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         }
         let reply = reply.ok_or_else(|| DurableError::invalid(NO_REPLY))?;
         let output = serde_json::to_value(&reply)?;
-        self.settle(ctx, TurnStatus::Succeeded, output, None).await
+        if acknowledged.is_empty() {
+            self.settle(ctx, TurnStatus::Succeeded, output, None).await
+        } else {
+            agentscope_durable::harness_adapter::settle_turn_acknowledging(
+                ctx.backend.as_ref(),
+                &ctx.lease,
+                TurnStatus::Succeeded,
+                output,
+                None,
+                acknowledged,
+            )
+            .await
+        }
     }
 }
 
@@ -684,6 +783,19 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
 /// give is recorded as `UNKNOWN`, which keeps the turn from claiming success it cannot prove).
 /// The frame is re-read only when a result was accepted.
 ///
+/// Whether a tool this turn dispatched is still running inside the invocation.
+///
+/// A tool only gets `attempted` when its dispatch was committed, and a result only once the
+/// effect reported one, so `attempted && result.is_none()` is the effect a pause would
+/// otherwise abandon mid-flight. A deferred (offloaded) call already carries its placeholder
+/// result and is settled through its executor instead.
+fn has_dispatched_in_flight(frame: &agentscope_durable::Frame) -> bool {
+    frame
+        .tools
+        .iter()
+        .any(|tool| tool.dispatch_attempted && tool.result.is_none())
+}
+
 async fn resolve_offloaded_effects(ctx: &HarnessContext) -> Result<agentscope_durable::Frame> {
     let mut frame = ctx.backend.frame(&ctx.lease).await?;
     let deferred: Vec<agentscope_durable::ExecutionRequest> = frame
@@ -1033,6 +1145,98 @@ fn tool_result_block(call: &ToolUseBlock, result: &ExecutionResult) -> ContentBl
     ContentBlock::ToolResult(ToolResultBlock::new(&call.id, &call.name, content).with_state(state))
 }
 
+/// Call ids of unknown tool outcomes the model has been (or is about to be) shown.
+///
+/// A committed tool result block in the `Interrupted` state is exactly what `result_of` maps
+/// to `Unknown`: having one in context means the model saw the outcome's uncertainty. The
+/// synthetic notice appended when an unknown first appears names its calls in metadata, so a
+/// tick where the model was told about outcomes with no committed result block (an offloaded
+/// effect that resolved to `Unknown` after the reply) sees them as shown too.
+fn unknown_outcomes_seen(state: &AgentState) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    for message in state.context() {
+        for block in message.tool_result_blocks() {
+            if block.state == ToolResultState::Interrupted {
+                if let Some(call_id) = &block.id {
+                    seen.insert(call_id.clone());
+                }
+            }
+        }
+        if let Some(Value::Array(named)) = message.metadata().get(UNKNOWN_OUTCOME_NOTICE_KEY) {
+            seen.extend(named.iter().filter_map(Value::as_str).map(str::to_string));
+        }
+    }
+    seen
+}
+
+/// Puts the unknown calls a final reply did not see in front of the model.
+///
+/// The turn yields instead of settling: the next tick resumes from this state, sees the
+/// notice, and answers for the unconfirmed calls — retrying what is safe or telling the user
+/// what is still unknown. The synthetic marker keeps renderers from showing it as a user
+/// message.
+fn append_unknown_outcome_notice(state: &mut AgentState, unknown: &[&ToolExecution]) {
+    if unknown.is_empty() {
+        return;
+    }
+    let calls: BTreeSet<&str> = unknown
+        .iter()
+        .map(|tool| tool.request.call.call_id.as_str())
+        .collect();
+    let already = state.context().iter().any(|message| {
+        message
+            .metadata()
+            .get(UNKNOWN_OUTCOME_NOTICE_KEY)
+            .and_then(Value::as_array)
+            .is_some_and(|named| {
+                let named: BTreeSet<&str> = named.iter().filter_map(Value::as_str).collect();
+                calls.is_subset(&named)
+            })
+    });
+    if already {
+        return;
+    }
+    let listed = unknown
+        .iter()
+        .map(|tool| {
+            format!(
+                "- {} (callId: {}, executionId: {})",
+                tool.request.call.name, tool.request.call.call_id, tool.request.execution_id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!(
+        "[system note] 以下工具调用的执行结果未能确认（可能已执行，也可能没有执行），请先不要假设它们成功或失败：\n{listed}\n在给出最终答复前：对确认安全、幂等的操作可以重试；否则请直接告诉用户哪些调用结果未确认、建议如何核实，避免重复执行可能有副作用的操作。"
+    );
+    let message = Msg::builder()
+        .role(MsgRole::User)
+        .content(vec![ContentBlock::Text(TextBlock::new(text))])
+        .metadata_entry(Msg::METADATA_SYNTHETIC, Value::Bool(true))
+        .metadata_entry(UNKNOWN_OUTCOME_NOTICE_KEY, serde_json::json!(calls))
+        .build();
+    state.context_mut().push(message);
+}
+
+/// The warning a settled reply carries for one unknown tool outcome.
+fn tool_warning(tool: &ToolExecution) -> Value {
+    let mut warning = serde_json::json!({
+        "kind": "unknown_tool_outcome",
+        "callId": tool.request.call.call_id,
+        "toolName": tool.request.call.name,
+        "executionId": tool.request.execution_id,
+    });
+    if let Some(error) = tool
+        .result
+        .as_ref()
+        .and_then(|result| result.error.as_deref())
+        .filter(|error| !error.is_empty())
+    {
+        warning["message"] = Value::String(error.to_string());
+    }
+    warning
+}
+
 /// The identity of the invocation this tick owns.
 ///
 /// It is deterministic per lease (one run per claim), which is what the execution host needs to
@@ -1137,15 +1341,16 @@ mod tests {
     use agentscope_core::state::AgentState;
     use agentscope_durable::backend::TxnBackend;
     use agentscope_durable::executor::{Executor, ExecutorCapabilities, ExecutorRegistry};
-    use agentscope_durable::harness_adapter::settle_turn;
+    use agentscope_durable::harness_adapter::{settle_turn, settle_turn_acknowledging};
     use agentscope_durable::types::*;
     use agentscope_durable::{ExecutionState, Result, SessionBackend};
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
     use super::{
-        answer_known_tool_results, resolve_offloaded_effects, resume_interrupted_output,
-        run_delegations, settle_cancelled_effects, HarnessContext, INTERRUPTED_CALL_KEY,
+        answer_known_tool_results, append_unknown_outcome_notice, has_dispatched_in_flight,
+        resolve_offloaded_effects, resume_interrupted_output, run_delegations,
+        settle_cancelled_effects, unknown_outcomes_seen, HarnessContext, INTERRUPTED_CALL_KEY,
         STATE_VERSION,
     };
 
@@ -1702,6 +1907,145 @@ mod tests {
             frame.tools[0].result.as_ref().map(|result| result.state),
             Some(ExecutionState::Succeeded),
             "a cancel must not rewrite an effect that already happened"
+        );
+    }
+
+    #[test]
+    fn a_synthetic_interrupted_result_counts_as_a_seen_unknown() {
+        let mut state = state_with_tool_call("call-1");
+        assert!(unknown_outcomes_seen(&state).is_empty());
+        answer_known_tool_results(&mut state, &[execution("call-1", ExecutionState::Unknown)]);
+        assert!(unknown_outcomes_seen(&state).contains("call-1"));
+    }
+
+    #[test]
+    fn the_unknown_notice_is_added_once_and_marks_the_call_seen() {
+        let mut state = state_with_tool_call("call-1");
+        let tool = execution("call-1", ExecutionState::Unknown);
+        append_unknown_outcome_notice(&mut state, &[&tool]);
+        let context_len = state.context().len();
+        append_unknown_outcome_notice(&mut state, &[&tool]);
+        assert_eq!(state.context().len(), context_len, "notice is not repeated");
+        assert!(unknown_outcomes_seen(&state).contains("call-1"));
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_unknown_settles_the_turn_as_success() {
+        let (backend, lease) = offloaded_turn(ExecutionState::Unknown).await;
+        let execution_id = backend.frame(&lease).await.expect("frame").tools[0]
+            .request
+            .execution_id
+            .clone();
+        let output = json!({ "reply": "done, but one tool result is unconfirmed" });
+
+        // Without the acknowledgement the same ending stays refused: an unknown outcome only
+        // counts as seen when the ending names it.
+        let refused = settle_turn(
+            backend.as_ref(),
+            &lease,
+            TurnStatus::Succeeded,
+            output.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.expect_err("unacknowledged unknown").code(),
+            agentscope_durable::ErrorCode::Invalid
+        );
+
+        settle_turn_acknowledging(
+            backend.as_ref(),
+            &lease,
+            TurnStatus::Succeeded,
+            output,
+            None,
+            vec![execution_id],
+        )
+        .await
+        .expect("acknowledged ending");
+        let turn = backend
+            .turn(&lease.thread, &lease.turn_id)
+            .await
+            .expect("turn");
+        assert_eq!(turn.status, TurnStatus::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn acknowledging_a_tool_with_a_known_outcome_is_refused() {
+        let (backend, lease) = offloaded_turn(ExecutionState::Failed).await;
+        let execution_id = backend.frame(&lease).await.expect("frame").tools[0]
+            .request
+            .execution_id
+            .clone();
+        let refused = settle_turn_acknowledging(
+            backend.as_ref(),
+            &lease,
+            TurnStatus::Succeeded,
+            json!({ "reply": "done" }),
+            None,
+            vec![execution_id],
+        )
+        .await;
+        assert_eq!(
+            refused.expect_err("known outcome cannot be acknowledged").code(),
+            agentscope_durable::ErrorCode::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn an_offloaded_call_is_in_flight_until_its_result_is_recorded() {
+        let backend = Arc::new(TxnBackend::in_memory());
+        let key = SessionKey::new("ns", "session").expect("session key");
+        backend
+            .create(SessionSpec {
+                key: key.clone(),
+                primary_binding: ThreadBinding::new("harness-a", "def-1", STATE_VERSION)
+                    .expect("binding"),
+                metadata: Value::Null,
+            })
+            .await
+            .expect("create session");
+        let thread = ThreadKey::new(key, "main").expect("thread key");
+        backend
+            .submit(&thread, "req-1", json!({ "text": "go" }))
+            .await
+            .expect("submit");
+        let lease = backend
+            .claim(&thread, "owner-a", Duration::from_secs(30))
+            .await
+            .expect("claim")
+            .expect("a claimable turn");
+        backend.prepare_run(&lease, "req-1").await.expect("run");
+        let frame = backend.frame(&lease).await.expect("frame");
+        let call = ToolCall::new("call-1", "local", "shell_execute", json!({ "cmd": "ls" }))
+            .expect("call");
+        let mut intent = Commit::new("intent", frame.turn.revision, TurnStatus::Running);
+        intent.checkpoint = crate::checkpoint::encode(&AgentState::default()).expect("checkpoint");
+        intent.tools = vec![call];
+        backend.commit(&lease, intent).await.expect("tool intent");
+        let execution_id = format!("{}:call-1", lease.turn_id);
+        backend
+            .begin_dispatch(&lease, &execution_id)
+            .await
+            .expect("dispatch");
+
+        let frame = backend.frame(&lease).await.expect("frame");
+        assert!(
+            has_dispatched_in_flight(&frame),
+            "a dispatched call without a result is still in flight"
+        );
+        backend
+            .accept_result(
+                &thread,
+                &execution_id,
+                ExecutionResult::succeeded(json!("done")),
+            )
+            .await
+            .expect("result");
+        let frame = backend.frame(&lease).await.expect("frame");
+        assert!(
+            !has_dispatched_in_flight(&frame),
+            "the recorded result ends the in-flight wait"
         );
     }
 }

@@ -107,12 +107,26 @@ impl Executor for OffloadedToolEffects {
                 if record.status == AsyncToolRecord::RUNNING {
                     let age = chrono::Utc::now().signed_duration_since(record.created_at);
                     if age.num_minutes() >= STALE_OFFLOAD_MINUTES {
-                        let _ = self.registry.mark_timeout(&record.id).await;
-                        return Ok(ExecutionResult::unknown(format!(
-                            "The background tool reported no result for {} minutes; it was \
-                             marked as timed out",
-                            age.num_minutes()
-                        )));
+                        // The process that owned the offloaded call is gone: a record still
+                        // RUNNING this long cannot report a result. Mark it terminal and give
+                        // the turn a definite failure instead of yielding Unknown forever.
+                        return match self.registry.mark_timeout(&record.id).await {
+                            Ok(()) => Ok(ExecutionResult {
+                                state: ExecutionState::Failed,
+                                handle: Some(record.id.clone()),
+                                result: serde_json::Value::Null,
+                                error: Some(format!(
+                                    "The background tool reported no result for {} minutes; it \
+                                     was marked as timed out",
+                                    age.num_minutes()
+                                )),
+                            }),
+                            Err(error) => Ok(ExecutionResult::unknown(format!(
+                                "The background tool reported no result for {} minutes and could \
+                                 not be marked as timed out: {error}",
+                                age.num_minutes()
+                            ))),
+                        };
                     }
                 }
                 ExecutionResult::unknown(format!(
@@ -229,12 +243,23 @@ mod tests {
     }
 
     #[test]
-    fn a_long_running_record_is_marked_timed_out_and_stays_unknown() {
-        // The offload's process is gone; the registry entry must not stay RUNNING forever. The
-        // query still cannot claim success, but the next one sees TIMEOUT and settles as Failed.
+    fn a_long_running_record_is_marked_timed_out_and_reported_failed() {
+        // The offload's process is gone; the registry entry must not stay RUNNING forever and
+        // the turn must get a definite answer instead of another Unknown yield.
         let mut stale = record("call-1", AsyncToolRecord::RUNNING);
         stale.created_at = chrono::Utc::now() - chrono::Duration::minutes(11);
-        assert_eq!(query_state(vec![stale]), ExecutionState::Unknown);
+        let executor = OffloadedToolEffects::new(
+            Arc::new(FixedRegistry { records: vec![stale] }),
+            "session-1",
+        );
+        let result = futures::executor::block_on(executor.query(&request("call-1")))
+            .expect("query");
+        assert_eq!(result.state, ExecutionState::Failed);
+        assert_eq!(result.handle.as_deref(), Some("call-1"));
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("marked as timed out")));
     }
 
     #[test]

@@ -100,6 +100,7 @@ pub(super) fn commit(
         }
         apply_results(txn, &mut state, &mut turn, lease, &command)?;
         apply_consumed(txn, &mut state, &mut turn, lease, &command)?;
+        apply_acknowledged_unknowns(&mut turn, &command)?;
         let previous = turn.status;
         let next = derive_status(&turn, &command)?;
         write_checkpoint(txn, &mut thread, &command, next, checkpoint_seq)?;
@@ -581,6 +582,7 @@ fn apply_tools(
                 applied: false,
                 applied_at: None,
                 delegation: None,
+                acknowledged_unknown: false,
             },
         );
         turn.tool_order.push(execution_id.clone());
@@ -673,6 +675,28 @@ fn apply_consumed(
             "signal.applied",
             json!({ "signalId": signal_id }),
         )?;
+    }
+    Ok(())
+}
+
+/// Marks the unknown outcomes this commit reports as acknowledged warnings.
+///
+/// Only an `Unknown` result can be acknowledged: a result that already has a terminal outcome
+/// needs no warning, and an id this turn never recorded is an inconsistency between the
+/// adapter and the durable facts.
+fn apply_acknowledged_unknowns(turn: &mut TurnData, command: &Commit) -> Result<()> {
+    for execution_id in &command.acknowledged_unknowns {
+        let Some(tool) = turn.tools.get_mut(execution_id) else {
+            return Err(DurableError::invalid(
+                "Acknowledged tool does not belong to this turn",
+            ));
+        };
+        if tool.result_state() != ExecutionState::Unknown {
+            return Err(DurableError::invalid(
+                "Only an unknown tool outcome can be acknowledged",
+            ));
+        }
+        tool.acknowledged_unknown = true;
     }
     Ok(())
 }

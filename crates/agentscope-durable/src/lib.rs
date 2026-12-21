@@ -39,6 +39,11 @@ pub use execution_store::{
 };
 pub use executor::{Executor, ExecutorCapabilities, ExecutorRegistry, DEFAULT_EXECUTOR};
 pub use harness_adapter::{AdapterCapabilities, EventSink, HarnessAdapter, HarnessContext};
+
+/// Metadata key on a settled turn's `output` message carrying the warnings its adapter
+/// reported (an array of `{ kind, callId, toolName?, executionId?, message? }` objects).
+/// Protocol layers copy it to the client (`_meta.warnings`) next to the final reply.
+pub const TURN_WARNINGS_KEY: &str = "agentscope_turn_warnings";
 pub use job::{JobAction, JobCommand, JobFilter, JobPage, JobView};
 pub use preview::{emit_preview, Preview, PreviewSink};
 pub use runtime::{ActiveTurnCancellation, CancelTarget, DurableRuntime, TickOutcome};

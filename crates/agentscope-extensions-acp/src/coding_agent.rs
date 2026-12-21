@@ -1607,18 +1607,30 @@ impl AcpCodingAgent {
                         // is moved back into the registry.
                         let usage = session.turn_usage_response();
                         let paused = session.pause_pending();
+                        let warnings = session.turn_warnings_response();
                         registrar.register_session(session);
                         match outcome {
                             Ok(stop) => {
-                                let mut response = PromptResponse::new(stop).usage(usage);
                                 // A turn that finished before the pause request reached it answers
                                 // `end_turn`: the request is moot, not a pause to resume.
-                                if paused && stop == StopReason::Cancelled {
-                                    // ACP has no `paused` stop reason: the turn did not finish,
-                                    // so it answers `cancelled`. The marker is what separates a
-                                    // pause from a real cancellation for the client.
+                                let paused_stop = paused && stop == StopReason::Cancelled;
+                                let mut response = PromptResponse::new(stop).usage(usage);
+                                if paused_stop || !warnings.is_empty() {
                                     let mut meta = agent_client_protocol::v1::schema::Meta::new();
-                                    meta.insert("paused".to_string(), serde_json::json!(true));
+                                    if paused_stop {
+                                        // ACP has no `paused` stop reason: the turn did not
+                                        // finish, so it answers `cancelled`. The marker is what
+                                        // separates a pause from a real cancellation for the client.
+                                        meta.insert("paused".to_string(), serde_json::json!(true));
+                                    }
+                                    // Unknown tool outcomes the model was shown: the turn
+                                    // settled, and the client renders them next to the reply.
+                                    if !warnings.is_empty() {
+                                        meta.insert(
+                                            "warnings".to_string(),
+                                            serde_json::json!(warnings),
+                                        );
+                                    }
                                     response = response.meta(meta);
                                 }
                                 responder.respond(response)
@@ -2628,6 +2640,7 @@ where
             emit(notification);
         })
         .await;
+    let warnings = session.turn_warnings_response();
     match outcome {
         Ok(stop) => Ok(crate::ext::ExtResumeResult {
             turn_id,
@@ -2635,6 +2648,7 @@ where
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_string))
                 .unwrap_or_default(),
+            warnings,
         }),
         Err(error) => Err(agent_client_protocol::Error::internal_error().data(error)),
     }

@@ -62,6 +62,9 @@ pub struct DriverInput {
     /// Whether the client asked to pause. A turn that reports `interrupted` while this is set is
     /// left paused instead of being continued: the user's stop outranks the automatic resume.
     pub pause_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// Receives the warnings a finished turn reports (unknown tool outcomes the model was
+    /// shown). Shared with the session so the protocol layer can read them after the run.
+    pub warnings: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
 /// What a finished turn reports back to the protocol layer.

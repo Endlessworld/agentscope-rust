@@ -335,6 +335,7 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                         let usage = convert::usage_from_v1(session.turn_usage_response());
                         // Read before the session moves back into the registry.
                         let paused = session.pause_pending();
+                        let warnings = session.turn_warnings_response();
                         registrar.register_session(session);
                         let stop_reason = match outcome {
                             Ok(reason) => convert::stop_reason_from_v1(reason),
@@ -367,10 +368,16 @@ pub(crate) fn handlers(agent: Arc<AcpCodingAgent>) -> DynConnectTo<Client> {
                         // foreground work, so it reports `cancelled` in an idle snapshot. The
                         // `_meta.paused` marker is what separates "resumable pause" from a real
                         // cancellation; a turn that finished before the request reached it
-                        // reports its real stop reason and carries no marker.
-                        if paused_stop {
+                        // reports its real stop reason and carries no marker. Unknown tool
+                        // outcomes the model was shown ride along as `_meta.warnings`.
+                        if paused_stop || !warnings.is_empty() {
                             let mut meta = v2::Meta::new();
-                            meta.insert("paused".to_string(), serde_json::json!(true));
+                            if paused_stop {
+                                meta.insert("paused".to_string(), serde_json::json!(true));
+                            }
+                            if !warnings.is_empty() {
+                                meta.insert("warnings".to_string(), serde_json::json!(warnings));
+                            }
                             idle = idle.meta(meta);
                         }
                         // The final idle carries the stop reason: it has to reach the

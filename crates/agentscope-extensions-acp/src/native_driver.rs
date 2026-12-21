@@ -556,6 +556,7 @@ mod tests {
                     closed: Arc::new(AtomicBool::new(false)),
                     cancellation: None,
                     pause_requested: Arc::new(AtomicBool::new(false)),
+                    warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
                     caps: crate::turn_driver::PromptCaps {
                         supports_notices: false,
                         supports_plan_operations: false,
@@ -586,6 +587,7 @@ mod tests {
                     closed: Arc::new(AtomicBool::new(false)),
                     cancellation: None,
                     pause_requested: Arc::new(AtomicBool::new(false)),
+                    warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
                     caps: crate::turn_driver::PromptCaps {
                         supports_notices: false,
                         supports_plan_operations: false,

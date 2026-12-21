@@ -125,6 +125,22 @@ pub async fn settle_turn(
     output: Value,
     error: Option<String>,
 ) -> Result<()> {
+    settle_turn_acknowledging(backend, lease, status, output, error, Vec::new()).await
+}
+
+/// Like [`settle_turn`], with unknown tool outcomes the ending reports as known warnings.
+///
+/// `acknowledged_unknowns` names execution ids whose result stays `Unknown` while the turn
+/// still reports success. The final commit applies them before the status guards, so an id
+/// that does not name an unknown tool of this turn is refused like any inconsistent commit.
+pub async fn settle_turn_acknowledging(
+    backend: &dyn SessionBackend,
+    lease: &Lease,
+    status: TurnStatus,
+    output: Value,
+    error: Option<String>,
+    acknowledged_unknowns: Vec<String>,
+) -> Result<()> {
     let turn = backend.turn(&lease.thread, &lease.turn_id).await?;
     if turn.status.terminal() {
         if turn.status == status {
@@ -171,6 +187,7 @@ pub async fn settle_turn(
     commit.checkpoint = frame.checkpoint.clone();
     commit.output = output;
     commit.error = error;
+    commit.acknowledged_unknowns = acknowledged_unknowns;
     backend.commit(lease, commit).await?;
     Ok(())
 }

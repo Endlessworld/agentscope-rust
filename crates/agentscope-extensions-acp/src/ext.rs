@@ -447,6 +447,9 @@ pub struct ExtResumeResult {
     pub turn_id: String,
     /// The ACP stop reason of the turn, once it settled.
     pub stop_reason: String,
+    /// Warnings the resumed turn reported (unknown tool outcomes the model was shown).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<serde_json::Value>,
 }
 
 /// An incoming `_acp_extends/session/resume` request.
@@ -919,6 +922,7 @@ mod tests {
         let value = ExtResumeResult {
             turn_id: "turn_1".into(),
             stop_reason: "end_turn".into(),
+            warnings: Vec::new(),
         }
         .into_json(RESUME_METHOD)
         .unwrap();

@@ -318,6 +318,10 @@ pub(crate) struct ToolData {
     pub applied_at: Option<RunStepRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<DelegationLink>,
+    /// An `Unknown` result the model has been shown: the turn may report success with a
+    /// warning instead of refusing it. Absent on every record written before warnings existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledged_unknown: bool,
 }
 
 impl ToolData {
@@ -476,9 +480,9 @@ impl TurnData {
     /// Such an effect can never be applied, so a turn holding one must not report success; it
     /// can only be accepted as unknown and ended as failed or cancelled.
     pub fn unknown_tool(&self) -> bool {
-        self.tools
-            .values()
-            .any(|tool| tool.result_state() == ExecutionState::Unknown)
+        self.tools.values().any(|tool| {
+            tool.result_state() == ExecutionState::Unknown && !tool.acknowledged_unknown
+        })
     }
 
     pub fn unapplied_tool(&self) -> bool {

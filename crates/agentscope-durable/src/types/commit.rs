@@ -292,6 +292,11 @@ pub struct Commit {
     pub applied_results: Vec<AppliedResult>,
     #[serde(default)]
     pub consumed_signals: Vec<String>,
+    /// Unknown tool outcomes the turn reports as understood warnings instead of refusing
+    /// success. Applied after this commit's results; each id must name a tool of this turn
+    /// whose result is still `Unknown`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged_unknowns: Vec<String>,
     #[serde(default)]
     pub events: Vec<EventInput>,
     pub status: TurnStatus,
@@ -337,6 +342,7 @@ impl Commit {
             results: Vec::new(),
             applied_results: Vec::new(),
             consumed_signals: Vec::new(),
+            acknowledged_unknowns: Vec::new(),
             events: Vec::new(),
             status,
             waiting: None,
@@ -362,6 +368,9 @@ impl Commit {
             tool.validate()?;
         }
         for execution_id in &self.dispatches {
+            super::execution::check_execution_id(execution_id)?;
+        }
+        for execution_id in &self.acknowledged_unknowns {
             super::execution::check_execution_id(execution_id)?;
         }
         for record in &self.results {
