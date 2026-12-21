@@ -384,8 +384,10 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
     let mut builder = HarnessAgent::builder()
         .name("agentscope-coding-agent")
         .model(model)
-        // `cache_control` 断点：Anthropic Messages 与 OpenAI Responses 端点支持；
-        // ChatCompletions 兼容网关可能拒绝未知字段，仍按协议闸门关闭。
+        // `cache_control` 断点按协议闸门开启（ChatCompletions 兼容网关可能拒绝未知字段）。
+        // 注：当前 `ProtocolImplementations::new()` 下 Messages / Responses 均由 SDK 适配器
+        // 提供，不消费 `cache_control`（保持 no-op）；切到 `full_capability()` 前须先解决
+        // `openai_official` 对 `options.cache_control` 的拒绝。
         .prompt_cache(matches!(
             protocol,
             ApiProtocol::Messages | ApiProtocol::Responses

@@ -446,8 +446,9 @@ impl DockerSandbox {
     /// `fresh_initialization` marks a workspace built from scratch in this start (Branch D,
     /// including a snapshot restore that degraded to a fresh workspace). Java #4716 needed the
     /// flag because a cold start could skip a projection whose stored hash merely looked
-    /// unchanged; here [`projection_replay_required`] keeps the replay unconditional, so a
-    /// fresh workspace can never skip the host definitions because of a matching hash.
+    /// unchanged; the replay here is unconditional, so a fresh workspace can never skip the
+    /// host definitions because of a matching hash, and a preserved or snapshot-restored
+    /// workspace cannot keep a sandbox-side rewrite (#3388).
     async fn replay_host_projection(&mut self, fresh_initialization: bool) -> Result<()> {
         let Some(spec) = self.docker().workspace_spec.clone() else {
             return Ok(());
@@ -455,15 +456,6 @@ impl DockerSandbox {
         let Some(payload) = projection_payload(&spec)? else {
             return Ok(());
         };
-        let stored_hash = self.docker().workspace_projection_hash.clone();
-        if !projection_replay_required(fresh_initialization, stored_hash.as_deref(), &payload.hash)
-        {
-            debug!(
-                "[sandbox-docker] Host projection unchanged, skipping replay: hash={}",
-                payload.hash
-            );
-            return Ok(());
-        }
         debug!(
             "[sandbox-docker] Replaying host projection: {} files, hash={}, fresh={}",
             payload.file_count, payload.hash, fresh_initialization
@@ -1079,21 +1071,6 @@ fn is_fresh_initialization(root_present: bool, restored_from_snapshot: bool) -> 
     !root_present && !restored_from_snapshot
 }
 
-/// Whether the host projection must be hydrated during this start.
-///
-/// Unconditional on purpose: a fresh workspace has no host copy to keep (Java #4716: a cold
-/// start must never skip a projection because the stored hash happens to match), and a
-/// preserved or snapshot-restored workspace must not keep a sandbox-side rewrite of
-/// `AGENTS.md` / `skills/` either (#3388). Keeping the decision in one place means any future
-/// hash-based skip has to honour both rules.
-fn projection_replay_required(
-    _fresh_initialization: bool,
-    _stored_hash: Option<&str>,
-    _current_hash: &str,
-) -> bool {
-    true
-}
-
 /// Joins a container-absolute workspace root with a workspace-relative path.
 fn workspace_path(root: &str, relative: &str) -> String {
     let relative = relative.replace('\\', "/");
@@ -1337,15 +1314,6 @@ mod tests {
         assert!(is_fresh_initialization(false, false));
         assert!(!is_fresh_initialization(false, true));
         assert!(!is_fresh_initialization(true, false));
-
-        // A cold start must replay the host projection even when the stored hash matches the
-        // current one (Java #4716): the workspace has no host copy to keep.
-        assert!(projection_replay_required(true, Some("same"), "same"));
-        // Preserved and snapshot-restored workspaces keep the unconditional replay, so a
-        // sandbox-side rewrite of AGENTS.md cannot survive into the next start (#3388).
-        assert!(projection_replay_required(false, Some("same"), "same"));
-        assert!(projection_replay_required(false, Some("old"), "new"));
-        assert!(projection_replay_required(false, None, "new"));
     }
 
     #[test]

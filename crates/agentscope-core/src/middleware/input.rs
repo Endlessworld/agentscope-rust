@@ -228,12 +228,27 @@ impl ActingResultsHandle {
     /// `AsyncToolMiddleware.emitPlaceholderAndComplete`, which emits
     /// `ToolResultEndEvent(..., ToolResultState.SUCCESS)` for its placeholder.
     pub fn record_placeholder(&self, call: &ToolUseBlock, text: &str) {
+        self.record_placeholder_with_state(call, text, ToolResultState::Success);
+    }
+
+    /// Records a failed placeholder for a call a middleware answered itself
+    /// because its own input was rejected before anything applied.
+    pub fn record_error_placeholder(&self, call: &ToolUseBlock, text: &str) {
+        self.record_placeholder_with_state(call, text, ToolResultState::Error);
+    }
+
+    fn record_placeholder_with_state(
+        &self,
+        call: &ToolUseBlock,
+        text: &str,
+        state: ToolResultState,
+    ) {
         let block = ToolResultBlock {
             id: Some(call.id.clone()),
             name: Some(call.name.clone()),
             output: vec![ContentBlock::Text(TextBlock::new(text))],
             metadata: Default::default(),
-            state: ToolResultState::Success,
+            state,
         };
         let mut inner = self.0.lock().unwrap();
         inner.push_first(&block);

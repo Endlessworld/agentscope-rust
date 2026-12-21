@@ -54,6 +54,14 @@ impl ModelProvider for DashScopeModelProvider {
     }
 
     fn create(&self, ctx: ModelCreationContext) -> Result<Arc<dyn Model>> {
+        Ok(Arc::new(self.create_model(ctx)?))
+    }
+}
+
+impl DashScopeModelProvider {
+    /// Builds the concrete model (kept apart from the trait entry so tests can
+    /// inspect provider-level options on the returned [`DashScopeChatModel`]).
+    fn create_model(&self, ctx: ModelCreationContext) -> Result<DashScopeChatModel> {
         let model_name = Self::strip_prefix(&ctx.model);
         if !self.supports(&ctx.model) || model_name.is_empty() {
             return Err(Error::Model(format!(
@@ -103,6 +111,14 @@ impl ModelProvider for DashScopeModelProvider {
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
 
+        // `preserveThinking` (Java `DashScopeChatModel.Builder#preserveThinking`): opt-in
+        // replay of historical assistant thinking as `reasoning_content`. Absent keeps
+        // the model default (`None`: neither replay nor send the parameter).
+        let preserve_thinking = options
+            .additional_body_params
+            .remove("preserveThinking")
+            .and_then(|value| value.as_bool());
+
         // Model-level knobs (`enableSearch` / `searchOptions` /
         // `enableCodeInterpreter` / `multimodalModelPatterns` /
         // `nativeStructuredOutput` / `nativeStructuredOutputWithTools`). They are
@@ -151,6 +167,7 @@ impl ModelProvider for DashScopeModelProvider {
                 .with_stream(ctx.stream.unwrap_or(true))
                 .with_endpoint_type(endpoint_type)
                 .with_enable_thinking(ctx.enable_thinking)
+                .with_preserve_thinking(preserve_thinking)
                 .with_context_window_size(context_window_size)
                 .with_multi_agent_formatter(multi_agent_prompt)
                 .with_enable_search(enable_search)
@@ -163,7 +180,7 @@ impl ModelProvider for DashScopeModelProvider {
             Some(search_options) => model.with_search_options(search_options),
             None => model,
         };
-        Ok(Arc::new(model))
+        Ok(model)
     }
 }
 
@@ -219,6 +236,31 @@ mod tests {
         let model = provider.create(ctx).unwrap();
         assert!(!model.supports_native_structured_output());
         assert!(!model.supports_native_structured_output_with_tools());
+    }
+
+    #[test]
+    fn preserve_thinking_option_is_consumed_from_the_provider() {
+        let provider = DashScopeModelProvider::new();
+        let mut options = agentscope_core::GenerateOptions::default();
+        options
+            .additional_body_params
+            .insert("preserveThinking".to_string(), serde_json::json!(true));
+        let ctx = ModelCreationContext::new("dashscope", "qwen-plus")
+            .api_key("sk")
+            .options(options);
+        assert_eq!(
+            provider.create_model(ctx).unwrap().preserve_thinking(),
+            Some(true)
+        );
+
+        let default_ctx = ModelCreationContext::new("dashscope", "qwen-plus").api_key("sk");
+        assert_eq!(
+            provider
+                .create_model(default_ctx)
+                .unwrap()
+                .preserve_thinking(),
+            None
+        );
     }
 
     #[test]

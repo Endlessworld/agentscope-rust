@@ -309,6 +309,14 @@ impl StudioManagerBuilder {
     }
 }
 
+/// Serializes tests that drive the process-global [`StudioManager`] slot (also used by
+/// other test modules whose paths touch the same global state, e.g. telemetry extractors).
+#[cfg(test)]
+pub(crate) fn manager_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -316,12 +324,6 @@ mod tests {
 
     use super::*;
     use crate::studio::http::testing::{Outcome, ScriptedTransport};
-
-    /// Serializes tests that drive the process-global [`StudioManager`] slot.
-    fn manager_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     /// A transport that records connects and closes and always reports a ready connection.
     #[derive(Debug, Default)]

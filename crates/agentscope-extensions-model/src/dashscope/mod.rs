@@ -22,8 +22,8 @@ pub use converter::{
 pub use converter::{
     build_request, is_multimodal_model, merge_conversation, merge_multimodal_conversation,
     role_str, to_dashscope_messages, to_dashscope_tools, to_multi_agent_messages,
-    to_tool_choice_value, DEFAULT_BASE_URL, MULTIMODAL_GENERATION_ENDPOINT,
-    TEXT_GENERATION_ENDPOINT,
+    to_multi_agent_messages_with_preserve_thinking, to_tool_choice_value, DEFAULT_BASE_URL,
+    MULTIMODAL_GENERATION_ENDPOINT, TEXT_GENERATION_ENDPOINT,
 };
 
 /// Default conversation-history prompt for the multi-agent formatter.

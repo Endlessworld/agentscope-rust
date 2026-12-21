@@ -142,6 +142,11 @@ impl DashScopeChatModel {
         self.multi_agent_prompt.is_some()
     }
 
+    /// The configured thinking-replay opt-in (`None` when unset).
+    pub fn preserve_thinking(&self) -> Option<bool> {
+        self.preserve_thinking
+    }
+
     /// Sets the default options merged under every request.
     pub fn with_default_options(mut self, options: GenerateOptions) -> Self {
         self.default_options = options;
@@ -341,11 +346,12 @@ impl DashScopeChatModel {
         }
         let force_multimodal = self.requires_multimodal_api();
         let ds_messages = match &self.multi_agent_prompt {
-            Some(prompt) => super::converter::to_multi_agent_messages(
+            Some(prompt) => super::converter::to_multi_agent_messages_with_preserve_thinking(
                 messages,
                 force_multimodal,
                 prompt,
                 options,
+                self.preserve_thinking == Some(true),
             )?,
             None => to_dashscope_messages_with_options_and_preserve_thinking(
                 messages,

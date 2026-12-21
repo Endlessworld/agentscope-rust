@@ -28,7 +28,7 @@ use futures::StreamExt;
 
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::event::{AgentEvent, AgentEventType};
-use agentscope_core::message::{JsonMap, Msg, MsgRole};
+use agentscope_core::message::{JsonMap, Msg, MsgRole, ToolResultState};
 use agentscope_core::middleware::{
     ActingInput, EventStream, ExtensionPoint, Middleware, Next, ReasoningInput,
 };
@@ -332,7 +332,7 @@ impl Middleware for ContextPressureMiddleware {
         let mut applied = false;
         let mut events: Vec<AgentEvent> = Vec::new();
         for call in &compact_calls {
-            let (text, marker) = match parse_compact_request(&call.input) {
+            let (text, state, marker) = match parse_compact_request(&call.input) {
                 Ok(request) if !applied => {
                     applied = true;
                     results.compact_history(request.keep_last);
@@ -356,21 +356,27 @@ impl Middleware for ContextPressureMiddleware {
                             &request.summary,
                             None,
                         );
-                    (text, Some(marker))
+                    (text, ToolResultState::Success, Some(marker))
                 }
                 Ok(_) => {
                     let text = "会话压缩已在本轮生效：同一轮的第二次调用被忽略，请继续当前工作。"
                         .to_string();
                     results.record_placeholder(call, &text);
-                    (text, None)
+                    (text, ToolResultState::Success, None)
                 }
                 Err(error) => {
-                    let text = format!("会话压缩未生效：{error}");
-                    results.record_placeholder(call, &text);
-                    (text, None)
+                    // A failed call after this round's compaction applied must not tell the
+                    // model (or the client) that nothing took effect.
+                    let text = if applied {
+                        format!("本轮会话压缩已生效；此调用参数无效，未再次应用：{error}")
+                    } else {
+                        format!("会话压缩未生效：{error}")
+                    };
+                    results.record_error_placeholder(call, &text);
+                    (text, ToolResultState::Error, None)
                 }
             };
-            push_tool_result_events(&mut events, &call.id, &call.name, &text);
+            push_tool_result_events(&mut events, &call.id, &call.name, &text, state);
             if let Some(marker) = marker {
                 events.push(marker);
             }
@@ -380,18 +386,22 @@ impl Middleware for ContextPressureMiddleware {
         } else {
             next(ActingInput::with_results(other_calls, results))
         };
-        if events.is_empty() {
-            rest
-        } else {
-            Box::pin(futures::stream::iter(events.into_iter().map(Ok)).chain(rest))
-        }
+        // `compact_calls` is non-empty (the guard above returned otherwise), so every
+        // iteration pushed that call's lifecycle above: the events always lead the chain.
+        Box::pin(futures::stream::iter(events.into_iter().map(Ok)).chain(rest))
     }
 }
 
 /// Streams the lifecycle of a `compact_conversation` call this middleware answered
 /// itself: the agent loop never ran a tool handler for it, so without these events
 /// transports (e.g. ACP tool cards) would keep the call stuck in pending/in-progress.
-fn push_tool_result_events(events: &mut Vec<AgentEvent>, call_id: &str, name: &str, text: &str) {
+fn push_tool_result_events(
+    events: &mut Vec<AgentEvent>,
+    call_id: &str,
+    name: &str,
+    text: &str,
+    state: ToolResultState,
+) {
     let base = || {
         let mut fields = JsonMap::new();
         fields.insert(
@@ -418,9 +428,13 @@ fn push_tool_result_events(events: &mut Vec<AgentEvent>, call_id: &str, name: &s
         delta,
     ));
     let mut end = base();
+    let state = match state {
+        ToolResultState::Error => "ERROR",
+        _ => "SUCCESS",
+    };
     end.insert(
         "state".to_string(),
-        serde_json::Value::String("SUCCESS".to_string()),
+        serde_json::Value::String(state.to_string()),
     );
     events.push(AgentEvent::with_fields(AgentEventType::ToolResultEnd, end));
 }
@@ -795,6 +809,15 @@ mod tests {
         );
         let snapshot = results.snapshot();
         assert!(snapshot.compaction.is_none(), "nothing was cut");
+        assert_eq!(snapshot.results[0].state, ToolResultState::Error);
+        let end = events
+            .iter()
+            .find(|e| e.event_type() == AgentEventType::ToolResultEnd)
+            .expect("the malformed call completes its lifecycle");
+        assert_eq!(
+            end.data().fields.get("state").and_then(|v| v.as_str()),
+            Some("ERROR")
+        );
         let text = format!("{:?}", snapshot.results[0]);
         assert!(text.contains("summary"), "{text}");
         assert!(
@@ -958,6 +981,48 @@ mod tests {
         ctx.set_pinned_model(Arc::new(WindowModel(200_000)));
         run_reasoning_with_ctx(&middleware, &ctx, reasoning_input(vec![Msg::user("work")])).await;
         assert_eq!(middleware.threshold_tokens(), 1000);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_call_after_an_applied_one_does_not_negate_it() {
+        let middleware = middleware(1000, 3);
+        let results = agentscope_core::middleware::ActingResultsHandle::new();
+        let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
+        let stream = middleware.on_acting(
+            &RuntimeContext::new(),
+            ActingInput::with_results(
+                vec![
+                    compact_call(
+                        "call-1",
+                        serde_json::json!({"summary": "hand-over record", "keep_last": 4}),
+                    ),
+                    compact_call("call-2", serde_json::json!({})),
+                ],
+                results.clone(),
+            ),
+            next,
+        );
+        let events = drain(stream).await;
+        let states: Vec<&str> = events
+            .iter()
+            .filter(|e| e.event_type() == AgentEventType::ToolResultEnd)
+            .filter_map(|e| e.data().fields.get("state").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(states, vec!["SUCCESS", "ERROR"]);
+        let snapshot = results.snapshot();
+        assert!(
+            snapshot.compaction.is_some(),
+            "the first call still applied"
+        );
+        let second = snapshot
+            .results
+            .iter()
+            .find(|r| r.id.as_deref() == Some("call-2"))
+            .expect("the malformed call is recorded");
+        assert_eq!(second.state, ToolResultState::Error);
+        let text = format!("{second:?}");
+        assert!(text.contains("已生效"), "{text}");
+        assert!(!text.contains("未生效"), "{text}");
     }
 
     #[tokio::test]

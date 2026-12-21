@@ -420,7 +420,7 @@ impl Toolkit {
     pub fn has_tool_preset_parameter(&self, tool_name: &str, parameter_name: &str) -> bool {
         self.presets
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(tool_name)
             .is_some_and(|presets| presets.contains_key(parameter_name))
     }

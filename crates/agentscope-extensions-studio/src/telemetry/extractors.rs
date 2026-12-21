@@ -607,6 +607,8 @@ mod tests {
 
     #[test]
     fn common_attributes_empty_before_initialization() {
+        // Serialize with Studio tests that initialize the process-global hub/manager.
+        let _guard = crate::studio::manager_test_lock();
         assert!(get_common_attributes().is_empty());
     }
 

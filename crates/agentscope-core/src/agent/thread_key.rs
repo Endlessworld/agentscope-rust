@@ -25,8 +25,14 @@ impl ThreadKey {
         if agent_id.trim().is_empty() || session_id.trim().is_empty() {
             return Err(journal_error("Empty session identity"));
         }
+        // A blank user is anonymous (Java `normalizeUser`): the storage side
+        // normalizes the same way when listing, so the key written here must already
+        // point at the anonymous directory or the listed key would not round-trip.
+        let user_id = user_id
+            .map(Into::into)
+            .filter(|user: &String| !user.trim().is_empty());
         Ok(Self {
-            user_id: user_id.map(Into::into),
+            user_id,
             agent_id,
             session_id,
         })
@@ -106,6 +112,18 @@ mod tests {
     fn blank_identity_is_rejected() {
         assert!(ThreadKey::new(None::<String>, "  ", "s1").is_err());
         assert!(ThreadKey::new(None::<String>, "agent", "").is_err());
+    }
+
+    #[test]
+    fn a_blank_user_is_anonymous() {
+        let blank = ThreadKey::new(Some("   "), "agent", "s1").unwrap();
+        assert_eq!(blank.user_id, None);
+        assert_eq!(
+            blank.storage_path(),
+            ThreadKey::new(None::<String>, "agent", "s1")
+                .unwrap()
+                .storage_path()
+        );
     }
 
     #[test]

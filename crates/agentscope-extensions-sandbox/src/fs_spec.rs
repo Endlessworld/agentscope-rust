@@ -542,6 +542,27 @@ fn edit_locks() -> &'static EditLocks {
     LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Lexically normalizes a resolved path for use as an edit-lock key, so `a/./b`, `a//b`
+/// and `x/../a/b` share one lock instead of racing on the same file.
+fn normalize_lock_key(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let joined = segments.join("/");
+    if path.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 /// Serializes edits of one file within one sandbox and prunes the map entry once idle.
 struct EditLockGuard {
     key: (usize, String),
@@ -904,9 +925,11 @@ impl Filesystem for SandboxFilesystemAdapter {
         // file could each read the original text and the later write would drop the earlier
         // replacement. Serialize by (sandbox, resolved path) for the whole cycle — including
         // the native-transfer upload — mirroring Java `BaseSandboxFilesystem.ACTIVE_EDITS`.
-        let _edit_guard =
-            EditLockGuard::acquire((sandbox_identity(&self.sandbox), self.resolve_path(path)))
-                .await;
+        let _edit_guard = EditLockGuard::acquire((
+            sandbox_identity(&self.sandbox),
+            normalize_lock_key(&self.resolve_path(path)),
+        ))
+        .await;
         let current = self.read(ctx, path, 0, 0).await?;
         let text = decode_text(&current)?;
         let count = text.matches(old).count();
@@ -2169,6 +2192,14 @@ mod tests {
 
     fn workspace_ctx() -> RuntimeContext {
         RuntimeContext::new()
+    }
+
+    #[test]
+    fn edit_lock_keys_normalize_lexical_aliases_of_one_path() {
+        assert_eq!(normalize_lock_key("/w/a/./note.txt"), "/w/a/note.txt");
+        assert_eq!(normalize_lock_key("/w//a/note.txt"), "/w/a/note.txt");
+        assert_eq!(normalize_lock_key("/w/dir/../a/note.txt"), "/w/a/note.txt");
+        assert_eq!(normalize_lock_key("a/b"), "a/b");
     }
 
     #[tokio::test]

@@ -1227,14 +1227,36 @@ fn is_thinking_only(content: &[ContentBlock]) -> bool {
 /// Converts messages with multi-agent support, mirroring
 /// `DashScopeMultiAgentFormatter#doFormat` / `#formatMultiModal`.
 ///
-/// The leading system message stays separate, runs of tool messages keep normal
-/// conversion, and runs of plain agent messages merge into a single
-/// `<history>`-wrapped user message. Automatic cache control is applied last.
+/// Thinking replay is off by default; see
+/// [`to_multi_agent_messages_with_preserve_thinking`] for the opt-in form.
 pub fn to_multi_agent_messages(
     messages: Vec<Msg>,
     force_multimodal: bool,
     history_prompt: &str,
     options: &GenerateOptions,
+) -> Result<Vec<DashScopeMessage>> {
+    to_multi_agent_messages_with_preserve_thinking(
+        messages,
+        force_multimodal,
+        history_prompt,
+        options,
+        false,
+    )
+}
+
+/// [`to_multi_agent_messages`] with an explicit thinking-replay flag: when
+/// `preserve_thinking` is true, assistant `ThinkingBlock`s in tool sequences are
+/// replayed as `reasoning_content` (the model opts in via `Some(true)`).
+///
+/// The leading system message stays separate, runs of tool messages keep normal
+/// conversion, and runs of plain agent messages merge into a single
+/// `<history>`-wrapped user message. Automatic cache control is applied last.
+pub fn to_multi_agent_messages_with_preserve_thinking(
+    messages: Vec<Msg>,
+    force_multimodal: bool,
+    history_prompt: &str,
+    options: &GenerateOptions,
+    preserve_thinking: bool,
 ) -> Result<Vec<DashScopeMessage>> {
     let mut result: Vec<DashScopeMessage> = Vec::new();
     let mut injected: Vec<bool> = Vec::new();
@@ -1304,7 +1326,7 @@ pub fn to_multi_agent_messages(
             }
             GroupType::ToolSequence => {
                 let (mut converted, flags, group_directives) =
-                    to_dashscope_messages_flagged(group, multimodal, false)?;
+                    to_dashscope_messages_flagged(group, multimodal, preserve_thinking)?;
                 result.append(&mut converted);
                 injected.extend(flags);
                 directives.extend(group_directives);
@@ -2103,6 +2125,39 @@ mod tests {
             "search"
         );
         assert_eq!(out[1].role.as_deref(), Some("tool"));
+    }
+
+    #[test]
+    fn multi_agent_tool_sequence_replays_thinking_only_when_opted_in() {
+        let mut assistant = Msg::assistant("");
+        std::sync::Arc::make_mut(&mut assistant.content).insert(
+            0,
+            ContentBlock::Thinking(agentscope_core::ThinkingBlock::new("Need weather.")),
+        );
+        std::sync::Arc::make_mut(&mut assistant.content).push(ContentBlock::ToolUse(
+            ToolUseBlock::new("call-think", "get_weather", agentscope_core::JsonMap::new()),
+        ));
+        let messages = vec![assistant, Msg::tool("call-think", "get_weather", "sunny")];
+
+        let off = to_multi_agent_messages(
+            messages.clone(),
+            false,
+            "PROMPT",
+            &GenerateOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(off[0].reasoning_content, None);
+
+        let on = to_multi_agent_messages_with_preserve_thinking(
+            messages,
+            false,
+            "PROMPT",
+            &GenerateOptions::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(on[0].reasoning_content.as_deref(), Some("Need weather."));
+        assert_eq!(on[0].tool_calls.as_ref().map(|calls| calls.len()), Some(1));
     }
 
     // ---- Document input (qwen-long `fileid://`) ---------------------------

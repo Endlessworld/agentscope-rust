@@ -56,7 +56,10 @@ impl StudioMessageHook {
     /// Mirrors Java `StudioMessageHook#updateClient`: agents that already copied
     /// this hook instance follow the new initialization instead of going stale.
     pub fn update_client(&self, client: Arc<StudioClient>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.client = Some(client);
         state.active = true;
     }
@@ -66,7 +69,10 @@ impl StudioMessageHook {
     /// Mirrors Java `StudioMessageHook#deactivate`: agents that already copied this
     /// hook instance stop forwarding until [`update_client`](Self::update_client).
     pub fn deactivate(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.active = false;
         state.client = None;
     }
@@ -74,7 +80,10 @@ impl StudioMessageHook {
     /// Snapshot of the forwarding state: `None` when deactivated, `Some(None)` when
     /// active without a client.
     fn current_client(&self) -> Option<Option<Arc<StudioClient>>> {
-        let state = self.state.lock().unwrap();
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.active.then(|| state.client.clone())
     }
 }
