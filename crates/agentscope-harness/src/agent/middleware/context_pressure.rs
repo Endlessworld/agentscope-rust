@@ -24,7 +24,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use futures::StreamExt;
+
 use agentscope_core::agent::RuntimeContext;
+use agentscope_core::event::{AgentEvent, AgentEventType};
 use agentscope_core::message::{JsonMap, Msg, MsgRole};
 use agentscope_core::middleware::{
     ActingInput, EventStream, ExtensionPoint, Middleware, Next, ReasoningInput,
@@ -327,8 +330,9 @@ impl Middleware for ContextPressureMiddleware {
         // One compaction per round: a parallel second call must not replace the first
         // call's `keep_last` with a different one.
         let mut applied = false;
+        let mut events: Vec<AgentEvent> = Vec::new();
         for call in &compact_calls {
-            match parse_compact_request(&call.input) {
+            let (text, marker) = match parse_compact_request(&call.input) {
                 Ok(request) if !applied => {
                     applied = true;
                     results.compact_history(request.keep_last);
@@ -342,24 +346,83 @@ impl Middleware for ContextPressureMiddleware {
                     );
                     let text = self.applied_text(&request);
                     results.record_placeholder(call, &text);
+                    // Same in-band marker the retired `ConversationCompactionMiddleware`
+                    // emitted: hosts such as ACP translate it into capability-gated
+                    // compaction notifications, so the client sees the rewrite in the
+                    // very turn it happened.
+                    let marker =
+                        crate::agent::middleware::conversation_compaction::compaction_event(
+                            &self.agent_id,
+                            &request.summary,
+                            None,
+                        );
+                    (text, Some(marker))
                 }
                 Ok(_) => {
-                    results.record_placeholder(
-                        call,
-                        "会话压缩已在本轮生效：同一轮的第二次调用被忽略，请继续当前工作。",
-                    );
+                    let text = "会话压缩已在本轮生效：同一轮的第二次调用被忽略，请继续当前工作。"
+                        .to_string();
+                    results.record_placeholder(call, &text);
+                    (text, None)
                 }
                 Err(error) => {
-                    results.record_placeholder(call, &format!("会话压缩未生效：{error}"));
+                    let text = format!("会话压缩未生效：{error}");
+                    results.record_placeholder(call, &text);
+                    (text, None)
                 }
+            };
+            push_tool_result_events(&mut events, &call.id, &call.name, &text);
+            if let Some(marker) = marker {
+                events.push(marker);
             }
         }
-        if other_calls.is_empty() {
+        let rest: EventStream = if other_calls.is_empty() {
             Box::pin(futures::stream::empty())
         } else {
             next(ActingInput::with_results(other_calls, results))
+        };
+        if events.is_empty() {
+            rest
+        } else {
+            Box::pin(futures::stream::iter(events.into_iter().map(Ok)).chain(rest))
         }
     }
+}
+
+/// Streams the lifecycle of a `compact_conversation` call this middleware answered
+/// itself: the agent loop never ran a tool handler for it, so without these events
+/// transports (e.g. ACP tool cards) would keep the call stuck in pending/in-progress.
+fn push_tool_result_events(events: &mut Vec<AgentEvent>, call_id: &str, name: &str, text: &str) {
+    let base = || {
+        let mut fields = JsonMap::new();
+        fields.insert(
+            "tool_call_id".to_string(),
+            serde_json::Value::String(call_id.to_string()),
+        );
+        fields.insert(
+            "tool_name".to_string(),
+            serde_json::Value::String(name.to_string()),
+        );
+        fields
+    };
+    events.push(AgentEvent::with_fields(
+        AgentEventType::ToolResultStart,
+        base(),
+    ));
+    let mut delta = base();
+    delta.insert(
+        "delta".to_string(),
+        serde_json::Value::String(text.to_string()),
+    );
+    events.push(AgentEvent::with_fields(
+        AgentEventType::ToolResultTextDelta,
+        delta,
+    ));
+    let mut end = base();
+    end.insert(
+        "state".to_string(),
+        serde_json::Value::String("SUCCESS".to_string()),
+    );
+    events.push(AgentEvent::with_fields(AgentEventType::ToolResultEnd, end));
 }
 
 /// A boxed [`ContextPressureMiddleware`] that also keeps a host-side control handle.
@@ -446,6 +509,16 @@ mod tests {
 
     fn reasoning_input(messages: Vec<Msg>) -> ReasoningInput {
         ReasoningInput::new(messages, Vec::new(), GenerateOptions::default())
+    }
+
+    /// Drains an acting stream to completion (the intercept answers the tool call with
+    /// its lifecycle events plus the in-band compaction marker).
+    async fn drain(mut stream: EventStream) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        while let Some(item) = futures::StreamExt::next(&mut stream).await {
+            events.push(item.expect("event"));
+        }
+        events
     }
 
     /// Runs `on_reasoning` and returns the input the chain would have handed to the model.
@@ -588,7 +661,7 @@ mod tests {
         ctx.state = Some(Arc::clone(&state));
         let results = agentscope_core::middleware::ActingResultsHandle::new();
         let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
-        let mut stream = middleware.on_acting(
+        let stream = middleware.on_acting(
             &ctx,
             ActingInput::with_results(
                 vec![compact_call(
@@ -599,7 +672,8 @@ mod tests {
             ),
             next,
         );
-        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+        let events = drain(stream).await;
+        assert!(!events.is_empty(), "the intercept answers the call");
         assert_eq!(state.lock().unwrap().context().len(), 1);
     }
 
@@ -610,7 +684,7 @@ mod tests {
         let results = agentscope_core::middleware::ActingResultsHandle::new();
         let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
         let ctx = RuntimeContext::new();
-        let mut stream = middleware.on_acting(
+        let stream = middleware.on_acting(
             &ctx,
             ActingInput::with_results(
                 vec![compact_call(
@@ -621,7 +695,13 @@ mod tests {
             ),
             next,
         );
-        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+        let events = drain(stream).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type() == AgentEventType::ToolResultEnd),
+            "the intercepted call still completes as a tool result"
+        );
         let snapshot = results.snapshot();
         assert_eq!(
             snapshot.compaction,
@@ -640,7 +720,7 @@ mod tests {
         report(&middleware, 1200).await;
         let results = agentscope_core::middleware::ActingResultsHandle::new();
         let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
-        let mut stream = middleware.on_acting(
+        let stream = middleware.on_acting(
             &RuntimeContext::new(),
             ActingInput::with_results(
                 vec![compact_call("call-1", serde_json::json!({"summary": "s"}))],
@@ -648,7 +728,7 @@ mod tests {
             ),
             next,
         );
-        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+        assert!(!drain(stream).await.is_empty());
         // The request that caused the compaction is still large; it must not prompt again.
         report(&middleware, 1200).await;
         assert!(middleware.pending_reminder().is_none());
@@ -662,7 +742,7 @@ mod tests {
         let middleware = middleware(1000, 3);
         let results = agentscope_core::middleware::ActingResultsHandle::new();
         let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
-        let mut stream = middleware.on_acting(
+        let stream = middleware.on_acting(
             &RuntimeContext::new(),
             ActingInput::with_results(
                 vec![
@@ -679,7 +759,10 @@ mod tests {
             ),
             next,
         );
-        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+        let events = drain(stream).await;
+        assert!(events
+            .iter()
+            .any(|e| e.event_type() == AgentEventType::Custom));
         let snapshot = results.snapshot();
         assert_eq!(
             snapshot.compaction,
@@ -695,7 +778,7 @@ mod tests {
         report(&middleware, 1200).await;
         let results = agentscope_core::middleware::ActingResultsHandle::new();
         let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
-        let mut stream = middleware.on_acting(
+        let stream = middleware.on_acting(
             &RuntimeContext::new(),
             ActingInput::with_results(
                 vec![compact_call("call-1", serde_json::json!({}))],
@@ -703,7 +786,13 @@ mod tests {
             ),
             next,
         );
-        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+        let events = drain(stream).await;
+        assert!(
+            events
+                .iter()
+                .all(|e| e.event_type() != AgentEventType::Custom),
+            "nothing was cut, so no compaction marker is emitted"
+        );
         let snapshot = results.snapshot();
         assert!(snapshot.compaction.is_none(), "nothing was cut");
         let text = format!("{:?}", snapshot.results[0]);
@@ -724,7 +813,7 @@ mod tests {
             *sink.lock().unwrap() = input.tool_calls.len();
             Box::pin(futures::stream::empty())
         });
-        let mut stream = middleware.on_acting(
+        let stream = middleware.on_acting(
             &RuntimeContext::new(),
             ActingInput::with_results(
                 vec![
@@ -735,7 +824,10 @@ mod tests {
             ),
             next,
         );
-        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+        let events = drain(stream).await;
+        assert!(events
+            .iter()
+            .any(|e| e.event_type() == AgentEventType::Custom));
         assert_eq!(*seen.lock().unwrap(), 1, "only the non-compaction call ran");
     }
 
@@ -764,7 +856,7 @@ mod tests {
         let middleware = middleware(1000, 3);
         let results = agentscope_core::middleware::ActingResultsHandle::new();
         let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
-        let mut stream = middleware.on_acting(
+        let stream = middleware.on_acting(
             &RuntimeContext::new(),
             ActingInput::with_results(
                 vec![
@@ -778,7 +870,10 @@ mod tests {
             ),
             next,
         );
-        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+        let events = drain(stream).await;
+        assert!(events
+            .iter()
+            .any(|e| e.event_type() == AgentEventType::Custom));
         assert_eq!(
             results.snapshot().compaction,
             Some(HistoryCompaction { keep_last: 5 }),
@@ -863,5 +958,64 @@ mod tests {
         ctx.set_pinned_model(Arc::new(WindowModel(200_000)));
         run_reasoning_with_ctx(&middleware, &ctx, reasoning_input(vec![Msg::user("work")])).await;
         assert_eq!(middleware.threshold_tokens(), 1000);
+    }
+
+    #[tokio::test]
+    async fn an_applied_compaction_answers_the_call_and_announces_itself() {
+        let middleware = middleware(1000, 3);
+        let results = agentscope_core::middleware::ActingResultsHandle::new();
+        let next: Next<ActingInput> = Box::new(|_| Box::pin(futures::stream::empty()));
+        let stream = middleware.on_acting(
+            &RuntimeContext::new(),
+            ActingInput::with_results(
+                vec![compact_call(
+                    "call-1",
+                    serde_json::json!({"summary": "hand-over record", "keep_last": 4}),
+                )],
+                results,
+            ),
+            next,
+        );
+        let events = drain(stream).await;
+        let kinds: Vec<AgentEventType> = events.iter().map(|e| e.event_type()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                AgentEventType::ToolResultStart,
+                AgentEventType::ToolResultTextDelta,
+                AgentEventType::ToolResultEnd,
+                AgentEventType::Custom,
+            ],
+            "the tool call completes before the compaction marker is announced"
+        );
+        assert_eq!(
+            events[0]
+                .data()
+                .fields
+                .get("tool_call_id")
+                .and_then(|v| v.as_str()),
+            Some("call-1")
+        );
+        assert_eq!(
+            events[2]
+                .data()
+                .fields
+                .get("state")
+                .and_then(|v| v.as_str()),
+            Some("SUCCESS")
+        );
+        let marker = &events[3].data().fields;
+        assert_eq!(
+            marker.get("kind").and_then(|v| v.as_str()),
+            Some("compaction")
+        );
+        assert_eq!(
+            marker.get("agent_id").and_then(|v| v.as_str()),
+            Some("agent")
+        );
+        assert_eq!(
+            marker.get("summary").and_then(|v| v.as_str()),
+            Some("hand-over record")
+        );
     }
 }

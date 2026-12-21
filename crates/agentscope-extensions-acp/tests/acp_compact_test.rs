@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
     ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, CompactionStatus,
-    ContentBlock, SessionId, SessionNotification, SessionUpdate, StopReason,
+    ContentBlock, SessionId, SessionNotification, SessionUpdate, StopReason, ToolCallStatus,
 };
-use agentscope_core::message::{ContentBlock as CoreBlock, Msg, TextBlock};
+use agentscope_core::message::{ContentBlock as CoreBlock, JsonMap, Msg, TextBlock, ToolUseBlock};
 use agentscope_core::model::{ChatResponse, GenerateOptions, Model, ToolSchema};
 use agentscope_extensions_acp::{AcpAgentSession, ClientSupport};
 use agentscope_harness::agent::{CompactionConfig, HarnessAgent};
@@ -42,6 +42,44 @@ impl Model for CountingModel {
 
     fn model_name(&self) -> &str {
         "counting"
+    }
+}
+
+/// Calls `compact_conversation` on its first turn, then answers with a short text.
+struct CompactingModel {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Model for CompactingModel {
+    fn stream(
+        &self,
+        _messages: Vec<Msg>,
+        _tools: Vec<ToolSchema>,
+        _options: GenerateOptions,
+    ) -> futures::stream::BoxStream<'_, agentscope_core::error::Result<ChatResponse>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let response = if call == 0 {
+            let mut input = JsonMap::new();
+            input.insert("summary".to_string(), serde_json::json!("hand-over record"));
+            input.insert("keep_last".to_string(), serde_json::json!(2));
+            ChatResponse::builder()
+                .content(vec![CoreBlock::ToolUse(ToolUseBlock::new(
+                    "compact-1",
+                    "compact_conversation",
+                    input,
+                ))])
+                .build()
+        } else {
+            ChatResponse::builder()
+                .content(vec![CoreBlock::Text(TextBlock::new("done"))])
+                .build()
+        };
+        Box::pin(futures::stream::once(async move { Ok(response) }))
+    }
+
+    fn model_name(&self) -> &str {
+        "compacting"
     }
 }
 
@@ -104,7 +142,19 @@ fn update_kind(notification: &SessionNotification) -> (&'static str, Option<Stri
             CompactionStatus::Completed => ("compaction:completed", None),
             _ => ("compaction:other", None),
         },
-        SessionUpdate::CompactionSummaryChunk(_) => ("compaction:summary", None),
+        SessionUpdate::CompactionSummaryChunk(chunk) => {
+            let text = match &chunk.content {
+                ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            };
+            ("compaction:summary", text)
+        }
+        SessionUpdate::ToolCall(_) => ("tool:call", None),
+        SessionUpdate::ToolCallUpdate(update) => match update.fields.status {
+            Some(ToolCallStatus::Completed) => ("tool:completed", None),
+            Some(ToolCallStatus::Failed) => ("tool:failed", None),
+            _ => ("tool:update", None),
+        },
         SessionUpdate::AgentMessageChunk(chunk) => {
             let text = match &chunk.content {
                 ContentBlock::Text(text) => Some(text.text.clone()),
@@ -179,4 +229,65 @@ async fn the_compact_shortcut_reports_a_disabled_compactor() {
     let text = seen[0].1.clone().unwrap_or_default();
     assert!(text.contains("Nothing to compact"), "{text}");
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no model call at all");
+}
+
+#[tokio::test]
+async fn an_in_dialogue_compaction_streams_compaction_notifications() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut session = build_session(
+        "in-dialogue",
+        Arc::new(CompactingModel {
+            calls: Arc::clone(&calls),
+        }),
+        6,
+        true,
+    );
+    advertise_compaction(&mut session);
+    let seen: Arc<Mutex<Vec<(&'static str, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+
+    let stop = session
+        .run_prompt(
+            prompt("compact yourself then continue"),
+            move |notification| {
+                sink.lock().unwrap().push(update_kind(&notification));
+            },
+        )
+        .await;
+
+    assert_eq!(stop, StopReason::EndTurn);
+    // The same model wrote the record and called `compact_conversation`: two model calls only
+    // (the compacted turn, then the continuation), never an extra summarization call.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let seen = seen.lock().unwrap();
+    let kinds: Vec<&str> = seen.iter().map(|(kind, _)| *kind).collect();
+    let position = |kind: &str| {
+        kinds
+            .iter()
+            .position(|k| *k == kind)
+            .unwrap_or_else(|| panic!("missing {kind} in {kinds:?}"))
+    };
+    let in_progress = position("compaction:in_progress");
+    let summary = position("compaction:summary");
+    let completed = position("compaction:completed");
+    assert!(
+        in_progress < summary && summary < completed,
+        "compaction updates must arrive in_progress -> summary -> completed: {kinds:?}"
+    );
+    let summary_text = seen[summary].1.clone().unwrap_or_default();
+    assert!(
+        summary_text.contains("hand-over record"),
+        "the summary chunk must carry the model's hand-over record: {summary_text}"
+    );
+    // The intercepted call still answers its tool lifecycle, so a client card never sticks in
+    // pending/in-progress.
+    assert!(
+        kinds.contains(&"tool:completed"),
+        "the compact_conversation tool call must complete: {kinds:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(kind, text)| *kind == "message" && text.as_deref() == Some("done")),
+        "the continuation answer must reach the client: {seen:?}"
+    );
 }

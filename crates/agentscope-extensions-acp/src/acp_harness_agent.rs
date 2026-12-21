@@ -131,14 +131,13 @@ use agentscope_extensions_acp::config::ModelChoice;
 use agentscope_extensions_acp::model_config::{mask_secret, ModelConfig};
 use agentscope_extensions_acp::setup::{self, SetupIo};
 use agentscope_extensions_acp::{
-    coding_agent::AuthAccountInfo, config::default_modes, AcpAgentSession, AcpCodingAgent,
-    ImageSupport,
+    coding_agent::{acp_compaction_config, acp_tool_result_eviction, AuthAccountInfo},
+    config::default_modes,
+    AcpAgentSession, AcpCodingAgent, ImageSupport,
 };
 use agentscope_extensions_acp::{AskUserTool, SessionBuild};
 use agentscope_harness::agent::context::TaskContextOptions;
-use agentscope_harness::agent::{
-    CompactionConfig, FileSystemSkillRepository, HarnessAgent, ToolResultEvictionConfig,
-};
+use agentscope_harness::agent::{FileSystemSkillRepository, HarnessAgent};
 
 use agent_client_protocol::v1::schema::{AuthState, QuotaPool};
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
@@ -372,16 +371,8 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
     // （工具本身不会分页截断），若继续按默认豁免，一次大文件读取就会永久驻留在 context、
     // checkpoint 和后续每轮请求里。因此它们也参与外置，context 只保留 head+tail 预览 +
     // 落盘路径；write_file / edit_file / memory_* 这类小输出仍保持豁免。
-    let mut eviction = ToolResultEvictionConfig::defaults().scaled_for_window(context_window);
-    for tool in [
-        "read_file",
-        "grep_files",
-        "glob_files",
-        "list_files",
-        "session_search",
-    ] {
-        eviction.excluded_tool_names.remove(tool);
-    }
+    // 与 fallback 工厂共用一份名单（`acp_tool_result_eviction`）。
+    let eviction = acp_tool_result_eviction(context_window);
 
     let workspace = cwd.join(".agentscope").join("workspace");
     // Five covers the usual parallel tool-call burst; memory-conscious hosts can lower it
@@ -393,9 +384,12 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
     let mut builder = HarnessAgent::builder()
         .name("agentscope-coding-agent")
         .model(model)
-        // 仅 Anthropic Messages 端点接受 `cache_control` 断点；OpenAI 兼容网关可能
-        // 拒绝未知字段，因此按解析出的协议闸门开启。
-        .prompt_cache(matches!(protocol, ApiProtocol::Messages))
+        // `cache_control` 断点：Anthropic Messages 与 OpenAI Responses 端点支持；
+        // ChatCompletions 兼容网关可能拒绝未知字段，仍按协议闸门关闭。
+        .prompt_cache(matches!(
+            protocol,
+            ApiProtocol::Messages | ApiProtocol::Responses
+        ))
         // 子 agent 的 front-matter `model:` 覆盖：按 `~/.agentscope/models.json` 解析 provider 后
         // 新建一个模型（对齐 Java `Builder.modelResolver`）。解析失败则回退到父模型。
         .model_resolver(move |model_id: &str| {
@@ -445,21 +439,8 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
         .disable_memory_hooks()
         // 对话内压缩：上下文 token 数达到阈值时，中间件插入一条提示，由同一个模型自己写
         // 交接记录并调用 `compact_conversation`；中间件重建历史（固定前缀 + 安全 tail），
-        // 不产生第二个模型调用。`keep_messages` 即保留的最近消息条数（上限 20）。
-        .conversation_compaction(
-            CompactionConfig::builder()
-                .trigger_messages(0)
-                .trigger_tokens(compaction_trigger)
-                .keep_messages(6)
-                .keep_tokens(-1)
-                .keep_tokens_min(2_000)
-                .keep_tokens_max(8_000)
-                .keep_tokens_ratio(0.25)
-                .flush_before_compact(false)
-                .offload_before_compact(false)
-                .build()
-                .scaled_for_window(context_window),
-        )
+        // 不产生第二个模型调用。与 fallback 工厂共用（含 `truncate_args` 漏参守卫）。
+        .conversation_compaction(acp_compaction_config(compaction_trigger, context_window))
         // 工具结果外置：超过 80k 字符的工具输出（如构建日志）写入磁盘，
         // context 只保留预览占位符，避免大输出驻留内存。
         .tool_result_eviction(eviction)

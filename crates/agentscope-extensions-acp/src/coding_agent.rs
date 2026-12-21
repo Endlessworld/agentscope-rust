@@ -40,6 +40,7 @@ use agentscope_extensions_model::OpenAiChatModel;
 use agentscope_harness::agent::context::TaskContextOptions;
 use agentscope_harness::agent::{
     trigger_for_window, CompactionConfig, HarnessAgent, HarnessAgentBuilder,
+    ToolResultEvictionConfig, TruncateArgsConfig,
 };
 
 use super::config::{ModeChoice, ModelChoice};
@@ -168,34 +169,69 @@ pub fn with_tool_execution_policy(builder: HarnessAgentBuilder) -> HarnessAgentB
         )
 }
 
+/// In-dialogue compaction config shared by both ACP builders (this fallback factory and the
+/// harness `acp_harness_agent` path).
+///
+/// Mirrors what the active `ContextPressureMiddleware` reads: the trigger comes from the model
+/// window, the tail keeps the recent turns, and `truncate_args` enables the omitted-argument
+/// guard so a truncated tool call is never echoed back as a literal placeholder. The
+/// keep-token knobs only affect the retired `ConversationCompactor`, so they are left out.
+pub fn acp_compaction_config(trigger_tokens: usize, context_window: usize) -> CompactionConfig {
+    CompactionConfig::builder()
+        .trigger_messages(0)
+        .trigger_tokens(trigger_tokens)
+        .keep_messages(6)
+        .truncate_args(Some(TruncateArgsConfig::default()))
+        .flush_before_compact(false)
+        .offload_before_compact(false)
+        .build()
+        .scaled_for_window(context_window)
+}
+
+/// Tool-result eviction config shared by both ACP builders: the built-in read/search tools are
+/// not exempt, so a large file read is externalized instead of staying in context forever.
+pub fn acp_tool_result_eviction(context_window: usize) -> ToolResultEvictionConfig {
+    let mut eviction = ToolResultEvictionConfig::defaults().scaled_for_window(context_window);
+    for tool in [
+        "read_file",
+        "grep_files",
+        "glob_files",
+        "list_files",
+        "session_search",
+    ] {
+        eviction.excluded_tool_names.remove(tool);
+    }
+    eviction
+}
+
 /// The default per-session factory: builds a fully-wired [`HarnessAgent`] using the
 /// [`HarnessAgent::builder`]'s complete orchestration (workspace, filesystem tools, shell,
 /// compaction, plan mode). Mirrors the Java `HarnessCodingAgent`/`CodingAgentFactory`.
-fn default_model_factory(cwd: std::path::PathBuf, _session_id: &str) -> HarnessAgent {
+fn default_model_factory(cwd: std::path::PathBuf, session_id: &str) -> HarnessAgent {
     let model = build_env_model();
     // The trigger follows the window the context compiler uses (see
     // `compaction_trigger_for`), so the two can never look at different windows.
-    let trigger = compaction_trigger_for(
-        agentscope_harness::agent::context::LearnedContextWindows::global()
-            .effective_window(model.as_ref()),
-    );
+    let model_window = agentscope_harness::agent::context::LearnedContextWindows::global()
+        .effective_window(model.as_ref());
+    let trigger = compaction_trigger_for(model_window);
+    let context_window = compaction_context_window(model_window);
     let workspace = cwd.join(".agentscope").join("workspace");
     let builder = HarnessAgent::builder()
         .name("agentscope-coding-agent")
         .model(model)
         .cwd(cwd)
         .workspace(workspace)
+        // 对齐 ACP 主路径（`acp_harness_agent::build_agent`）：journal 以 session_id 为键，
+        // 重启后客户端用同一 sessionId 恢复历史；记忆钩子关闭（与主路径一致）。
+        .session_id(session_id)
+        .disable_memory_hooks()
         .register_filesystem_tools(true)
         .register_shell_tool(true)
         // 对话内压缩：阈值提示模型自己写交接记录并调用 `compact_conversation`，
         // 中间件按「固定前缀 + 最近 keep_messages 条」重建历史，不再调用第二个模型。
-        .conversation_compaction(
-            CompactionConfig::builder()
-                .trigger_messages(0)
-                .trigger_tokens(trigger)
-                .keep_messages(6)
-                .build(),
-        )
+        .conversation_compaction(acp_compaction_config(trigger, context_window))
+        // 工具结果外置：与主路径相同的豁免列表，避免大文件读取驻留 context。
+        .tool_result_eviction(acp_tool_result_eviction(context_window))
         .max_iters(50)
         // `request/prepared` 默认不记（恢复不依赖它）；`AGENTSCOPE_ACP_RECORD_MODEL_REQUESTS=1` 恢复。
         .record_model_requests(crate::recording::record_model_requests())

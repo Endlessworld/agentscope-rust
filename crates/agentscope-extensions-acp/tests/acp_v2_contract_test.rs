@@ -72,6 +72,7 @@ enum Probe {
     Options,
     Providers,
     AuthStatus,
+    Quota,
 }
 
 /// What to assert when the flag is *not* advertised.
@@ -155,6 +156,12 @@ const CONTRACTS: &[Contract] = &[
         probe: Probe::AuthStatus,
         unadvertised: Unadvertised::Skip,
     },
+    Contract {
+        flag: "quota",
+        method: "quota/status",
+        probe: Probe::Quota,
+        unadvertised: Unadvertised::Skip,
+    },
 ];
 
 /// Sends the row's probe. `Ok` means the method answered the promise.
@@ -181,6 +188,11 @@ async fn run_probe(
             .map(|_| ()),
         Probe::AuthStatus => connection
             .send_request(v2::AuthStatusRequest::new())
+            .block_task()
+            .await
+            .map(|_| ()),
+        Probe::Quota => connection
+            .send_request(v2::QuotaStatusRequest::new())
             .block_task()
             .await
             .map(|_| ()),
@@ -361,6 +373,9 @@ async fn every_advertised_capability_answers_its_method() {
                 }
                 if caps.auth.as_ref().is_some_and(|auth| auth.status.is_some()) {
                     top_flags.push("authStatus");
+                }
+                if caps.quota.is_some() {
+                    top_flags.push("quota");
                 }
                 assert_eq!(
                     mirrored_flags(caps.meta.as_ref(), "io.animus/caps"),

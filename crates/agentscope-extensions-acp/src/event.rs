@@ -901,13 +901,37 @@ impl ToolEventMapper {
                 if cancelled {
                     meta.insert("cancelled".to_string(), serde_json::Value::Bool(true));
                 }
-                // Execution time is not part of the protocol; it rides in `_meta.animus` so a
-                // client can show what a tool call cost on the clock.
+                // Execution time and the tool-error classification are not part of the
+                // protocol; they ride in `_meta.animus` so a client can show what a tool
+                // call cost on the clock and tell a bad argument from a transient failure
+                // without parsing the human-readable message.
+                let mut animus = serde_json::Map::new();
                 if let Some(exec_ms) = exec_ms {
-                    meta.insert(
-                        "animus".to_string(),
-                        serde_json::json!({ "toolCallMs": exec_ms }),
-                    );
+                    animus.insert("toolCallMs".to_string(), serde_json::json!(exec_ms));
+                }
+                if let Some(metadata) = metadata {
+                    use agentscope_core::message::ToolErrorMetadata;
+                    if let Some(kind) = metadata
+                        .get(ToolErrorMetadata::ERROR_KIND)
+                        .and_then(|v| v.as_str())
+                    {
+                        animus.insert("errorKind".to_string(), serde_json::json!(kind));
+                    }
+                    if let Some(scope) = metadata
+                        .get(ToolErrorMetadata::ERROR_SCOPE)
+                        .and_then(|v| v.as_str())
+                    {
+                        animus.insert("errorScope".to_string(), serde_json::json!(scope));
+                    }
+                    if let Some(retriable) = metadata
+                        .get(ToolErrorMetadata::RETRIABLE)
+                        .and_then(|v| v.as_bool())
+                    {
+                        animus.insert("retriable".to_string(), serde_json::json!(retriable));
+                    }
+                }
+                if !animus.is_empty() {
+                    meta.insert("animus".to_string(), serde_json::Value::Object(animus));
                 }
                 if !meta.is_empty() {
                     if let SessionUpdate::ToolCallUpdate(inner) = &mut update.update {
@@ -1726,6 +1750,56 @@ mod tests {
                 &AgentEvent::with_fields(AgentEventType::ToolCallDelta, delta)
             )
             .is_empty());
+    }
+
+    #[test]
+    fn tool_error_classification_rides_in_meta_animus() {
+        let mut mapper = ToolEventMapper::new();
+        let mut start = serde_json::Map::new();
+        start.insert("tool_call_id".to_string(), serde_json::json!("call_err"));
+        start.insert("tool_name".to_string(), serde_json::json!("task_list"));
+        mapper.map(
+            sid(),
+            &AgentEvent::with_fields(AgentEventType::ToolCallStart, start),
+        );
+        let mut running = serde_json::Map::new();
+        running.insert("tool_call_id".to_string(), serde_json::json!("call_err"));
+        mapper.map(
+            sid(),
+            &AgentEvent::with_fields(AgentEventType::ToolResultStart, running),
+        );
+        let mut done = serde_json::Map::new();
+        done.insert("tool_call_id".to_string(), serde_json::json!("call_err"));
+        done.insert("state".to_string(), serde_json::json!("ERROR"));
+        done.insert(
+            "metadata".to_string(),
+            serde_json::json!({
+                "agentscope_error_kind": "invalid_argument",
+                "agentscope_error_scope": "status_filter",
+                "agentscope_retriable": false,
+            }),
+        );
+        let notifs = mapper.map(
+            sid(),
+            &AgentEvent::with_fields(AgentEventType::ToolResultEnd, done),
+        );
+        let u = match &notifs[0].update {
+            SessionUpdate::ToolCallUpdate(u) => u,
+            other => panic!("expected ToolCallUpdate, got {other:?}"),
+        };
+        assert_eq!(u.fields.status, Some(ToolCallStatus::Failed));
+        let animus = u
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("animus"))
+            .expect("error classification rides in _meta.animus");
+        assert_eq!(animus["errorKind"], "invalid_argument");
+        assert_eq!(animus["errorScope"], "status_filter");
+        assert_eq!(animus["retriable"], false);
+        assert!(
+            animus.get("toolCallMs").is_some(),
+            "execution time still rides alongside: {animus}"
+        );
     }
 
     #[test]

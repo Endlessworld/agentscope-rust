@@ -37,8 +37,8 @@ static COUNTING_ALLOCATOR: agentscope_extensions_acp::mem::counting::CountingAll
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, ContentBlock,
-    CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
+    ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, CompactionStatus,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
     ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
     ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, InitializeRequest,
     NoticeCapabilities, PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome,
@@ -450,6 +450,32 @@ async fn process_update(
                             ) {
                                 output.line(&line);
                             }
+                            // Failed tool calls carry their structured error classification in
+                            // `_meta.animus`; show it dimmed so a client can tell a bad argument
+                            // from a transient upstream failure without parsing the message.
+                            if u.fields.status == Some(ToolCallStatus::Failed) {
+                                if let Some(animus) =
+                                    u.meta.as_ref().and_then(|meta| meta.get("animus"))
+                                {
+                                    if let Some(kind) =
+                                        animus.get("errorKind").and_then(|v| v.as_str())
+                                    {
+                                        let scope = animus
+                                            .get("errorScope")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| format!(" scope={s}"))
+                                            .unwrap_or_default();
+                                        let retriable = animus
+                                            .get("retriable")
+                                            .and_then(|v| v.as_bool())
+                                            .map(|b| format!(" retriable={b}"))
+                                            .unwrap_or_default();
+                                        output.line(&format!(
+                                            "{DIM}  error: {kind}{scope}{retriable}{RESET}"
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         SessionUpdate::UsageUpdate(u) => {
                             // Context-window gauge: `used` tokens in context
@@ -519,10 +545,26 @@ async fn process_update(
                             }
                         }
                         SessionUpdate::CompactionUpdate(u) => {
+                            let status = match u.status {
+                                CompactionStatus::InProgress => "in_progress",
+                                CompactionStatus::Completed => "completed",
+                                _ => "other",
+                            };
                             output.line(&format!(
-                                "{DIM}[compaction] {} ({:?}){RESET}",
-                                u.compaction_id, u.status
+                                "{DIM}[compaction] {} ({status}){RESET}",
+                                u.compaction_id
                             ));
+                        }
+                        SessionUpdate::CompactionSummaryChunk(chunk) => {
+                            let summary = content_to_string(&chunk.content);
+                            if !summary.is_empty() {
+                                output.line(&format!(
+                                    "{DIM}[compaction] {} summary:{RESET}",
+                                    chunk.compaction_id
+                                ));
+                                output.write(&summary);
+                                output.line("");
+                            }
                         }
                         SessionUpdate::PlanUpdate(u) => {
                             if let agent_client_protocol::v1::schema::PlanUpdateContent::Items(
