@@ -21,9 +21,10 @@
 //! switched to implement/extend it without touching call sites, because they already expose the
 //! `effective_workspace_spec` / `effective_snapshot_spec` / `build_context` surface.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::{Error, Result};
@@ -528,6 +529,66 @@ impl SandboxFilesystemAdapter {
     }
 }
 
+/// Identity of the underlying sandbox, shared by every adapter over the same `Arc`.
+fn sandbox_identity(sandbox: &Arc<dyn Sandbox>) -> usize {
+    Arc::as_ptr(sandbox) as *const () as usize
+}
+
+/// Active edit locks keyed by (sandbox identity, resolved absolute path).
+type EditLocks = std::sync::Mutex<HashMap<(usize, String), Arc<tokio::sync::Mutex<()>>>>;
+
+fn edit_locks() -> &'static EditLocks {
+    static LOCKS: OnceLock<EditLocks> = OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Serializes edits of one file within one sandbox and prunes the map entry once idle.
+struct EditLockGuard {
+    key: (usize, String),
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl EditLockGuard {
+    async fn acquire(key: (usize, String)) -> Self {
+        let lock = {
+            let mut locks = edit_locks()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                locks
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        // The map lock is released before awaiting: holding it across `.await` would
+        // serialize every edit in the process (and trip the `Send` bound of the future).
+        let guard = Arc::clone(&lock).lock_owned().await;
+        Self {
+            key,
+            lock,
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for EditLockGuard {
+    fn drop(&mut self) {
+        // Release the file first so a queued waiter can enter before the entry is inspected.
+        drop(self.guard.take());
+        let mut locks = edit_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = locks.get(&self.key) {
+            // Only the map and this guard still hold the lock: no waiter is queued, so the
+            // entry can be dropped instead of leaking one mutex per edited path forever.
+            if Arc::ptr_eq(existing, &self.lock) && Arc::strong_count(existing) == 2 {
+                locks.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Parses `find -printf '%y\t%s\t%p\n'` output into [`FileInfo`] entries.
 ///
 /// Lines that do not match the expected shape are skipped rather than failing the whole call.
@@ -839,6 +900,13 @@ impl Filesystem for SandboxFilesystemAdapter {
         if old.is_empty() {
             return Err(Error::Tool("old_string must not be empty".into()));
         }
+        // The read → replace → write cycle is not atomic, so two concurrent edits of the same
+        // file could each read the original text and the later write would drop the earlier
+        // replacement. Serialize by (sandbox, resolved path) for the whole cycle — including
+        // the native-transfer upload — mirroring Java `BaseSandboxFilesystem.ACTIVE_EDITS`.
+        let _edit_guard =
+            EditLockGuard::acquire((sandbox_identity(&self.sandbox), self.resolve_path(path)))
+                .await;
         let current = self.read(ctx, path, 0, 0).await?;
         let text = decode_text(&current)?;
         let count = text.matches(old).count();
@@ -2036,5 +2104,176 @@ mod tests {
         assert_eq!(apply_line_window(text, 9, 0), "");
         // An unterminated final line stays unterminated.
         assert_eq!(apply_line_window("a\nb", 1, 1), "b");
+    }
+
+    // -------------------------------- concurrent edits (lost-update regression, #5004)
+
+    /// In-memory transfer shared by concurrent edits. The first download is held open so
+    /// two edits can be forced to overlap unless the adapter serializes them.
+    #[derive(Debug)]
+    struct ConcurrentTransfer {
+        scope: String,
+        content: std::sync::Mutex<String>,
+        downloads: std::sync::atomic::AtomicUsize,
+        uploads: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+        first_download_started: tokio::sync::Notify,
+        release_first_download: tokio::sync::Notify,
+    }
+
+    impl ConcurrentTransfer {
+        fn new(scope: &str, content: &str) -> Self {
+            Self {
+                scope: scope.to_string(),
+                content: std::sync::Mutex::new(content.to_string()),
+                downloads: std::sync::atomic::AtomicUsize::new(0),
+                uploads: std::sync::Mutex::new(Vec::new()),
+                first_download_started: tokio::sync::Notify::new(),
+                release_first_download: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn uploads(&self) -> Vec<(String, Vec<u8>)> {
+            self.uploads.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl SandboxFileTransfer for ConcurrentTransfer {
+        fn supports_file_transfer(&self, absolute_path: &str) -> bool {
+            absolute_path.starts_with(&self.scope)
+        }
+
+        async fn upload_file(&self, absolute_path: &str, content: &[u8]) -> SandboxResult<()> {
+            self.uploads
+                .lock()
+                .unwrap()
+                .push((absolute_path.to_string(), content.to_vec()));
+            *self.content.lock().unwrap() = String::from_utf8_lossy(content).into_owned();
+            Ok(())
+        }
+
+        async fn download_file(&self, _absolute_path: &str) -> SandboxResult<Vec<u8>> {
+            // Snapshot before any wait: without the edit lock the second edit would read
+            // the original text while the first one is still in flight.
+            let snapshot = self.content.lock().unwrap().clone().into_bytes();
+            let call = self
+                .downloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                self.first_download_started.notify_one();
+                self.release_first_download.notified().await;
+            }
+            Ok(snapshot)
+        }
+    }
+
+    fn workspace_ctx() -> RuntimeContext {
+        RuntimeContext::new()
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_of_the_same_sandbox_file_are_serialized() {
+        let sandbox: Arc<dyn Sandbox> = Arc::new(FakeSandbox::default());
+        let transfer = Arc::new(ConcurrentTransfer::new("/workspace/", "a\nb\n"));
+        let fs = Arc::new(SandboxFilesystemAdapter::new_with_transfer(
+            sandbox,
+            "/workspace",
+            ".",
+            Some(transfer.clone()),
+        ));
+
+        let first = {
+            let fs = Arc::clone(&fs);
+            tokio::spawn(async move {
+                let ctx = workspace_ctx();
+                Filesystem::edit(&*fs, &ctx, "notes.txt", "a", "x", false).await
+            })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transfer.first_download_started.notified(),
+        )
+        .await
+        .expect("the first edit must reach its download");
+
+        let mut second = {
+            let fs = Arc::clone(&fs);
+            tokio::spawn(async move {
+                let ctx = workspace_ctx();
+                Filesystem::edit(&*fs, &ctx, "notes.txt", "b", "y", false).await
+            })
+        };
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            transfer.downloads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second edit must wait for the first edit's lock before reading"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut second)
+                .await
+                .is_err(),
+            "the second edit must not finish while the first is in flight"
+        );
+
+        transfer.release_first_download.notify_one();
+        assert_eq!(first.await.unwrap().expect("first edit succeeds"), 1);
+        assert_eq!(second.await.unwrap().expect("second edit succeeds"), 1);
+        let uploads = transfer.uploads();
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].1, b"x\nb\n");
+        assert_eq!(
+            uploads[1].1, b"x\ny\n",
+            "the second edit must read what the first edit wrote instead of losing it"
+        );
+        assert_eq!(*transfer.content.lock().unwrap(), "x\ny\n");
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_of_different_sandbox_files_do_not_block_each_other() {
+        let sandbox: Arc<dyn Sandbox> = Arc::new(FakeSandbox::default());
+        let transfer = Arc::new(ConcurrentTransfer::new("/workspace/", "a\nb\n"));
+        let fs = Arc::new(SandboxFilesystemAdapter::new_with_transfer(
+            sandbox,
+            "/workspace",
+            ".",
+            Some(transfer.clone()),
+        ));
+
+        let first = {
+            let fs = Arc::clone(&fs);
+            tokio::spawn(async move {
+                let ctx = workspace_ctx();
+                Filesystem::edit(&*fs, &ctx, "one.txt", "a", "x", false).await
+            })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transfer.first_download_started.notified(),
+        )
+        .await
+        .expect("the first edit must reach its download");
+
+        let other = {
+            let fs = Arc::clone(&fs);
+            tokio::spawn(async move {
+                let ctx = workspace_ctx();
+                Filesystem::edit(&*fs, &ctx, "two.txt", "a", "z", false).await
+            })
+        };
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), other)
+                .await
+                .expect("another file's edit must not wait for the held edit")
+                .unwrap()
+                .expect("edit of another file succeeds"),
+            1
+        );
+
+        transfer.release_first_download.notify_one();
+        assert_eq!(first.await.unwrap().expect("first edit succeeds"), 1);
+        assert_eq!(transfer.uploads().len(), 2);
     }
 }

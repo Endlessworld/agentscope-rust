@@ -41,6 +41,46 @@ mod tests {
             SchemaOnlyTool::new(ToolSchema::new("t", "d").defer_loading(Some(false)));
         assert!(!Tool::defer_loading(&explicit_false));
     }
+
+    #[test]
+    fn schema_only_tool_preserves_parameter_key_order() {
+        fn keys(value: &serde_json::Value) -> Vec<&str> {
+            value
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect()
+        }
+
+        // Non-alphabetical order: a copy through an unordered map would sort or shuffle it.
+        let mut properties = serde_json::Map::new();
+        properties.insert("zeta".to_string(), serde_json::json!({"type": "string"}));
+        properties.insert("alpha".to_string(), serde_json::json!({"type": "integer"}));
+        properties.insert("middle".to_string(), serde_json::json!({"type": "boolean"}));
+        let mut parameters = serde_json::Map::new();
+        parameters.insert("type".to_string(), serde_json::json!("object"));
+        parameters.insert(
+            "properties".to_string(),
+            serde_json::Value::Object(properties),
+        );
+        let tool = SchemaOnlyTool::new(ToolSchema::new("t", "d").parameters(parameters));
+
+        let rendered = Tool::parameters_schema(&tool);
+        assert_eq!(keys(&rendered), vec!["type", "properties"]);
+        assert_eq!(
+            keys(&rendered["properties"]),
+            vec!["zeta", "alpha", "middle"]
+        );
+
+        // The full schema snapshot copies the same order.
+        let snapshot = serde_json::to_value(Tool::schema(&tool)).unwrap();
+        assert_eq!(keys(&snapshot["parameters"]), vec!["type", "properties"]);
+        assert_eq!(
+            keys(&snapshot["parameters"]["properties"]),
+            vec!["zeta", "alpha", "middle"]
+        );
+    }
 }
 
 #[async_trait]

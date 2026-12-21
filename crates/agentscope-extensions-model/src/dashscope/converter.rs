@@ -534,7 +534,7 @@ fn multimodal_parts(blocks: &[ContentBlock], role: MsgRole) -> Vec<DashScopeCont
 ///
 /// Qwen3 thinking mode rejects/ignores a multi-turn history whose assistant
 /// turns dropped their reasoning, so the text is replayed verbatim (mirroring the
-/// OpenAI path's `inject_reasoning_content`).
+/// OpenAI path's `inject_reasoning_content`) when `preserve_thinking` is opted in.
 fn reasoning_text(msg: &Msg) -> Option<String> {
     let text = msg
         .content
@@ -599,7 +599,7 @@ fn tool_message_without_result() -> agentscope_core::Error {
     )
 }
 
-fn simple_message(msg: &Msg) -> Result<DashScopeMessage> {
+fn simple_message(msg: &Msg, preserve_thinking: bool) -> Result<DashScopeMessage> {
     // A tool-role (or system) message carrying a tool result is sent as `tool`.
     if let Some(tr) = msg.content.iter().find_map(|b| match b {
         ContentBlock::ToolResult(tr) => Some(tr),
@@ -623,7 +623,11 @@ fn simple_message(msg: &Msg) -> Result<DashScopeMessage> {
         return Err(tool_message_without_result());
     }
     if msg.role == MsgRole::Assistant {
-        out.reasoning_content = reasoning_text(msg);
+        out.reasoning_content = if preserve_thinking {
+            reasoning_text(msg)
+        } else {
+            None
+        };
         let calls = to_dashscope_tool_calls(msg);
         if !calls.is_empty() {
             let text = simple_text(msg);
@@ -664,7 +668,7 @@ fn tool_role_multimodal_message(msg: &Msg) -> Result<DashScopeMessage> {
     Err(tool_message_without_result())
 }
 
-fn multimodal_message(msg: &Msg) -> Result<DashScopeMessage> {
+fn multimodal_message(msg: &Msg, preserve_thinking: bool) -> Result<DashScopeMessage> {
     if msg.role == MsgRole::Tool {
         return tool_role_multimodal_message(msg);
     }
@@ -677,7 +681,11 @@ fn multimodal_message(msg: &Msg) -> Result<DashScopeMessage> {
         ..Default::default()
     };
     if msg.role == MsgRole::Assistant {
-        out.reasoning_content = reasoning_text(msg);
+        out.reasoning_content = if preserve_thinking {
+            reasoning_text(msg)
+        } else {
+            None
+        };
         let calls = to_dashscope_tool_calls(msg);
         if !calls.is_empty() {
             out.tool_calls = Some(calls);
@@ -695,7 +703,22 @@ pub fn to_dashscope_messages(
     messages: Vec<Msg>,
     force_multimodal: bool,
 ) -> Result<Vec<DashScopeMessage>> {
-    Ok(to_dashscope_messages_flagged(messages, force_multimodal)?.0)
+    to_dashscope_messages_with_preserve_thinking(messages, force_multimodal, false)
+}
+
+/// Same as [`to_dashscope_messages`], with explicit thinking-history replay.
+///
+/// Mirrors `new DashScopeChatFormatter(preserveThinking)` /
+/// `DashScopeMessageConverter(..., preserveThinking)`: when `preserve_thinking`
+/// is true, assistant `ThinkingBlock`s are replayed as `reasoning_content`.
+/// This only controls replay; it does not send the `preserve_thinking` request
+/// parameter.
+pub fn to_dashscope_messages_with_preserve_thinking(
+    messages: Vec<Msg>,
+    force_multimodal: bool,
+    preserve_thinking: bool,
+) -> Result<Vec<DashScopeMessage>> {
+    Ok(to_dashscope_messages_flagged(messages, force_multimodal, preserve_thinking)?.0)
 }
 
 /// Same as [`to_dashscope_messages`], additionally reporting which output entries
@@ -705,6 +728,7 @@ pub fn to_dashscope_messages(
 fn to_dashscope_messages_flagged(
     messages: Vec<Msg>,
     force_multimodal: bool,
+    preserve_thinking: bool,
 ) -> Result<(Vec<DashScopeMessage>, Vec<bool>, Vec<Option<bool>>)> {
     // DashScope carries one `tool_call_id` per tool message, so a tool-role
     // message holding results of parallel tool calls is fanned out first; the
@@ -749,9 +773,9 @@ fn to_dashscope_messages_flagged(
         let explicit = metadata_cache_directive(&msg) == Some(true);
         let mut converted =
             if force_multimodal || has_media_content(&msg) || has_url_document_on_user_turn(&msg) {
-                multimodal_message(&msg)?
+                multimodal_message(&msg, preserve_thinking)?
             } else {
-                simple_message(&msg)?
+                simple_message(&msg, preserve_thinking)?
             };
         // Explicit `Msg` metadata markers are emitted as supplied; the
         // automatic pass (if enabled) only fills in unmarked boundaries.
@@ -819,8 +843,24 @@ pub fn to_dashscope_messages_with_options(
     force_multimodal: bool,
     options: &GenerateOptions,
 ) -> Result<Vec<DashScopeMessage>> {
+    to_dashscope_messages_with_options_and_preserve_thinking(
+        messages,
+        force_multimodal,
+        options,
+        false,
+    )
+}
+
+/// Same as [`to_dashscope_messages_with_options`], with explicit thinking-history
+/// replay (the model passes `preserve_thinking == Some(true)` here).
+pub fn to_dashscope_messages_with_options_and_preserve_thinking(
+    messages: Vec<Msg>,
+    force_multimodal: bool,
+    options: &GenerateOptions,
+    preserve_thinking: bool,
+) -> Result<Vec<DashScopeMessage>> {
     let (mut converted, injected, directives) =
-        to_dashscope_messages_flagged(messages, force_multimodal)?;
+        to_dashscope_messages_flagged(messages, force_multimodal, preserve_thinking)?;
     apply_automatic_cache_control_excluding(&mut converted, options, &injected, &directives);
     Ok(converted)
 }
@@ -1264,7 +1304,7 @@ pub fn to_multi_agent_messages(
             }
             GroupType::ToolSequence => {
                 let (mut converted, flags, group_directives) =
-                    to_dashscope_messages_flagged(group, multimodal)?;
+                    to_dashscope_messages_flagged(group, multimodal, false)?;
                 result.append(&mut converted);
                 injected.extend(flags);
                 directives.extend(group_directives);
@@ -1296,6 +1336,15 @@ mod tests {
         options: &GenerateOptions,
     ) -> Vec<DashScopeMessage> {
         to_dashscope_messages_with_options(messages, force_multimodal, options)
+            .expect("dashscope conversion")
+    }
+
+    fn convert_with_preserve_thinking(
+        messages: Vec<Msg>,
+        force_multimodal: bool,
+        preserve_thinking: bool,
+    ) -> Vec<DashScopeMessage> {
+        to_dashscope_messages_with_preserve_thinking(messages, force_multimodal, preserve_thinking)
             .expect("dashscope conversion")
     }
 
@@ -1582,15 +1631,25 @@ mod tests {
 
     #[test]
     fn an_assistant_thinking_block_round_trips_as_reasoning_content() {
-        // Qwen3 thinking mode needs the assistant turn's reasoning back on the
-        // next request; dropping it (`Thinking(_) => {}`) lost the history.
+        // Thinking-history replay is opt-in (`preserve_thinking`): DashScope only
+        // accepts it on models documented for it, so the default drops the reasoning
+        // and an explicit opt-in replays it as `reasoning_content` (both wire shapes).
         for force_multimodal in [false, true] {
             let mut msg = Msg::assistant("answer");
             std::sync::Arc::make_mut(&mut msg.content).insert(
                 0,
                 ContentBlock::Thinking(agentscope_core::ThinkingBlock::new("let me think")),
             );
-            let msgs = convert(vec![msg], force_multimodal);
+
+            let off = convert(vec![msg.clone()], force_multimodal);
+            assert_eq!(
+                off[0].reasoning_content, None,
+                "force_multimodal={force_multimodal}"
+            );
+            let wire = serde_json::to_value(&off[0]).unwrap();
+            assert!(wire.get("reasoning_content").is_none());
+
+            let msgs = convert_with_preserve_thinking(vec![msg], force_multimodal, true);
             assert_eq!(
                 msgs[0].reasoning_content.as_deref(),
                 Some("let me think"),
@@ -1605,6 +1664,66 @@ mod tests {
                 .map(|c| c.text_joined())
                 .unwrap_or_default()
                 .contains("let me think"));
+        }
+    }
+
+    #[test]
+    fn thinking_replay_with_tool_calls_keeps_reasoning_and_tool_calls() {
+        let mut msg = Msg::assistant("");
+        std::sync::Arc::make_mut(&mut msg.content).insert(
+            0,
+            ContentBlock::Thinking(agentscope_core::ThinkingBlock::new("Need weather.")),
+        );
+        std::sync::Arc::make_mut(&mut msg.content).push(ContentBlock::ToolUse(ToolUseBlock::new(
+            "call_think",
+            "get_weather",
+            agentscope_core::JsonMap::new(),
+        )));
+
+        let msgs = convert_with_preserve_thinking(vec![msg], false, true);
+        assert_eq!(msgs[0].reasoning_content.as_deref(), Some("Need weather."));
+        assert_eq!(msgs[0].content.as_ref().and_then(|c| c.as_text()), Some(""));
+        assert_eq!(
+            msgs[0].tool_calls.as_ref().map(|calls| calls.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn thinking_replay_skips_empty_thinking_and_non_assistant_roles() {
+        let mut empty = Msg::assistant("answer");
+        std::sync::Arc::make_mut(&mut empty.content).insert(
+            0,
+            ContentBlock::Thinking(agentscope_core::ThinkingBlock::new("")),
+        );
+        for force_multimodal in [false, true] {
+            assert_eq!(
+                convert_with_preserve_thinking(vec![empty.clone()], force_multimodal, true)[0]
+                    .reasoning_content,
+                None,
+                "force_multimodal={force_multimodal}"
+            );
+        }
+
+        // A non-assistant turn has no reasoning channel even when replay is enabled.
+        let tool_result = agentscope_core::ToolResultBlock::new(
+            "call_think",
+            "get_weather",
+            vec![ContentBlock::Text(TextBlock::new("sunny"))],
+        );
+        let mut tool = Msg::tool("call_think", "get_weather", "sunny");
+        tool.content = vec![
+            ContentBlock::ToolResult(tool_result),
+            ContentBlock::Thinking(agentscope_core::ThinkingBlock::new("stray")),
+        ]
+        .into();
+        for force_multimodal in [false, true] {
+            let msgs = convert_with_preserve_thinking(vec![tool.clone()], force_multimodal, true);
+            assert_eq!(msgs[0].role.as_deref(), Some("tool"));
+            assert_eq!(
+                msgs[0].reasoning_content, None,
+                "force_multimodal={force_multimodal}"
+            );
         }
     }
 

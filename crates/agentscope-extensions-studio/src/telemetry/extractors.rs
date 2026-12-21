@@ -5,7 +5,7 @@
 //! rather than OTel `Attributes`, so the extraction logic is testable without
 //! depending on the `opentelemetry` crate (see tracker §4.2).
 use agentscope_core::formatter::render_document_reference;
-use agentscope_core::message::{ContentBlock, Msg, MsgRole};
+use agentscope_core::message::{ContentBlock, Msg, MsgRole, ToolUseBlock};
 use agentscope_core::model::{ChatResponse, GenerateOptions, ToolSchema};
 use agentscope_core::tool::Toolkit;
 
@@ -340,14 +340,37 @@ pub fn get_common_attributes() -> Attributes {
     attrs
 }
 
-fn block_to_part(block: &ContentBlock) -> Option<MessagePart> {
+/// Serialized tool-call arguments for telemetry, mirroring Java `AttributesExtractors`.
+///
+/// The arguments come from the block's resolved arguments JSON (the parsed `input` map, or
+/// valid raw streamed content), never from raw `content` alone — a truncated or input-only
+/// `ToolUseBlock` has no raw content anymore, and emitting `null` would drop the arguments.
+/// Output messages additionally preserve raw malformed content for diagnostics, falling back
+/// to `{}` when that raw content is empty.
+fn tool_call_arguments(
+    tool_use: &ToolUseBlock,
+    preserve_malformed_raw_content: bool,
+) -> serde_json::Value {
+    if preserve_malformed_raw_content && tool_use.has_malformed_arguments() {
+        if let Some(raw) = tool_use.content.as_deref().filter(|raw| !raw.is_empty()) {
+            return serde_json::Value::String(raw.to_string());
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(&tool_use.resolved_arguments_json())
+        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()))
+}
+
+fn block_to_part(
+    block: &ContentBlock,
+    preserve_malformed_raw_content: bool,
+) -> Option<MessagePart> {
     match block {
         ContentBlock::Text(tb) => Some(MessagePart::Text(TextPart::create(&tb.text))),
         ContentBlock::Thinking(tb) => {
             Some(MessagePart::Reasoning(ReasoningPart::create(&tb.thinking)))
         }
         ContentBlock::ToolUse(tub) => {
-            let arguments = serde_json::Value::Object(tub.input.clone());
+            let arguments = tool_call_arguments(tub, preserve_malformed_raw_content);
             Some(MessagePart::ToolCall(ToolCallRequestPart::create(
                 &tub.id, &tub.name, arguments,
             )))
@@ -371,7 +394,11 @@ fn get_input_messages(messages: &[Msg]) -> Option<String> {
     let input_messages: Vec<InputMessage> = messages
         .iter()
         .map(|msg| {
-            let parts: Vec<MessagePart> = msg.content().iter().filter_map(block_to_part).collect();
+            let parts: Vec<MessagePart> = msg
+                .content()
+                .iter()
+                .filter_map(|block| block_to_part(block, false))
+                .collect();
             InputMessage::from_role(
                 role_of(msg.role()),
                 parts,
@@ -386,7 +413,7 @@ fn get_output_messages_msg(output_message: &Msg) -> Option<String> {
     let parts: Vec<MessagePart> = output_message
         .content()
         .iter()
-        .filter_map(block_to_part)
+        .filter_map(|block| block_to_part(block, true))
         .collect();
     let output_messages = vec![OutputMessage::from_role(
         role_of(output_message.role()),
@@ -398,7 +425,11 @@ fn get_output_messages_msg(output_message: &Msg) -> Option<String> {
 }
 
 fn get_output_messages_response(response: &ChatResponse) -> Option<String> {
-    let parts: Vec<MessagePart> = response.content.iter().filter_map(block_to_part).collect();
+    let parts: Vec<MessagePart> = response
+        .content
+        .iter()
+        .filter_map(|block| block_to_part(block, true))
+        .collect();
     let output_messages = vec![OutputMessage::from_role(
         Role::Assistant,
         parts,
@@ -802,6 +833,116 @@ mod tests {
             attr_str(&attrs, gen_ai::GEN_AI_OPERATION_NAME),
             gen_ai::operation_name::EXECUTE_TOOL
         );
+    }
+
+    fn tool_use_block(
+        id: &str,
+        input: Option<serde_json::Map<String, serde_json::Value>>,
+        content: Option<&str>,
+        malformed: bool,
+    ) -> ToolUseBlock {
+        let mut builder = ToolUseBlock::builder().id(id).name("write_file");
+        if let Some(input) = input {
+            builder = builder.input(input);
+        }
+        if let Some(content) = content {
+            builder = builder.content(content);
+        }
+        if malformed {
+            let mut metadata = agentscope_core::message::JsonMap::new();
+            metadata.insert(
+                ToolUseBlock::METADATA_MALFORMED_ARGUMENTS.to_string(),
+                serde_json::json!(true),
+            );
+            builder = builder.metadata(metadata);
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn tool_use_block_without_raw_content_serializes_its_input_arguments() {
+        let mut input = serde_json::Map::new();
+        input.insert("path".to_string(), serde_json::json!("report.html"));
+        input.insert(
+            "content".to_string(),
+            serde_json::json!("<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>>"),
+        );
+        let truncated_call = tool_use_block("call-truncated", Some(input), None, false);
+        let assistant_msg = Msg::builder()
+            .role(MsgRole::Assistant)
+            .content(vec![ContentBlock::ToolUse(truncated_call.clone())])
+            .build();
+
+        let attrs =
+            get_llm_request_attributes("openai", "gpt-4o", &[assistant_msg.clone()], &[], None);
+        let input_messages = attr_str(&attrs, gen_ai::GEN_AI_INPUT_MESSAGES);
+        assert!(input_messages.contains("\"arguments\""), "{input_messages}");
+        assert!(
+            input_messages.contains("<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>>"),
+            "{input_messages}"
+        );
+
+        let response = ChatResponse::new(
+            "resp-1",
+            vec![ContentBlock::ToolUse(truncated_call)],
+            ChatUsage::default(),
+            None,
+            Some("tool_calls".to_string()),
+        );
+        let response_attrs = get_llm_response_attributes(Some(&response));
+        let output_messages = attr_str(&response_attrs, gen_ai::GEN_AI_OUTPUT_MESSAGES);
+        assert!(
+            output_messages.contains("\"arguments\""),
+            "{output_messages}"
+        );
+        assert!(output_messages.contains("report.html"), "{output_messages}");
+
+        let agent_attrs = get_agent_response_attributes(&assistant_msg);
+        let agent_output = attr_str(&agent_attrs, gen_ai::GEN_AI_OUTPUT_MESSAGES);
+        assert!(agent_output.contains("\"arguments\""), "{agent_output}");
+        assert!(agent_output.contains("report.html"), "{agent_output}");
+    }
+
+    #[test]
+    fn malformed_tool_use_block_preserves_raw_content_in_output_messages() {
+        let malformed = tool_use_block(
+            "call-bad",
+            None,
+            Some("{\"path\":\"report.html\",\"content\":\"unterminated"),
+            true,
+        );
+        let response = ChatResponse::new(
+            "resp-bad",
+            vec![ContentBlock::ToolUse(malformed)],
+            ChatUsage::default(),
+            None,
+            Some("tool_calls".to_string()),
+        );
+        let attrs = get_llm_response_attributes(Some(&response));
+        let output_messages = attr_str(&attrs, gen_ai::GEN_AI_OUTPUT_MESSAGES);
+        assert!(
+            output_messages.contains("unterminated"),
+            "{output_messages}"
+        );
+
+        // A malformed marker with empty raw content falls back to `{}` instead of emitting
+        // an empty arguments string.
+        let mut input = serde_json::Map::new();
+        input.insert(
+            "path".to_string(),
+            serde_json::json!("untrusted-fragment.html"),
+        );
+        let empty_content_malformed = tool_use_block("call-bad-empty", Some(input), Some(""), true);
+        let empty_response = ChatResponse::new(
+            "resp-bad-empty",
+            vec![ContentBlock::ToolUse(empty_content_malformed)],
+            ChatUsage::default(),
+            None,
+            Some("tool_calls".to_string()),
+        );
+        let attrs = get_llm_response_attributes(Some(&empty_response));
+        let fallback = attr_str(&attrs, gen_ai::GEN_AI_OUTPUT_MESSAGES);
+        assert!(fallback.contains("\"arguments\":{}"), "{fallback}");
     }
 
     #[test]

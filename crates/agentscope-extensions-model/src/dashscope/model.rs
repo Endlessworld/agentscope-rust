@@ -16,8 +16,8 @@ use agentscope_core::{
 
 use crate::common::{HttpRequestSpec, SharedTransport};
 use crate::dashscope::converter::{
-    build_request, is_multimodal_model, to_dashscope_messages_with_options, DEFAULT_BASE_URL,
-    MULTIMODAL_GENERATION_ENDPOINT, TEXT_GENERATION_ENDPOINT,
+    build_request, is_multimodal_model, to_dashscope_messages_with_options_and_preserve_thinking,
+    DEFAULT_BASE_URL, MULTIMODAL_GENERATION_ENDPOINT, TEXT_GENERATION_ENDPOINT,
 };
 use crate::dashscope::credential::EndpointType;
 use crate::dashscope::dto::{DashScopeResponse, DashScopeSearchOptions};
@@ -45,6 +45,9 @@ pub struct DashScopeChatModel {
     transport: SharedTransport,
     stream: bool,
     enable_thinking: bool,
+    /// Whether historical assistant thinking is replayed and `parameters.preserve_thinking`
+    /// is sent (Java `preserveThinking`, nullable).
+    preserve_thinking: Option<bool>,
     context_window_size: usize,
     descriptor: Option<Arc<ModelDescriptor>>,
     /// `Some(prompt)` switches to `DashScopeMultiAgentFormatter`: agent turns
@@ -109,6 +112,7 @@ impl DashScopeChatModel {
             transport,
             stream: true,
             enable_thinking: false,
+            preserve_thinking: None,
             context_window_size,
             descriptor,
             multi_agent_prompt: None,
@@ -159,6 +163,18 @@ impl DashScopeChatModel {
     /// Enables thinking mode by default.
     pub fn with_enable_thinking(mut self, enable_thinking: bool) -> Self {
         self.enable_thinking = enable_thinking;
+        self
+    }
+
+    /// Sets whether historical assistant thinking is replayed to the model
+    /// (Java `DashScopeChatModel.Builder#preserveThinking`).
+    ///
+    /// `None` (default) neither replays nor sends `preserve_thinking`; `Some(true)`
+    /// replays assistant `ThinkingBlock`s as `reasoning_content` and sends
+    /// `preserve_thinking: true`; `Some(false)` sends `preserve_thinking: false`
+    /// without replay.
+    pub fn with_preserve_thinking(mut self, preserve_thinking: Option<bool>) -> Self {
+        self.preserve_thinking = preserve_thinking;
         self
     }
 
@@ -331,7 +347,12 @@ impl DashScopeChatModel {
                 prompt,
                 options,
             )?,
-            None => to_dashscope_messages_with_options(messages, force_multimodal, options)?,
+            None => to_dashscope_messages_with_options_and_preserve_thinking(
+                messages,
+                force_multimodal,
+                options,
+                self.preserve_thinking == Some(true),
+            )?,
         };
         let mut request = build_request(
             &self.model_name,
@@ -355,6 +376,9 @@ impl DashScopeChatModel {
             }
             if self.enable_code_interpreter {
                 params.enable_code_interpreter = Some(true);
+            }
+            if let Some(preserve_thinking) = self.preserve_thinking {
+                params.preserve_thinking = Some(preserve_thinking);
             }
             if let Some(skill) = skill.as_ref() {
                 params.skill = Some(skill.clone());
@@ -674,6 +698,15 @@ mod tests {
         DashScopeChatModel::new(name, "sk-test", None, Arc::new(transport))
     }
 
+    fn messages_with_thinking_history() -> Vec<Msg> {
+        let mut assistant = Msg::assistant("42.");
+        std::sync::Arc::make_mut(&mut assistant.content).insert(
+            0,
+            ContentBlock::Thinking(agentscope_core::ThinkingBlock::new("Because 6*7.")),
+        );
+        vec![Msg::user("What is 6*7?"), assistant]
+    }
+
     async fn collect(
         model: &DashScopeChatModel,
         options: GenerateOptions,
@@ -906,6 +939,97 @@ mod tests {
         assert_eq!(
             spec.body["parameters"]["enable_code_interpreter"],
             serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn preserve_thinking_true_replays_history_and_sets_the_parameter() {
+        let model = model_with(MemoryTransport::default(), "qwen-plus")
+            .with_enable_thinking(true)
+            .with_preserve_thinking(Some(true));
+        let spec = model
+            .build_http_request(
+                messages_with_thinking_history(),
+                Vec::new(),
+                &GenerateOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            spec.body["parameters"]["preserve_thinking"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            spec.body["input"]["messages"][1]["reasoning_content"],
+            serde_json::json!("Because 6*7.")
+        );
+    }
+
+    #[test]
+    fn preserve_thinking_false_sends_the_parameter_without_replay() {
+        let model = model_with(MemoryTransport::default(), "qwen-plus")
+            .with_enable_thinking(true)
+            .with_preserve_thinking(Some(false));
+        let spec = model
+            .build_http_request(
+                messages_with_thinking_history(),
+                Vec::new(),
+                &GenerateOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            spec.body["parameters"]["preserve_thinking"],
+            serde_json::json!(false)
+        );
+        assert!(spec.body["input"]["messages"][1]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn preserve_thinking_default_sends_neither_parameter_nor_replay() {
+        let model = model_with(MemoryTransport::default(), "qwen-plus");
+        let model = model.with_enable_thinking(true);
+        let spec = model
+            .build_http_request(
+                messages_with_thinking_history(),
+                Vec::new(),
+                &GenerateOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert!(spec.body["parameters"].get("preserve_thinking").is_none());
+        assert!(spec.body["input"]["messages"][1]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn explicit_replay_without_the_builder_flag_sends_no_parameter() {
+        // Equivalent of `new DashScopeChatFormatter(true)` with no `preserveThinking`
+        // on the builder: history is replayed, but the request carries no parameter.
+        let replayed = crate::dashscope::converter::to_dashscope_messages_with_preserve_thinking(
+            messages_with_thinking_history(),
+            false,
+            true,
+        )
+        .unwrap();
+        let request = build_request(
+            "qwen-plus",
+            replayed,
+            false,
+            &GenerateOptions::default(),
+            &GenerateOptions::default(),
+            Vec::new(),
+            None,
+            false,
+        );
+        let body = serde_json::to_value(&request).unwrap();
+        assert!(body["parameters"].get("preserve_thinking").is_none());
+        assert_eq!(
+            body["input"]["messages"][1]["reasoning_content"],
+            serde_json::json!("Because 6*7.")
         );
     }
 

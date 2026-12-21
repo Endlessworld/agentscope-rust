@@ -59,6 +59,9 @@ pub struct DashScopeParameters {
     pub thinking_budget: Option<u32>,
     #[serde(rename = "reasoning_effort", skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Whether to feed historical assistant `reasoning_content` back to the model.
+    #[serde(rename = "preserve_thinking", skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
     #[serde(rename = "enable_search", skip_serializing_if = "Option::is_none")]
     pub enable_search: Option<bool>,
     #[serde(rename = "search_options", skip_serializing_if = "Option::is_none")]
@@ -111,6 +114,7 @@ impl Default for DashScopeParameters {
             enable_thinking: None,
             thinking_budget: None,
             reasoning_effort: None,
+            preserve_thinking: None,
             enable_search: None,
             search_options: None,
             enable_code_interpreter: None,

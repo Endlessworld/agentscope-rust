@@ -6,7 +6,7 @@
 //! `on_agent`: after the core event stream completes we forward the final
 //! message to Studio as a fire-and-forget side effect. Failures are logged but
 //! never interrupt agent execution.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 
@@ -17,23 +17,65 @@ use agentscope_core::middleware::{AgentInput, EventStream, Middleware, Next};
 
 use crate::studio::client::StudioClient;
 
-/// Middleware that forwards the final output message of each agent invocation
-/// to Studio for visualization.
-pub struct StudioMessageHook {
+/// Mutable forwarding state shared by every agent that holds this hook.
+#[derive(Default)]
+struct HookState {
+    active: bool,
     client: Option<Arc<StudioClient>>,
 }
 
+/// Middleware that forwards the final output message of each agent invocation
+/// to Studio for visualization.
+pub struct StudioMessageHook {
+    state: Mutex<HookState>,
+}
+
 impl StudioMessageHook {
-    /// Creates a hook backed by the given Studio client.
+    /// Creates an active hook backed by the given Studio client.
     pub fn new(client: Arc<StudioClient>) -> Self {
         Self {
-            client: Some(client),
+            state: Mutex::new(HookState {
+                active: true,
+                client: Some(client),
+            }),
         }
     }
 
     /// Creates a no-op hook (mirrors Java's tolerant handling of a null client).
     pub fn disabled() -> Self {
-        Self { client: None }
+        Self {
+            state: Mutex::new(HookState {
+                active: true,
+                client: None,
+            }),
+        }
+    }
+
+    /// Points the hook at a new client and re-enables forwarding.
+    ///
+    /// Mirrors Java `StudioMessageHook#updateClient`: agents that already copied
+    /// this hook instance follow the new initialization instead of going stale.
+    pub fn update_client(&self, client: Arc<StudioClient>) {
+        let mut state = self.state.lock().unwrap();
+        state.client = Some(client);
+        state.active = true;
+    }
+
+    /// Disables forwarding.
+    ///
+    /// Mirrors Java `StudioMessageHook#deactivate`: agents that already copied this
+    /// hook instance stop forwarding until [`update_client`](Self::update_client).
+    pub fn deactivate(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.active = false;
+        state.client = None;
+    }
+
+    /// Snapshot of the forwarding state: `None` when deactivated, `Some(None)` when
+    /// active without a client.
+    fn current_client(&self) -> Option<Option<Arc<StudioClient>>> {
+        let state = self.state.lock().unwrap();
+        state.active.then(|| state.client.clone())
     }
 }
 
@@ -45,9 +87,15 @@ impl Middleware for StudioMessageHook {
         next: Next<AgentInput>,
     ) -> EventStream {
         let stream = next(input);
-        let Some(client) = self.client.clone() else {
-            tracing::warn!("StudioMessageHook has no Studio client; skipping message forwarding");
-            return stream;
+        let client = match self.current_client() {
+            None => return stream,
+            Some(Some(client)) => client,
+            Some(None) => {
+                tracing::warn!(
+                    "StudioMessageHook has no Studio client; skipping message forwarding"
+                );
+                return stream;
+            }
         };
 
         // Capture the last assistant/result message as it streams, then forward it
@@ -103,7 +151,12 @@ fn final_message(event: &AgentEvent) -> Option<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     use agentscope_core::event::EventData;
+    use agentscope_core::middleware::MiddlewareChain;
+
+    use crate::studio::http::testing::{Outcome, ScriptedTransport};
 
     fn result_with(fields: &[(&str, serde_json::Value)]) -> AgentEvent {
         let mut data = EventData::default();
@@ -133,5 +186,110 @@ mod tests {
     #[test]
     fn non_result_events_yield_none() {
         assert!(final_message(&AgentEvent::AgentStart(EventData::default())).is_none());
+    }
+
+    /// A `Model` that answers with one text block so a real agent run completes.
+    struct AnsweringModel;
+
+    #[async_trait::async_trait]
+    impl agentscope_core::model::Model for AnsweringModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<agentscope_core::model::ToolSchema>,
+            _options: agentscope_core::model::GenerateOptions,
+        ) -> futures::stream::BoxStream<
+            '_,
+            agentscope_core::error::Result<agentscope_core::model::ChatResponse>,
+        > {
+            let response = agentscope_core::model::ChatResponse::builder()
+                .id("resp-hook")
+                .content(vec![agentscope_core::message::ContentBlock::Text(
+                    agentscope_core::message::TextBlock::new("hello"),
+                )])
+                .finish_reason("stop")
+                .build();
+            Box::pin(futures::stream::iter(vec![Ok(response)]))
+        }
+
+        fn model_name(&self) -> &str {
+            "gpt-4o-mini"
+        }
+    }
+
+    fn client_over(transport: Arc<ScriptedTransport>) -> Arc<StudioClient> {
+        Arc::new(StudioClient::with_transport(
+            crate::studio::config::StudioConfig::builder()
+                .studio_url("http://127.0.0.1:3000")
+                .run_id("run-hook")
+                .max_retries(0)
+                .build(),
+            transport,
+        ))
+    }
+
+    async fn run_agent_with_hook(hook: Arc<StudioMessageHook>) {
+        let mut chain = MiddlewareChain::new();
+        chain.add_arc(hook);
+        let agent = agentscope_core::agent::ReActAgent::builder()
+            .name("forwarding-agent")
+            .model(Arc::new(AnsweringModel))
+            .middleware_chain(chain)
+            .build()
+            .expect("agent builds");
+        agent
+            .call(vec![Msg::user("hi")])
+            .await
+            .expect("call succeeds");
+    }
+
+    async fn wait_for_requests(transport: &ScriptedTransport, expected: usize) {
+        for _ in 0..100 {
+            if transport.attempt_count() >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "expected {expected} Studio requests, saw {}",
+            transport.attempt_count()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_active_hook_forwards_the_final_message() {
+        let transport = Arc::new(ScriptedTransport::always(Outcome::ok(200, "")));
+        let hook = Arc::new(StudioMessageHook::new(client_over(transport.clone())));
+        run_agent_with_hook(hook).await;
+        wait_for_requests(&transport, 1).await;
+    }
+
+    #[tokio::test]
+    async fn deactivate_stops_forwarding_for_holders_of_the_same_hook() {
+        let transport = Arc::new(ScriptedTransport::always(Outcome::ok(200, "")));
+        let hook = Arc::new(StudioMessageHook::new(client_over(transport.clone())));
+        hook.deactivate();
+        run_agent_with_hook(hook).await;
+        // Give the hook's detached push task time to run before asserting nothing was sent.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            transport.attempt_count(),
+            0,
+            "a deactivated hook must not forward"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_client_switches_the_hook_to_the_new_client() {
+        let old_transport = Arc::new(ScriptedTransport::always(Outcome::ok(200, "")));
+        let new_transport = Arc::new(ScriptedTransport::always(Outcome::ok(200, "")));
+        let hook = Arc::new(StudioMessageHook::new(client_over(old_transport.clone())));
+        hook.deactivate();
+        hook.update_client(client_over(new_transport.clone()));
+
+        run_agent_with_hook(hook).await;
+        wait_for_requests(&new_transport, 1).await;
+        assert_eq!(new_transport.attempt_count(), 1);
+        assert_eq!(old_transport.attempt_count(), 0);
     }
 }

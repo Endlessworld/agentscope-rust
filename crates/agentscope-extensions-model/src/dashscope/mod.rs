@@ -16,7 +16,8 @@ pub mod provider;
 
 pub use converter::{
     apply_automatic_cache_control, ephemeral_cache_control, to_dashscope_messages_with_options,
-    MAX_CACHE_MARKERS,
+    to_dashscope_messages_with_options_and_preserve_thinking,
+    to_dashscope_messages_with_preserve_thinking, MAX_CACHE_MARKERS,
 };
 pub use converter::{
     build_request, is_multimodal_model, merge_conversation, merge_multimodal_conversation,

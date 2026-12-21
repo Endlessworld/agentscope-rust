@@ -438,6 +438,62 @@ mod tests {
     }
 
     #[test]
+    fn mcp_schemas_preserve_key_order_when_copied() {
+        fn keys(value: &serde_json::Value) -> Vec<&str> {
+            value
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect()
+        }
+
+        // Non-alphabetical key order from the remote server must survive the copy
+        // into `McpTool` (parameters and nested `properties`).
+        let mut properties = serde_json::Map::new();
+        properties.insert("zeta".to_string(), serde_json::json!({"type": "string"}));
+        properties.insert("alpha".to_string(), serde_json::json!({"type": "integer"}));
+        properties.insert("middle".to_string(), serde_json::json!({"type": "boolean"}));
+        let mut parameters = serde_json::Map::new();
+        parameters.insert("type".to_string(), serde_json::json!("object"));
+        parameters.insert(
+            "properties".to_string(),
+            serde_json::Value::Object(properties),
+        );
+        parameters.insert("required".to_string(), serde_json::json!(["zeta", "alpha"]));
+
+        let mut output_properties = serde_json::Map::new();
+        output_properties.insert("zeta".to_string(), serde_json::json!({"type": "string"}));
+        output_properties.insert("alpha".to_string(), serde_json::json!({"type": "integer"}));
+        let mut output_schema = serde_json::Map::new();
+        output_schema.insert("type".to_string(), serde_json::json!("object"));
+        output_schema.insert(
+            "properties".to_string(),
+            serde_json::Value::Object(output_properties),
+        );
+
+        let tool = McpTool::new(
+            "srv",
+            "ordered",
+            "ordered schema",
+            serde_json::Value::Object(parameters),
+            Box::new(|_, _| Ok(ToolResultBlock::text("ok"))),
+        )
+        .with_output_schema(serde_json::Value::Object(output_schema));
+
+        let rendered = tool.parameters_schema();
+        assert_eq!(keys(&rendered), vec!["type", "properties", "required"]);
+        assert_eq!(
+            keys(&rendered["properties"]),
+            vec!["zeta", "alpha", "middle"]
+        );
+
+        let output = tool.output_schema().expect("output schema");
+        assert_eq!(keys(output), vec!["type", "properties"]);
+        assert_eq!(keys(&output["properties"]), vec!["zeta", "alpha"]);
+    }
+
+    #[test]
     fn resolve_display_title_prefers_tool_title() {
         let def = serde_json::json!({
             "title": "Create Ticket",

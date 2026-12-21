@@ -3138,8 +3138,21 @@ impl HarnessAgentBuilder {
         }
 
         // ---- Toolkit (filesystem / shell tools) ----
+        // The history-compaction omission guard only applies when compaction actually runs:
+        // a disabled compaction never rewrites arguments into placeholders.
+        let active_truncate_args = if self.disable_compaction {
+            None
+        } else {
+            self.conversation_compaction_config
+                .as_ref()
+                .and_then(|config| config.truncate_args.clone())
+        };
         if self.with_filesystem_tools {
-            FilesystemTool::register(&toolkit, Arc::clone(&project_filesystem));
+            FilesystemTool::register_with_truncate_args(
+                &toolkit,
+                Arc::clone(&project_filesystem),
+                active_truncate_args.clone(),
+            );
         }
         if self.with_shell_tool && !self.disable_shell_tool {
             if let Some(sandbox) = sandbox_filesystem(
@@ -3149,10 +3162,13 @@ impl HarnessAgentBuilder {
                 self.pwsh_pool_size,
                 self.shell_prefix.clone(),
             ) {
-                toolkit.register_tool(Arc::new(ShellExecuteTool::with_output_compaction(
-                    sandbox,
-                    self.shell_output_compaction.clone(),
-                )));
+                toolkit.register_tool(Arc::new(
+                    ShellExecuteTool::with_output_compaction(
+                        sandbox,
+                        self.shell_output_compaction.clone(),
+                    )
+                    .with_truncate_args(active_truncate_args),
+                ));
             }
         }
         if let Some(target) = &self.artifact_delivery_target {

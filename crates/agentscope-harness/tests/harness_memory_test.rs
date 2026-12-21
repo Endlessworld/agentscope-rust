@@ -167,7 +167,7 @@ fn format_messages_for_summary_renders_roles_and_blocks() {
 }
 
 #[test]
-fn truncate_args_clips_oversized_tool_arguments() {
+fn truncate_args_replaces_oversized_tool_arguments_with_a_sentinel_placeholder() {
     let big = assistant_with_tool_use("write_file", "c1", "content", "A".repeat(5_000));
     // keep_messages=1 keeps the last message untouched; the earlier tool-use is truncated.
     let cfg = TruncateArgsConfig::builder()
@@ -179,12 +179,17 @@ fn truncate_args_clips_oversized_tool_arguments() {
     assert_eq!(out.len(), 2);
     if let ContentBlock::ToolUse(tu) = &out[0].content[0] {
         let val = tu.input.get("content").and_then(|v| v.as_str()).unwrap();
-        assert!(
-            val.len() <= 100,
-            "expected truncated arg, got len {}",
-            val.len()
+        // The placeholder is the sentinel envelope, not a raw head of the original value.
+        assert_eq!(val, cfg.format_truncated_arg(5_000));
+        assert!(val.starts_with(&format!(
+            "{} original_chars=5000>>",
+            TruncateArgsConfig::OMITTED_ARG_SENTINEL
+        )));
+        assert!(!val.starts_with("AAAA"), "{val}");
+        assert_eq!(
+            tu.metadata.get("agentscope.tool_args_truncated"),
+            Some(&serde_json::Value::Bool(true))
         );
-        assert!(val.ends_with("...(argument truncated)"));
     } else {
         panic!("expected tool_use block");
     }

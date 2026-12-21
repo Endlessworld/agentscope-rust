@@ -274,18 +274,38 @@ impl WorkspaceProjectionApplier {
                 continue;
             }
             let source_root = normalize_lexical(&PathBuf::from(source_root));
+            if !source_root.exists() || is_runtime_directory(source_root.file_name()) {
+                continue;
+            }
+            let Ok(real_source_root) = std::fs::canonicalize(&source_root) else {
+                continue;
+            };
+            if is_journal_tree(&real_source_root) {
+                continue;
+            }
             for root in &entry.include_roots {
                 if root.trim().is_empty() {
                     continue;
                 }
                 let resolved = normalize_lexical(&source_root.join(root));
-                if !resolved.starts_with(&source_root) {
+                let relative = resolved.strip_prefix(&source_root).unwrap_or(&resolved);
+                if !resolved.starts_with(&source_root)
+                    || contains_runtime_directory(relative)
+                    || !resolved.exists()
+                {
                     continue;
                 }
+                // Native Thread journals belong to the host even when a projected directory
+                // contains a caller's workspace namespace.
+                if is_runtime_target(&real_source_root, &resolved) {
+                    continue;
+                }
+                let is_directory =
+                    std::fs::symlink_metadata(&resolved).is_ok_and(|metadata| metadata.is_dir());
                 if resolved.is_file() {
                     files.insert(normalize_path(root), read_projection_file(&resolved)?);
-                } else if resolved.is_dir() {
-                    collect_dir_files(&source_root, &resolved, &mut files)?;
+                } else if is_directory {
+                    collect_dir_files(&source_root, &real_source_root, &resolved, &mut files)?;
                 }
             }
         }
@@ -338,23 +358,93 @@ fn collect_projection_entries(
 
 fn collect_dir_files(
     root: &Path,
+    real_root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, ProjectionFile>,
 ) -> Result<()> {
-    let entries = std::fs::read_dir(dir).map_err(Error::Io)?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_dir_files(root, &path, out)?;
-        } else if path.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path);
-            out.insert(
-                normalize_path(&rel.to_string_lossy()),
-                read_projection_file(&path)?,
-            );
+    let windows = cfg!(windows);
+    // Iterative depth-first walk: a deep tree must not overflow the stack, and no directory
+    // handle stays open across siblings. Mirrors Java `collectDirectory`.
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let children: Vec<PathBuf> = std::fs::read_dir(&current)
+            .map_err(Error::Io)?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .collect();
+        // Reversed so the stack pops children in directory order.
+        for child in children.into_iter().rev() {
+            if is_runtime_directory(child.file_name()) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                // Windows junctions may be reported as ordinary directories.
+                if !windows || !is_runtime_target(real_root, &child) {
+                    stack.push(child);
+                }
+            } else if metadata.is_file()
+                || (metadata.file_type().is_symlink()
+                    && std::fs::metadata(&child).is_ok_and(|target| target.is_file())
+                    && !is_runtime_target(real_root, &child))
+            {
+                let rel = child.strip_prefix(root).unwrap_or(&child);
+                out.insert(
+                    normalize_path(&rel.to_string_lossy()),
+                    read_projection_file(&child)?,
+                );
+            }
         }
     }
     Ok(())
+}
+
+/// Case-insensitive match for the runtime directory segment (`.agentscope-runtime`).
+fn is_runtime_directory(segment: Option<&std::ffi::OsStr>) -> bool {
+    segment.is_some_and(|segment| {
+        segment
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".agentscope-runtime")
+    })
+}
+
+fn contains_runtime_directory(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(segment) => is_runtime_directory(Some(segment)),
+        _ => false,
+    })
+}
+
+/// The runtime root itself, POSIX agent objects, and the Windows SQLite database.
+fn is_journal_tree(path: &Path) -> bool {
+    let mut previous: Option<&std::ffi::OsStr> = None;
+    for component in path.components() {
+        let Component::Normal(segment) = component else {
+            continue;
+        };
+        if is_runtime_directory(previous) {
+            let name = segment.to_string_lossy().to_ascii_lowercase();
+            if name == "agents" || name == "journal.sqlite3" || name.starts_with("journal.sqlite3-")
+            {
+                return true;
+            }
+        }
+        previous = Some(segment);
+    }
+    is_runtime_directory(previous)
+}
+
+/// Whether `path` (after resolving symlinks/junctions) lands inside a runtime directory.
+fn is_runtime_target(real_source_root: &Path, path: &Path) -> bool {
+    let Ok(real_path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    match real_path.strip_prefix(real_source_root) {
+        Ok(relative) => contains_runtime_directory(relative),
+        Err(_) => contains_runtime_directory(&real_path),
+    }
 }
 
 fn normalize_path(path: &str) -> String {
@@ -571,5 +661,172 @@ mod tests {
     fn projection_absent_returns_none() {
         let spec = LayoutSpec::new().entry("README.md", FileEntry::new("hi"));
         assert!(WorkspaceProjectionApplier::build(&spec).unwrap().is_none());
+    }
+
+    fn temp_projection_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "asr_proj_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn projection_entry(root: &Path, include_roots: &[&str]) -> WorkspaceProjectionEntry {
+        WorkspaceProjectionEntry {
+            ephemeral: false,
+            source_root: root.to_string_lossy().to_string(),
+            include_roots: include_roots.iter().map(|r| (*r).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn projection_excludes_the_runtime_directory_and_journal_trees() {
+        // The runtime tree holds sessions / snapshots / SQLite journals that belong to the
+        // host. None of it may be projected into a sandbox.
+        let src = temp_projection_root("runtime");
+        std::fs::create_dir_all(src.join("skills/demo")).unwrap();
+        std::fs::create_dir_all(src.join("skills/.agentscope-runtime")).unwrap();
+        std::fs::create_dir_all(src.join(".agentscope-runtime/agents/x/sessions/s1")).unwrap();
+        std::fs::write(src.join("AGENTS.md"), "rules").unwrap();
+        std::fs::write(src.join("skills/demo/SKILL.md"), "skill").unwrap();
+        std::fs::write(src.join("skills/.agentscope-runtime/secret.md"), "nested").unwrap();
+        std::fs::write(
+            src.join(".agentscope-runtime/agents/x/sessions/s1/head.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(src.join(".agentscope-runtime/journal.sqlite3-wal"), "wal").unwrap();
+
+        // A nested runtime directory under an included root is skipped.
+        let spec =
+            LayoutSpec::new().entry("project", projection_entry(&src, &["AGENTS.md", "skills"]));
+        let payload = WorkspaceProjectionApplier::build(&spec)
+            .unwrap()
+            .expect("projection");
+        assert_eq!(payload.file_count, 2, "AGENTS.md + skills/demo/SKILL.md");
+        let archive = String::from_utf8_lossy(&payload.tar_bytes).into_owned();
+        assert!(archive.contains("AGENTS.md"));
+        assert!(archive.contains("skills/demo/SKILL.md"));
+        assert!(!archive.contains(".agentscope-runtime"), "{archive}");
+        assert!(!archive.contains("secret.md"));
+        assert!(!archive.contains("head.json"));
+
+        // An include root that names the runtime directory or a journal tree is skipped too.
+        let spec = LayoutSpec::new().entry(
+            "project",
+            projection_entry(
+                &src,
+                &[
+                    "AGENTS.md",
+                    "skills",
+                    ".agentscope-runtime",
+                    ".agentscope-runtime/agents",
+                    ".agentscope-runtime/journal.sqlite3-wal",
+                ],
+            ),
+        );
+        assert_eq!(
+            WorkspaceProjectionApplier::build(&spec)
+                .unwrap()
+                .expect("projection")
+                .file_count,
+            2
+        );
+
+        // A projection whose source root is the journal tree (or anything inside it) yields
+        // nothing, even if the include roots themselves look harmless.
+        let journal_dir = src.join(".agentscope-runtime/agents/x");
+        std::fs::write(journal_dir.join("leak.md"), "leak").unwrap();
+        for root in [
+            journal_dir.clone(),
+            src.join(".agentscope-runtime"),
+            src.join(".agentscope-runtime/journal.sqlite3-wal"),
+        ] {
+            let spec =
+                LayoutSpec::new().entry("project", projection_entry(&root, &["leak.md", "x", "."]));
+            assert!(
+                WorkspaceProjectionApplier::build(&spec).unwrap().is_none(),
+                "a journal tree must never be projected: {}",
+                root.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn runtime_predicates_match_the_java_rules() {
+        let runtime = std::ffi::OsStr::new(".AgentScope-Runtime");
+        assert!(is_runtime_directory(Some(runtime)));
+        assert!(!is_runtime_directory(Some(std::ffi::OsStr::new("runtime"))));
+        assert!(contains_runtime_directory(Path::new(
+            "skills/.agentscope-runtime/secret"
+        )));
+        assert!(!contains_runtime_directory(Path::new(
+            "skills/.agentscope-runtime-old"
+        )));
+        assert!(is_journal_tree(Path::new("/w/.agentscope-runtime")));
+        assert!(is_journal_tree(Path::new(
+            "/w/.agentscope-runtime/agents/abc"
+        )));
+        assert!(is_journal_tree(Path::new(
+            "/w/.agentscope-runtime/journal.sqlite3"
+        )));
+        assert!(is_journal_tree(Path::new(
+            "/w/.agentscope-runtime/journal.sqlite3-wal"
+        )));
+        assert!(!is_journal_tree(Path::new(
+            "/w/.agentscope-runtime/snapshots/s1"
+        )));
+        assert!(!is_journal_tree(Path::new("/w/skills/demo")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projection_excludes_symlinks_that_resolve_into_the_runtime_directory() {
+        use std::os::unix::fs::symlink;
+        let src = temp_projection_root("runtime_symlink");
+        std::fs::create_dir_all(src.join("skills/demo")).unwrap();
+        std::fs::create_dir_all(src.join(".agentscope-runtime/agents/j/sessions/s1")).unwrap();
+        std::fs::write(src.join("skills/demo/SKILL.md"), "skill").unwrap();
+        std::fs::write(
+            src.join(".agentscope-runtime/agents/j/sessions/s1/head.json"),
+            "secret",
+        )
+        .unwrap();
+        // A file symlink into the runtime tree and a directory symlink to it.
+        symlink(
+            src.join(".agentscope-runtime/agents/j/sessions/s1/head.json"),
+            src.join("skills/demo/leak.md"),
+        )
+        .unwrap();
+        symlink(
+            src.join(".agentscope-runtime/agents/j"),
+            src.join("skills/leak-dir"),
+        )
+        .unwrap();
+        // A symlink inside the tree pointing out to a regular file is still projected.
+        symlink(
+            src.join("skills/demo/SKILL.md"),
+            src.join("skills/demo/alias.md"),
+        )
+        .unwrap();
+
+        let spec = LayoutSpec::new().entry("project", projection_entry(&src, &["skills"]));
+        let payload = WorkspaceProjectionApplier::build(&spec)
+            .unwrap()
+            .expect("projection");
+        assert_eq!(payload.file_count, 2, "SKILL.md + alias.md only");
+        let archive = String::from_utf8_lossy(&payload.tar_bytes).into_owned();
+        assert!(!archive.contains(".agentscope-runtime"), "{archive}");
+        assert!(!archive.contains("head.json"), "{archive}");
+        assert!(!archive.contains("secret"), "{archive}");
+        assert!(archive.contains("skills/demo/alias.md"), "{archive}");
+        let _ = std::fs::remove_dir_all(&src);
     }
 }

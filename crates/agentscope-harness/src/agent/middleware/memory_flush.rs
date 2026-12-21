@@ -15,7 +15,10 @@ use agentscope_core::model::Model;
 use futures::StreamExt;
 
 use crate::agent::isolation_scope::IsolationScope;
-use crate::agent::memory::compaction::{CompactionConfig, ConversationCompactor};
+use crate::agent::memory::compaction::{
+    excluded_from_compaction_model_input, filter_summary_messages, CompactionConfig,
+    ConversationCompactor,
+};
 use crate::agent::memory::{FlushMode, FlushTrigger, MemoryFlushManager};
 use crate::filesystem::Filesystem;
 
@@ -307,8 +310,14 @@ async fn pre_compaction_memory(
         Some(flush_prompt.to_string()),
     );
     if config.flush_before_compact {
-        if let Err(error) = manager.flush_memories(ctx, messages).await {
-            tracing::warn!(%error, "pre-compaction memory flush failed");
+        let flush_input: Vec<Msg> = filter_summary_messages(messages)
+            .into_iter()
+            .filter(|message| !excluded_from_compaction_model_input(message))
+            .collect();
+        if !flush_input.is_empty() {
+            if let Err(error) = manager.flush_memories(ctx, &flush_input).await {
+                tracing::warn!(%error, "pre-compaction memory flush failed");
+            }
         }
     }
     if config.offload_before_compact {
@@ -483,6 +492,120 @@ mod tests {
         );
         // `flush_before_compact` is off, so no daily ledger entry was written.
         assert!(fs.glob(&ctx, "memory/*.md", "/").await.unwrap().is_empty());
+    }
+
+    /// A model that records the messages it receives and replies `NO_REPLY`.
+    struct RecordingModel {
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Model for RecordingModel {
+        fn stream(
+            &self,
+            messages: Vec<Msg>,
+            _tools: Vec<agentscope_core::model::ToolSchema>,
+            _options: agentscope_core::model::GenerateOptions,
+        ) -> futures::stream::BoxStream<
+            '_,
+            agentscope_core::error::Result<agentscope_core::model::ChatResponse>,
+        > {
+            let prompt = messages
+                .iter()
+                .map(Msg::text_content)
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.prompts.lock().unwrap().push(prompt);
+            Box::pin(futures::stream::once(async {
+                Ok(agentscope_core::model::ChatResponse::new(
+                    "r1",
+                    vec![agentscope_core::message::ContentBlock::Text(
+                        agentscope_core::message::TextBlock::new("NO_REPLY"),
+                    )],
+                    agentscope_core::message::ChatUsage::default(),
+                    None,
+                    None,
+                ))
+            }))
+        }
+
+        fn model_name(&self) -> &str {
+            "recording"
+        }
+    }
+
+    fn excluded_message(text: &str) -> Msg {
+        Msg::builder()
+            .role(agentscope_core::message::MsgRole::User)
+            .text_content(text)
+            .metadata_entry(Msg::METADATA_SYNTHETIC, serde_json::Value::Bool(true))
+            .metadata_entry(
+                crate::agent::memory::compaction::EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                serde_json::Value::Bool(true),
+            )
+            .build()
+    }
+
+    #[tokio::test]
+    async fn pre_compaction_flush_skips_excluded_synthetic_messages() {
+        let dir = std::env::temp_dir().join(format!("agentscope_pre_flush_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(dir));
+        let ctx = RuntimeContext::new();
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model: Arc<dyn Model> = Arc::new(RecordingModel {
+            prompts: Arc::clone(&prompts),
+        });
+        let compactor = ConversationCompactor::new(None);
+        let config = CompactionConfig::builder()
+            .trigger_messages(1)
+            .flush_before_compact(true)
+            .offload_before_compact(false)
+            .build();
+
+        // Only excluded messages remain: the flush model must not be invoked at all.
+        pre_compaction_memory(
+            &fs,
+            &model,
+            "prompt",
+            &ctx,
+            &[excluded_message("private temporary material")],
+            &compactor,
+            &config,
+            "agent",
+            "sess-only",
+        )
+        .await;
+        assert!(prompts.lock().unwrap().is_empty());
+
+        let history = vec![
+            excluded_message("private temporary material"),
+            Msg::user("genuine user content"),
+        ];
+        pre_compaction_memory(
+            &fs,
+            &model,
+            "prompt",
+            &ctx,
+            &history,
+            &compactor,
+            &config,
+            "agent",
+            "sess-mixed",
+        )
+        .await;
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("genuine user content"),
+            "{}",
+            prompts[0]
+        );
+        assert!(
+            !prompts[0].contains("private temporary material"),
+            "{}",
+            prompts[0]
+        );
     }
 
     #[tokio::test]

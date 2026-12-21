@@ -12,13 +12,16 @@ use agentscope_core::tool::{
 };
 use async_trait::async_trait;
 
+use super::omitted_arg_guard::reject_omitted_arg_placeholder;
 use super::output_compact::{compact_grep_like, CompactConfig};
+use crate::agent::memory::compaction::TruncateArgsConfig;
 use crate::filesystem::SandboxFilesystem;
 
 /// Executes a shell command in the sandbox and returns combined output + exit code.
 pub struct ShellExecuteTool {
     sandbox: Arc<dyn SandboxFilesystem>,
     compact: CompactConfig,
+    truncate_args: Option<TruncateArgsConfig>,
 }
 
 impl ShellExecuteTool {
@@ -29,6 +32,7 @@ impl ShellExecuteTool {
         Self {
             sandbox,
             compact: CompactConfig::from_env(),
+            truncate_args: None,
         }
     }
 
@@ -37,7 +41,18 @@ impl ShellExecuteTool {
         sandbox: Arc<dyn SandboxFilesystem>,
         compact: CompactConfig,
     ) -> Self {
-        Self { sandbox, compact }
+        Self {
+            sandbox,
+            compact,
+            truncate_args: None,
+        }
+    }
+
+    /// Attaches the active `truncateArgs` configuration so a command echo of a history
+    /// omission placeholder is refused before the sandbox runs it.
+    pub fn with_truncate_args(mut self, truncate_args: Option<TruncateArgsConfig>) -> Self {
+        self.truncate_args = truncate_args;
+        self
     }
 
     pub fn register(toolkit: &Toolkit, sandbox: Arc<dyn SandboxFilesystem>) {
@@ -256,6 +271,16 @@ impl Tool for ShellExecuteTool {
             .ok_or_else(|| {
                 agentscope_core::Error::Tool("Missing string argument: command".into())
             })?;
+        if let Some(error) = reject_omitted_arg_placeholder(
+            &command,
+            self.truncate_args.as_ref(),
+            Self::NAME,
+            "command",
+            None,
+            "Reissue the call with the complete shell command or split the work into smaller steps.",
+        ) {
+            return Ok(error);
+        }
         if is_dangerous_command(&command) {
             return Ok(ToolResultBlock::error(
                 "Command contains a dangerous fragment (e.g. 'rm -rf', 'dd', 'mkfs', 'chmod 777', 'kill -9'). Refuse to execute without explicit approval.",
@@ -579,6 +604,97 @@ mod tests {
         let details = block.execution_details().expect("shell execution details");
         assert_eq!(details.outcome, ToolExecutionOutcome::Failed);
         assert_eq!(details.exit_code, Some(124));
+    }
+
+    async fn call_execute(
+        tool: &super::ShellExecuteTool,
+        command: &str,
+    ) -> agentscope_core::message::ToolResultBlock {
+        use agentscope_core::tool::Tool;
+
+        let mut args = agentscope_core::message::JsonMap::new();
+        args.insert("command".to_string(), serde_json::json!(command));
+        args.insert("title".to_string(), serde_json::json!("run a command"));
+        tool.call(args, agentscope_core::tool::ToolExecutionContext::default())
+            .await
+            .expect("the guard answers with an error block, not a transport error")
+    }
+
+    fn temp_sandbox(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::sync::Arc<dyn crate::filesystem::SandboxFilesystem>,
+    ) {
+        use crate::filesystem::{Filesystem, LocalFilesystem, SandboxBackedFilesystem};
+
+        let dir =
+            std::env::temp_dir().join(format!("asr_shell_guard_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sandbox: std::sync::Arc<dyn crate::filesystem::SandboxFilesystem> =
+            std::sync::Arc::new(SandboxBackedFilesystem::new(
+                std::sync::Arc::new(LocalFilesystem::sandboxed(&dir))
+                    as std::sync::Arc<dyn Filesystem>,
+                dir.clone(),
+            ));
+        (dir, sandbox)
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_a_history_omission_sentinel_without_running_the_sandbox() {
+        use crate::agent::memory::compaction::TruncateArgsConfig;
+        use agentscope_core::message::ToolResultState;
+
+        let (dir, sandbox) = temp_sandbox("sentinel");
+        let marker = dir.join("should_not_exist.txt");
+        let command = format!(
+            "echo {} > {}",
+            TruncateArgsConfig::OMITTED_ARG_SENTINEL,
+            marker.display()
+        );
+        let tool = super::ShellExecuteTool::new(sandbox)
+            .with_truncate_args(Some(TruncateArgsConfig::default()));
+        let result = call_execute(&tool, &command).await;
+
+        assert_eq!(result.final_state(), ToolResultState::Error);
+        let text = result.text_content();
+        assert!(text.contains("Refusing to execute 'execute'"), "{text}");
+        assert!(text.contains("parameter 'command'"), "{text}");
+        assert!(
+            text.contains("history compaction omission placeholder"),
+            "{text}"
+        );
+        assert!(!marker.exists(), "the guard must run before the sandbox");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_a_configured_custom_omission_marker() {
+        use crate::agent::memory::compaction::TruncateArgsConfig;
+        use agentscope_core::message::ToolResultState;
+
+        let (dir, sandbox) = temp_sandbox("custom");
+        let config = TruncateArgsConfig::builder()
+            .truncation_text("[custom-history-note-that-is-long-enough]")
+            .build();
+        let tool = super::ShellExecuteTool::new(sandbox).with_truncate_args(Some(config));
+        let result = call_execute(&tool, "echo [custom-history-note-that-is-long-enough]").await;
+
+        assert_eq!(result.final_state(), ToolResultState::Error);
+        assert!(result
+            .text_content()
+            .contains("history compaction omission placeholder"));
+
+        // A guard configured with a custom marker still lets ordinary commands through to the
+        // regular validation: a dangerous command is refused by the dangerous-fragment check,
+        // not by the omission guard, and the sandbox is never reached.
+        let result = call_execute(&tool, "rm -rf /tmp/whatever").await;
+        assert_eq!(result.final_state(), ToolResultState::Error);
+        let text = result.text_content();
+        assert!(text.contains("dangerous fragment"), "{text}");
+        assert!(!text.contains("omission placeholder"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

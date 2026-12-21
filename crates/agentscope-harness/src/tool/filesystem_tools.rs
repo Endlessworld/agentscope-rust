@@ -10,7 +10,9 @@ use agentscope_core::tool::{Tool, ToolExecutionContext, Toolkit};
 use async_trait::async_trait;
 
 use super::file_outline;
+use super::omitted_arg_guard::reject_omitted_arg_placeholder;
 use super::output_compact::CompactConfig;
+use crate::agent::memory::compaction::TruncateArgsConfig;
 use crate::filesystem::{FileInfo, Filesystem};
 
 /// Metadata key carrying ACP file diffs (`[{path, old_text, new_text}]`) produced by
@@ -296,8 +298,16 @@ pub struct FilesystemTool {
     schema: serde_json::Value,
     /// Compaction of `grep_files` output; unused by the other tools.
     compact: CompactConfig,
+    /// Active argument truncation config used to reject echoed history-omission placeholders.
+    truncate_args: Option<TruncateArgsConfig>,
 }
 impl FilesystemTool {
+    /// Attaches the active argument-truncation config used by the write/edit placeholder guard.
+    pub fn with_truncate_args(mut self, config: Option<TruncateArgsConfig>) -> Self {
+        self.truncate_args = config;
+        self
+    }
+
     pub fn read_file(fs: Arc<dyn Filesystem>) -> Self {
         Self {
             fs,
@@ -319,6 +329,7 @@ impl FilesystemTool {
                 "required": ["filePath"]
             }),
             compact: CompactConfig::from_env(),
+            truncate_args: None,
         }
     }
 
@@ -347,6 +358,7 @@ impl FilesystemTool {
                 "required": ["operations"]
             }),
             compact: CompactConfig::from_env(),
+            truncate_args: None,
         }
     }
 
@@ -396,6 +408,7 @@ impl FilesystemTool {
                 }
             }),
             compact: CompactConfig::from_env(),
+            truncate_args: None,
         }
     }
 
@@ -420,6 +433,7 @@ impl FilesystemTool {
                 "required": ["pattern"]
             }),
             compact: CompactConfig::from_env(),
+            truncate_args: None,
         }
     }
 
@@ -451,6 +465,7 @@ impl FilesystemTool {
                 "required": ["pattern"]
             }),
             compact: CompactConfig::from_env(),
+            truncate_args: None,
         }
     }
 
@@ -468,11 +483,21 @@ impl FilesystemTool {
                 "required": ["path"]
             }),
             compact: CompactConfig::from_env(),
+            truncate_args: None,
         }
     }
 
     /// Registers all filesystem tools into a toolkit.
     pub fn register(toolkit: &Toolkit, fs: Arc<dyn Filesystem>) {
+        Self::register_with_truncate_args(toolkit, fs, None);
+    }
+
+    /// Registers all filesystem tools with an active argument-truncation config.
+    pub fn register_with_truncate_args(
+        toolkit: &Toolkit,
+        fs: Arc<dyn Filesystem>,
+        truncate_args: Option<TruncateArgsConfig>,
+    ) {
         for tool in [
             Self::read_file(fs.clone()),
             Self::write_file(fs.clone()),
@@ -481,7 +506,7 @@ impl FilesystemTool {
             Self::glob_files(fs.clone()),
             Self::list_files(fs),
         ] {
-            toolkit.register_tool(Arc::new(tool));
+            toolkit.register_tool(Arc::new(tool.with_truncate_args(truncate_args.clone())));
         }
     }
 }
@@ -709,6 +734,18 @@ impl Tool for FilesystemTool {
                     serde_json::from_value(serde_json::Value::Object(args.clone())).map_err(
                         |e| agentscope_core::Error::Tool(format!("Invalid write_file params: {e}")),
                     )?;
+                for op in &params.operations {
+                    if let Some(error) = reject_omitted_arg_placeholder(
+                        &op.content,
+                        self.truncate_args.as_ref(),
+                        "write_file",
+                        "content",
+                        Some(&op.path),
+                        "Read the file from workspace, reissue with the complete unabbreviated content, or write it in smaller chunks.",
+                    ) {
+                        return Ok(error);
+                    }
+                }
                 let mut outputs = Vec::new();
                 let mut diffs = Vec::new();
                 for op in &params.operations {
@@ -745,6 +782,18 @@ impl Tool for FilesystemTool {
                     return Ok(ToolResultBlock::text(
                         "No operations provided: pass `files: {path: [{old_string, new_string}]}`.",
                     ));
+                }
+                for op in &operations {
+                    if let Some(error) = reject_omitted_arg_placeholder(
+                        &op.new_string,
+                        self.truncate_args.as_ref(),
+                        "edit_file",
+                        "new_string",
+                        Some(&op.path),
+                        "Read the file from workspace, reissue with the complete unabbreviated content, or apply edits in smaller chunks.",
+                    ) {
+                        return Ok(error);
+                    }
                 }
                 let total = operations.len();
                 let mut outputs = Vec::new();
@@ -1180,6 +1229,209 @@ mod tests {
             missing.text_content().starts_with("### /missing\nERROR: "),
             "{}",
             missing.text_content()
+        );
+    }
+
+    fn in_memory_fs() -> Arc<dyn Filesystem> {
+        Arc::new(RemoteFilesystem::new(
+            Arc::new(InMemoryStore::new()),
+            Arc::new(UserNamespace),
+        ))
+    }
+
+    fn tool_runtime() -> RuntimeContext {
+        RuntimeContext::default()
+            .with_session_id("s1")
+            .with_user_id("alice")
+            .with_agent_id("a1")
+    }
+
+    fn assert_omission_refusal(result: &ToolResultBlock, tool: &str, param: &str, scope: &str) {
+        use agentscope_core::message::{ToolErrorMetadata, ToolResultState};
+
+        assert_eq!(result.final_state(), ToolResultState::Error);
+        let text = result.text_content();
+        assert!(
+            text.contains(&format!("Refusing to execute '{tool}'")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("parameter '{param}'")), "{text}");
+        assert!(
+            text.contains("history compaction omission placeholder"),
+            "{text}"
+        );
+        assert_eq!(
+            result.metadata.get(ToolErrorMetadata::ERROR_KIND),
+            Some(&serde_json::json!("invalid_argument"))
+        );
+        assert_eq!(
+            result.metadata.get(ToolErrorMetadata::ERROR_SCOPE),
+            Some(&serde_json::json!(scope)),
+            "the error scope must identify the target path"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_a_history_omission_sentinel_before_touching_the_filesystem() {
+        let fs = in_memory_fs();
+        let write = FilesystemTool::write_file(fs.clone())
+            .with_truncate_args(Some(TruncateArgsConfig::default()));
+        let content = format!("# Report\n\n{}", TruncateArgsConfig::OMITTED_ARG_SENTINEL);
+        let result = write
+            .call(
+                args(serde_json::json!({
+                    "operations": [{"path": "/report.md", "content": content}]
+                })),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("guard returns an error block");
+        assert_omission_refusal(&result, "write_file", "content", "/report.md");
+
+        // The guard ran before any write: the file must not exist.
+        let read = FilesystemTool::read_file(fs)
+            .call(
+                args(serde_json::json!({"filePath": ["/report.md"]})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("read");
+        assert!(
+            read.text_content().contains("ERROR"),
+            "{}",
+            read.text_content()
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_a_sentinel_new_string_but_allows_cleaning_a_sentinel_old_string() {
+        let fs = in_memory_fs();
+        fs.write(
+            &tool_runtime(),
+            "/notes.md",
+            &format!("begin {} end", TruncateArgsConfig::OMITTED_ARG_SENTINEL),
+        )
+        .await
+        .expect("seed the file directly");
+        let edit = FilesystemTool::edit_file(fs.clone())
+            .with_truncate_args(Some(TruncateArgsConfig::default()));
+
+        // A placeholder echoed into new_string is refused.
+        let rejected = edit
+            .call(
+                args(serde_json::json!({
+                    "files": {"/notes.md": [{
+                        "old_string": "begin",
+                        "new_string": TruncateArgsConfig::OMITTED_ARG_SENTINEL
+                    }]}
+                })),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("guard returns an error block");
+        assert_omission_refusal(&rejected, "edit_file", "new_string", "/notes.md");
+        let still = fs
+            .read(&tool_runtime(), "/notes.md", 0, 0)
+            .await
+            .unwrap()
+            .content;
+        assert!(still.starts_with("begin "), "{still}");
+
+        // The same placeholder in old_string is the text being cleaned up: allowed.
+        let cleaned = edit
+            .call(
+                args(serde_json::json!({
+                    "files": {"/notes.md": [{
+                        "old_string": format!("begin {} end", TruncateArgsConfig::OMITTED_ARG_SENTINEL),
+                        "new_string": "clean"
+                    }]}
+                })),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("edit");
+        assert_eq!(
+            cleaned.final_state(),
+            agentscope_core::message::ToolResultState::Success
+        );
+        let after = fs
+            .read(&tool_runtime(), "/notes.md", 0, 0)
+            .await
+            .unwrap()
+            .content;
+        assert_eq!(after, "clean");
+    }
+
+    #[tokio::test]
+    async fn a_configured_custom_truncation_text_is_rejected_but_ordinary_content_is_allowed() {
+        let fs = in_memory_fs();
+        let custom_marker = "[custom-history-note-that-is-long-enough]";
+        let custom_cfg = TruncateArgsConfig::builder()
+            .truncation_text(custom_marker)
+            .build();
+        let guarded = FilesystemTool::write_file(fs.clone()).with_truncate_args(Some(custom_cfg));
+        let rejected = guarded
+            .call(
+                args(serde_json::json!({
+                    "operations": [{"path": "/custom.md", "content": format!("body {custom_marker}")}]
+                })),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("guard returns an error block");
+        assert_omission_refusal(&rejected, "write_file", "content", "/custom.md");
+
+        // Without that configuration the same text is ordinary content.
+        let default_cfg = FilesystemTool::write_file(fs.clone())
+            .with_truncate_args(Some(TruncateArgsConfig::default()));
+        let allowed = default_cfg
+            .call(
+                args(serde_json::json!({
+                    "operations": [{"path": "/custom.md", "content": format!("body {custom_marker}")}]
+                })),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("write");
+        assert_eq!(
+            allowed.final_state(),
+            agentscope_core::message::ToolResultState::Success
+        );
+        let stored = fs
+            .read(&tool_runtime(), "/custom.md", 0, 0)
+            .await
+            .unwrap()
+            .content;
+        assert_eq!(stored, format!("body {custom_marker}"));
+    }
+
+    #[tokio::test]
+    async fn grep_files_can_still_search_for_the_history_omission_sentinel() {
+        let fs = in_memory_fs();
+        fs.write(
+            &tool_runtime(),
+            "/report.md",
+            &format!("marker: {}", TruncateArgsConfig::OMITTED_ARG_SENTINEL),
+        )
+        .await
+        .expect("seed the file directly");
+        let grep =
+            FilesystemTool::grep_files(fs).with_truncate_args(Some(TruncateArgsConfig::default()));
+        let out = grep
+            .call(
+                args(serde_json::json!({"pattern": TruncateArgsConfig::OMITTED_ARG_SENTINEL})),
+                tool_ctx("alice"),
+            )
+            .await
+            .expect("grep");
+        assert_eq!(
+            out.final_state(),
+            agentscope_core::message::ToolResultState::Success
+        );
+        assert!(
+            out.text_content().contains("report.md"),
+            "{}",
+            out.text_content()
         );
     }
 }

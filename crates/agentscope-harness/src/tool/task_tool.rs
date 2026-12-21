@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::Result;
-use agentscope_core::message::{JsonMap, ToolResultBlock};
+use agentscope_core::message::{JsonMap, ToolErrorKind, ToolResultBlock};
 use agentscope_core::tool::{Tool, ToolExecutionContext, Toolkit};
 use async_trait::async_trait;
 
@@ -156,23 +156,6 @@ fn format_task_detail(task: &BackgroundTask) -> String {
         sb.push_str("\nTask completed with no result.");
     }
     sb
-}
-
-fn parse_status_filter(filter: Option<&str>) -> Option<TaskStatus> {
-    let f = filter?;
-    let f = f.trim();
-    if f.is_empty() || f.eq_ignore_ascii_case("all") {
-        return None;
-    }
-    match f.to_uppercase().as_str() {
-        "PENDING" => Some(TaskStatus::Pending),
-        "RUNNING" => Some(TaskStatus::Running),
-        "COMPLETED" => Some(TaskStatus::Completed),
-        "FAILED" => Some(TaskStatus::Failed),
-        "CANCELLED" => Some(TaskStatus::Cancelled),
-        "INTERRUPTED" => Some(TaskStatus::Interrupted),
-        _ => None,
-    }
 }
 
 pub struct TaskOutputTool {
@@ -353,20 +336,28 @@ impl Tool for TaskListTool {
         "task_list"
     }
     fn description(&self) -> &str {
-        "List all background tasks for the current session with their statuses. Optionally filter by status."
+        "List background tasks and their current statuses for this session, optionally filtered by status. Use this to recover task IDs after compaction."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "status_filter": { "type": "string", "description": "Filter: running, completed, failed, cancelled (optional)", "default": null }
+                "status_filter": { "type": "string", "description": "Filter by status: running, completed, failed, cancelled, or pending if the repository exposes it. Use all or omit for all tasks.", "default": null }
             },
             "required": []
         })
     }
     async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
         let filter = args.get("status_filter").and_then(|v| v.as_str());
-        let filter = parse_status_filter(filter);
+        let filter = match TaskStatus::parse_filter(filter) {
+            Ok(filter) => filter,
+            Err(message) => {
+                return Ok(
+                    ToolResultBlock::error(format!("status: invalid_request\n{message}"))
+                        .with_error_kind(ToolErrorKind::InvalidArgument, Some("status_filter")),
+                )
+            }
+        };
         let session = session_from_ctx(&ctx);
         let rc = runtime_for(&session);
         let tasks = self.tool.repo.list_tasks(&rc, &session, filter).await;
@@ -399,6 +390,45 @@ impl Tool for TaskListTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::subagent::task::TaskRunSpec;
+
+    struct NoTasksRepository;
+
+    #[async_trait]
+    impl TaskRepository for NoTasksRepository {
+        async fn get_task(
+            &self,
+            _ctx: &RuntimeContext,
+            _session_id: &str,
+            _task_id: &str,
+        ) -> Option<Arc<BackgroundTask>> {
+            None
+        }
+
+        async fn put_task(
+            &self,
+            _ctx: &RuntimeContext,
+            _task_id: &str,
+            _sub_agent_id: &str,
+            _session_id: &str,
+            _spec: TaskRunSpec,
+        ) -> Arc<BackgroundTask> {
+            unreachable!("task_list never writes tasks")
+        }
+
+        async fn remove_task(&self, _ctx: &RuntimeContext, _session_id: &str, _task_id: &str) {}
+
+        fn clear(&self) {}
+
+        async fn list_tasks(
+            &self,
+            _ctx: &RuntimeContext,
+            _session_id: &str,
+            _filter: Option<TaskStatus>,
+        ) -> Vec<Arc<BackgroundTask>> {
+            Vec::new()
+        }
+    }
 
     #[test]
     fn repeated_running_polls_are_refused_after_the_limit() {
@@ -418,5 +448,59 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         assert!(!note_status_poll(&polls, "s", "t", "Running"));
+    }
+
+    #[tokio::test]
+    async fn task_list_rejects_an_unknown_status_filter() {
+        let tool = TaskTool::new(Arc::new(NoTasksRepository)).list_tool();
+        let mut args = JsonMap::new();
+        args.insert(
+            "status_filter".to_string(),
+            serde_json::Value::String("runing".to_string()),
+        );
+        let result = tool
+            .call(args, ToolExecutionContext::default())
+            .await
+            .expect("an invalid filter is a tool error, not a call failure");
+        let text = result.text_content();
+        assert!(
+            text.contains("status: invalid_request"),
+            "unexpected error text: {text}"
+        );
+        assert!(
+            text.contains("Unknown task status filter: runing"),
+            "unexpected error text: {text}"
+        );
+        assert_eq!(
+            result
+                .metadata
+                .get(agentscope_core::message::ToolErrorMetadata::ERROR_KIND)
+                .and_then(|v| v.as_str()),
+            Some("invalid_argument"),
+            "the invalid filter must carry a machine-readable error kind"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_list_accepts_case_insensitive_and_all_filters() {
+        let tool = TaskTool::new(Arc::new(NoTasksRepository)).list_tool();
+        for value in [" RUNNING ", "all", "ALL"] {
+            let mut args = JsonMap::new();
+            args.insert(
+                "status_filter".to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+            let result = tool
+                .call(args, ToolExecutionContext::default())
+                .await
+                .expect("known filters must not fail");
+            assert!(
+                result
+                    .text_content()
+                    .contains("No background tasks tracked"),
+                "filter {value:?} must be accepted: {}",
+                result.text_content()
+            );
+        }
     }
 }

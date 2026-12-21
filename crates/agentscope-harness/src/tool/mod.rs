@@ -16,6 +16,7 @@ pub mod grep_options;
 pub mod memory_get;
 pub mod memory_save;
 pub mod memory_search;
+pub(crate) mod omitted_arg_guard;
 pub mod output_compact;
 pub mod plan_mode;
 pub mod session_search;

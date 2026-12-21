@@ -755,15 +755,13 @@ fn java_style_temp_dir() -> String {
     text
 }
 
-fn build_session_dynamic_part(rc: &RuntimeContext, environment_memory: Option<&str>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(sid) = rc.session_id().filter(|s| !s.trim().is_empty()) {
-        parts.push(format!("AgentStateStore ID: {sid}"));
-    }
-    if let Some(em) = environment_memory.filter(|s| !s.trim().is_empty()) {
-        parts.push(em.to_string());
-    }
-    parts.join("\n")
+/// Per-call dynamic context. The state store key stays in `RuntimeContext` so it cannot
+/// split the model's shared prefix (Java `buildTurnDateSection`, #4972).
+fn build_session_dynamic_part(_rc: &RuntimeContext, environment_memory: Option<&str>) -> String {
+    environment_memory
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_default()
 }
 
 fn build_loaded_context_section(
@@ -1002,11 +1000,17 @@ mod tests {
     }
 
     #[test]
-    fn session_dynamic_part_includes_id() {
+    fn session_dynamic_part_omits_the_session_id() {
+        let rc = RuntimeContext::new().with_session_id("sess-1");
+        assert_eq!(build_session_dynamic_part(&rc, None), "");
+    }
+
+    #[test]
+    fn session_dynamic_part_keeps_environment_memory_without_an_id() {
         let rc = RuntimeContext::new().with_session_id("sess-1");
         assert_eq!(
-            build_session_dynamic_part(&rc, None),
-            "AgentStateStore ID: sess-1"
+            build_session_dynamic_part(&rc, Some("MEMORY-LINE")),
+            "MEMORY-LINE"
         );
     }
 
@@ -1014,6 +1018,27 @@ mod tests {
     fn session_dynamic_part_empty_when_absent() {
         let rc = RuntimeContext::new();
         assert_eq!(build_session_dynamic_part(&rc, None), "");
+    }
+
+    #[test]
+    fn session_context_does_not_depend_on_the_session_id() {
+        let ws = Path::new("/tmp/ws");
+        let alpha = build_session_context_section(
+            ws,
+            &RuntimeContext::new().with_session_id("thread-alpha"),
+            "HarnessAgent",
+            None,
+        );
+        let beta = build_session_context_section(
+            ws,
+            &RuntimeContext::new().with_session_id("thread-beta"),
+            "HarnessAgent",
+            None,
+        );
+        assert_eq!(alpha, beta);
+        assert!(!alpha.contains("thread-alpha"), "{alpha}");
+        assert!(!beta.contains("thread-beta"), "{beta}");
+        assert!(!alpha.contains("AgentStateStore ID"), "{alpha}");
     }
 
     #[test]

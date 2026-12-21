@@ -295,6 +295,74 @@ mod tests {
         assert!(input.middleware().is_empty());
     }
 
+    #[tokio::test]
+    async fn reusing_runtime_config_across_schedulers_keeps_logging_task_local() {
+        // Java #4755: a reused `RuntimeAgentConfig` must not accumulate logging hooks,
+        // and a failed registration must leave the caller's config untouched.
+        let first = XxlJobAgentScheduler::new(Arc::new(EchoFactory));
+        let second = XxlJobAgentScheduler::new(Arc::new(EchoFactory));
+        let input = runtime("Shared");
+        assert!(input.middleware().is_empty());
+
+        let a = first
+            .schedule_runtime(input.clone(), ScheduleConfig::none())
+            .unwrap();
+        let b = second
+            .schedule_runtime(input.clone(), ScheduleConfig::none())
+            .unwrap();
+        for task in [&a, &b] {
+            let base = task
+                .as_any()
+                .downcast_ref::<BaseScheduleAgentTask>()
+                .expect("xxl-job stores a BaseScheduleAgentTask");
+            assert_eq!(
+                base.agent_config().middleware().len(),
+                1,
+                "each task carries exactly one logging middleware"
+            );
+        }
+        assert!(
+            input.middleware().is_empty(),
+            "the caller's config must stay untouched"
+        );
+
+        // A rejected registration does not touch the caller's config either.
+        let cron = ScheduleConfig::builder()
+            .cron("0 0 8 * * ?")
+            .build()
+            .unwrap();
+        assert!(first.schedule_runtime(input.clone(), cron).is_err());
+        assert!(input.middleware().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reused_config_logs_each_reasoning_step_once_per_task() {
+        let first = XxlJobAgentScheduler::new(Arc::new(ConfigDrivenFactory));
+        let second = XxlJobAgentScheduler::new(Arc::new(ConfigDrivenFactory));
+        let shared = runtime("Shared");
+        first
+            .schedule_runtime(shared.clone(), ScheduleConfig::none())
+            .unwrap();
+        second
+            .schedule_runtime(shared.clone(), ScheduleConfig::none())
+            .unwrap();
+
+        let first_ctx = Arc::new(XxlJobContext::new(1, "hi").with_log_id(21));
+        let second_ctx = Arc::new(XxlJobContext::new(2, "hi").with_log_id(22));
+        first
+            .trigger_with_context("Shared", first_ctx.clone())
+            .await
+            .unwrap();
+        second
+            .trigger_with_context("Shared", second_ctx.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(first_ctx.logs(), vec!["reasoned".to_string()]);
+        assert_eq!(second_ctx.logs(), vec!["reasoned".to_string()]);
+        assert!(shared.middleware().is_empty());
+    }
+
     /// Factory that builds its agent the way production does: the model and the
     /// middleware chain come from the runtime config, so the hook attached by
     /// `schedule_runtime` actually runs.

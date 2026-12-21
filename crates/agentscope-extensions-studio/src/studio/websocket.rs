@@ -5,10 +5,11 @@
 //! [`StudioTransport`] and the event handling / pending-request bookkeeping is
 //! implemented here as pure, testable logic.
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 
 use agentscope_core::message::{ContentBlock, JsonMap, ToolResultBlock, ToolResultState};
 
@@ -85,10 +86,19 @@ impl StudioTransport for NoopStudioTransport {
     }
 }
 
+/// One entry of [`PendingInputRegistry`].
+#[derive(Debug)]
+struct PendingEntry {
+    /// Identifies this registration so stale cleanup never drops a newer waiter.
+    token: u64,
+    tx: oneshot::Sender<UserInputData>,
+}
+
 /// Tracks in-flight `waitForInput` requests by id.
 #[derive(Debug, Default)]
 pub struct PendingInputRegistry {
-    pending: Mutex<HashMap<String, oneshot::Sender<UserInputData>>>,
+    pending: Mutex<HashMap<String, PendingEntry>>,
+    next_token: AtomicU64,
 }
 
 impl PendingInputRegistry {
@@ -105,16 +115,28 @@ impl PendingInputRegistry {
         &self,
         request_id: impl Into<String>,
     ) -> oneshot::Receiver<UserInputData> {
+        self.register_token(request_id).await.1
+    }
+
+    /// Registers a pending request and returns the token identifying this registration.
+    async fn register_token(
+        &self,
+        request_id: impl Into<String>,
+    ) -> (u64, oneshot::Receiver<UserInputData>) {
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(request_id.into(), tx);
-        rx
+        let token = self.next_token.fetch_add(1, Ordering::SeqCst);
+        self.pending
+            .lock()
+            .await
+            .insert(request_id.into(), PendingEntry { token, tx });
+        (token, rx)
     }
 
     /// Resolves a pending request with the given input, returning `true` if a
     /// matching request existed.
     pub async fn resolve(&self, request_id: &str, data: UserInputData) -> bool {
         match self.pending.lock().await.remove(request_id) {
-            Some(tx) => tx.send(data).is_ok(),
+            Some(entry) => entry.tx.send(data).is_ok(),
             None => false,
         }
     }
@@ -122,6 +144,20 @@ impl PendingInputRegistry {
     /// Removes a pending request without resolving it.
     pub async fn remove(&self, request_id: &str) {
         self.pending.lock().await.remove(request_id);
+    }
+
+    /// Removes a pending request only if it is still the registration identified by `token`.
+    ///
+    /// A stale waiter must not drop a newer registration with the same request id
+    /// (Java `pendingRequests.remove(requestId, sink)`).
+    async fn remove_if(&self, request_id: &str, token: u64) {
+        let mut pending = self.pending.lock().await;
+        if pending
+            .get(request_id)
+            .is_some_and(|entry| entry.token == token)
+        {
+            pending.remove(request_id);
+        }
     }
 
     /// Number of pending requests currently registered.
@@ -135,6 +171,45 @@ impl PendingInputRegistry {
     }
 }
 
+/// One-shot close signal shared by every clone of a client.
+#[derive(Debug)]
+struct CloseState {
+    closed: AtomicBool,
+    tx: watch::Sender<bool>,
+}
+
+impl CloseState {
+    fn new() -> Arc<Self> {
+        let (tx, _rx) = watch::channel(false);
+        Arc::new(Self {
+            closed: AtomicBool::new(false),
+            tx,
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.tx.send_replace(true);
+    }
+
+    /// Resolves once [`close`](Self::close) has been called.
+    async fn closed(&self) {
+        let mut rx = self.tx.subscribe();
+        loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// WebSocket client for Studio, exposing `wait_for_input` semantics on top of a
 /// pluggable [`StudioTransport`].
 #[derive(Clone)]
@@ -142,6 +217,7 @@ pub struct StudioWebSocketClient {
     config: StudioConfig,
     transport: Arc<dyn StudioTransport>,
     registry: Arc<PendingInputRegistry>,
+    close_state: Arc<CloseState>,
 }
 
 impl std::fmt::Debug for StudioWebSocketClient {
@@ -173,6 +249,7 @@ impl StudioWebSocketClient {
             config,
             transport,
             registry,
+            close_state: CloseState::new(),
         }
     }
 
@@ -186,37 +263,67 @@ impl StudioWebSocketClient {
         &self.config
     }
 
+    /// The error reported once [`close`](Self::close) has been called (Java
+    /// `IllegalStateException("Studio WebSocket client is closed")`).
+    fn closed_error() -> StudioError {
+        StudioError::WebSocket("Studio WebSocket client is closed".to_string())
+    }
+
     /// Connects to Studio's WebSocket endpoint with a 10s timeout.
+    ///
+    /// Once [`close`](Self::close) has been called this fails immediately, and an
+    /// in-flight attempt is interrupted by close.
     pub async fn connect(&self) -> StudioResult<()> {
-        match tokio::time::timeout(Duration::from_secs(10), self.transport.connect()).await {
-            Ok(result) => result,
-            Err(_) => Err(StudioError::WebSocket("connection timed out".to_string())),
+        if self.close_state.is_closed() {
+            return Err(Self::closed_error());
+        }
+        let connect = async {
+            match tokio::time::timeout(Duration::from_secs(10), self.transport.connect()).await {
+                Ok(result) => result,
+                Err(_) => Err(StudioError::WebSocket("connection timed out".to_string())),
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.close_state.closed() => Err(Self::closed_error()),
+            result = connect => result,
         }
     }
 
     /// Waits for user input matching `request_id`.
     ///
     /// Call this after `StudioClient::request_user_input`. The corresponding
-    /// `forwardUserInput` event resolves the returned future.
+    /// `forwardUserInput` event resolves the returned future. Waiting fails
+    /// immediately when the client is or becomes closed.
     pub async fn wait_for_input(
         &self,
         request_id: &str,
         timeout: Duration,
     ) -> StudioResult<UserInputData> {
-        let receiver = self.registry.register(request_id).await;
-        match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(data)) => Ok(data),
-            Ok(Err(_)) => {
-                self.registry.remove(request_id).await;
-                Err(StudioError::WebSocket(
-                    "pending request dropped".to_string(),
-                ))
-            }
-            Err(_) => {
-                self.registry.remove(request_id).await;
-                Err(StudioError::InputTimeout(request_id.to_string()))
-            }
+        if self.close_state.is_closed() {
+            return Err(Self::closed_error());
         }
+        let (token, receiver) = self.registry.register_token(request_id).await;
+        let wait = async {
+            match tokio::time::timeout(timeout, receiver).await {
+                Ok(Ok(data)) => Ok(data),
+                Ok(Err(_)) => Err(StudioError::WebSocket(
+                    "pending request dropped".to_string(),
+                )),
+                Err(_) => Err(StudioError::InputTimeout(request_id.to_string())),
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.close_state.closed() => Err(Self::closed_error()),
+            result = wait => result,
+        };
+        if result.is_err() {
+            // Only drop our own registration: a stale waiter must not remove a newer
+            // request with the same id.
+            self.registry.remove_if(request_id, token).await;
+        }
+        result
     }
 
     /// Handles a raw `forwardUserInput` event: `[requestId, blocksInput, structuredInput]`.
@@ -233,8 +340,12 @@ impl StudioWebSocketClient {
         self.registry.resolve(request_id, data).await
     }
 
-    /// Closes the underlying transport.
+    /// Permanently closes this client and its transport.
+    ///
+    /// Subsequent [`connect`](Self::connect) calls and pending connect / `wait_for_input`
+    /// waits fail immediately (Java `StudioWebSocketClient#close`).
     pub async fn close(&self) -> StudioResult<()> {
+        self.close_state.close();
         self.transport.close().await
     }
 
@@ -432,6 +543,116 @@ mod tests {
                 .await
         );
         let data = waiter.await.unwrap().unwrap();
+        assert_eq!(
+            data.blocks_input,
+            vec![ContentBlock::Text(TextBlock::new("typed"))]
+        );
+    }
+
+    /// Transport whose `connect` never completes, so close can be observed interrupting it.
+    struct PendingTransport;
+
+    #[async_trait::async_trait]
+    impl StudioTransport for PendingTransport {
+        async fn connect(&self) -> StudioResult<()> {
+            std::future::pending().await
+        }
+
+        async fn close(&self) -> StudioResult<()> {
+            Ok(())
+        }
+
+        fn is_connected(&self) -> bool {
+            false
+        }
+    }
+
+    fn is_closed_error(err: StudioError) -> bool {
+        matches!(err, StudioError::WebSocket(msg) if msg == "Studio WebSocket client is closed")
+    }
+
+    #[tokio::test]
+    async fn connect_and_wait_for_input_fail_immediately_after_close() {
+        let client = StudioWebSocketClient::with_transport(
+            StudioConfig::builder().build(),
+            Arc::new(NoopStudioTransport),
+        );
+        client.close().await.unwrap();
+        assert!(is_closed_error(client.connect().await.unwrap_err()));
+        assert!(is_closed_error(
+            client
+                .wait_for_input("after-close", Duration::from_secs(5))
+                .await
+                .unwrap_err()
+        ));
+    }
+
+    #[tokio::test]
+    async fn close_interrupts_an_in_flight_connect() {
+        use std::future::Future;
+
+        let client = StudioWebSocketClient::with_transport(
+            StudioConfig::builder().build(),
+            Arc::new(PendingTransport),
+        );
+        let mut connect = Box::pin(client.connect());
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(connect.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "connect must wait for the transport");
+        client.close().await.unwrap();
+        assert!(is_closed_error(connect.await.unwrap_err()));
+    }
+
+    #[tokio::test]
+    async fn close_interrupts_an_in_flight_wait_for_input() {
+        use std::future::Future;
+
+        let client = StudioWebSocketClient::with_transport(
+            StudioConfig::builder().build(),
+            Arc::new(NoopStudioTransport),
+        );
+        let mut wait =
+            Box::pin(client.wait_for_input("pending-before-close", Duration::from_secs(30)));
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "wait_for_input must wait for input");
+        client.close().await.unwrap();
+        assert!(is_closed_error(wait.await.unwrap_err()));
+    }
+
+    #[tokio::test]
+    async fn stale_wait_cleanup_does_not_remove_a_newer_request_with_the_same_id() {
+        use std::future::Future;
+
+        let client = StudioWebSocketClient::with_transport(
+            StudioConfig::builder().build(),
+            Arc::new(NoopStudioTransport),
+        );
+        let mut stale = Box::pin(client.wait_for_input("same-id", Duration::from_secs(1)));
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(stale.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+
+        let mut current = Box::pin(client.wait_for_input("same-id", Duration::from_secs(1)));
+        let second =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(current.as_mut().poll(cx))).await;
+        assert!(second.is_pending());
+
+        // Registering the newer waiter dropped the stale one's sender, so the stale wait
+        // fails and cleans up; it must leave the newer registration in place.
+        let stale_err = stale.await.unwrap_err();
+        assert!(
+            matches!(stale_err, StudioError::WebSocket(_)),
+            "stale_err was {stale_err}"
+        );
+
+        let blocks = serde_json::json!([{ "type": "text", "text": "typed" }]);
+        assert!(
+            client
+                .handle_user_input("same-id", &blocks, &serde_json::Value::Null)
+                .await,
+            "the newer request must still be registered"
+        );
+        let data = current.await.unwrap();
         assert_eq!(
             data.blocks_input,
             vec![ContentBlock::Text(TextBlock::new("typed"))]

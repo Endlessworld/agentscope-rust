@@ -413,6 +413,18 @@ impl Toolkit {
             .unwrap_or_default()
     }
 
+    /// Checks whether a preset overrides a tool argument without exposing the preset value.
+    ///
+    /// Returns `false` for an unknown tool or an absent key. Mirrors Java
+    /// `Toolkit#hasToolPresetParameter`.
+    pub fn has_tool_preset_parameter(&self, tool_name: &str, parameter_name: &str) -> bool {
+        self.presets
+            .lock()
+            .unwrap()
+            .get(tool_name)
+            .is_some_and(|presets| presets.contains_key(parameter_name))
+    }
+
     /// Merges preset parameters over the given input (presets take precedence).
     pub fn merge_presets(&self, name: &str, input: JsonMap) -> JsonMap {
         let presets = self.presets.lock().unwrap().get(name).cloned();
@@ -631,6 +643,20 @@ impl Toolkit {
 mod tests {
     use super::*;
     use crate::ToolExecutionContext;
+
+    #[test]
+    fn has_tool_preset_parameter_reports_an_override_without_exposing_its_value() {
+        // Mirrors Java `Toolkit#hasToolPresetParameter` (used to reject presets for
+        // `skillId` / `path` on the skill loader).
+        let toolkit = Toolkit::new();
+        let mut presets = JsonMap::new();
+        presets.insert("skillId".to_string(), serde_json::json!("fixed"));
+        toolkit.set_preset_parameters("load_skill_through_path", presets);
+
+        assert!(toolkit.has_tool_preset_parameter("load_skill_through_path", "skillId"));
+        assert!(!toolkit.has_tool_preset_parameter("load_skill_through_path", "path"));
+        assert!(!toolkit.has_tool_preset_parameter("unknown", "skillId"));
+    }
 
     #[test]
     fn tool_schemas_are_sorted_by_name() {

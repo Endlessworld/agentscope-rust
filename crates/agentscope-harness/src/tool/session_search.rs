@@ -67,6 +67,14 @@ fn capped_limit(value: Option<usize>, fallback: usize) -> usize {
     }
 }
 
+/// Normalizes a caller user id for journal addressing (Java `ThreadHistoryTool.normalizeUser`).
+///
+/// A blank id is anonymous: `"   "` names no user namespace, so it must address the anonymous
+/// (`None`) journal instead of inventing an unreachable namespace of its own.
+fn normalize_user(user: Option<&str>) -> Option<&str> {
+    user.filter(|value| !value.trim().is_empty())
+}
+
 /// How a query's terms are combined against a single record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchMode {
@@ -452,7 +460,7 @@ impl Tool for SessionHistoryTool {
         let limit = capped_limit(int_arg(&args, "lastN"), DEFAULT_HISTORY_LIMIT);
 
         let key = ThreadKey::new(
-            self.context.user_id().map(str::to_string),
+            normalize_user(self.context.user_id()).map(str::to_string),
             agent_id.clone(),
             session_id.clone(),
         )?;
@@ -659,5 +667,37 @@ mod tests {
         assert!(MatchMode::parse(Some("bogus")).is_err());
         // An ALL query with no keywords must not match everything.
         assert!(KeywordMatcher::compile("   ", MatchMode::All).is_err());
+    }
+
+    #[test]
+    fn normalize_user_treats_blank_ids_as_anonymous() {
+        assert_eq!(normalize_user(None), None);
+        assert_eq!(normalize_user(Some("")), None);
+        assert_eq!(normalize_user(Some("   ")), None);
+        assert_eq!(normalize_user(Some("\t")), None);
+        assert_eq!(normalize_user(Some("alice")), Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn history_reads_an_anonymous_session_through_a_blank_user_context() {
+        // Java `ThreadHistoryTool.normalizeUser`: a blank user id must resolve to the
+        // anonymous journal instead of looking up a namespace nobody writes to.
+        let store = Arc::new(InMemoryThreadJournalStore::new());
+        seed(&store, None, "a1", "s-anon", vec![Msg::user("anon hello")]).await;
+        let tool = SessionHistoryTool::new(Arc::clone(&store) as Arc<dyn ThreadJournalStore>)
+            .with_context(ctx(Some("   ")));
+        let out = tool
+            .call(
+                args(&[
+                    ("agentId", serde_json::json!("a1")),
+                    ("sessionId", serde_json::json!("s-anon")),
+                ]),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let text = out.text_content();
+        assert!(text.contains("anon hello"), "{text}");
+        assert!(!text.contains("No history found"), "{text}");
     }
 }

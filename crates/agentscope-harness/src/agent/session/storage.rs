@@ -464,6 +464,18 @@ pub(crate) const SESSION_ROOT: &str = ".agentscope/sessions";
 /// Root of the pre-migration layout (`agents/<agent>/sessions/<user>/<session>`).
 const LEGACY_SESSION_ROOT: &str = "agents";
 
+/// Normalizes a user id: a blank user is anonymous (Java `normalizeUser`).
+///
+/// `"   "` names no real user namespace, so it must match the anonymous directory (empty
+/// component) instead of inventing an unreachable user namespace of its own.
+fn normalize_user(user: &str) -> Option<&str> {
+    if user.trim().is_empty() {
+        None
+    } else {
+        Some(user)
+    }
+}
+
 #[async_trait]
 impl ThreadJournalStore for WorkspaceThreadJournalStore {
     async fn open(
@@ -485,7 +497,7 @@ impl ThreadJournalStore for WorkspaceThreadJournalStore {
     }
 
     async fn list(&self, context: &RuntimeContext) -> crate::Result<Vec<ThreadKey>> {
-        let user_id = context.user_id();
+        let user_id = context.user_id().and_then(normalize_user);
         let storage = self.storage.rebind(context);
         let mut keys = Vec::new();
         // Current layout: `.agentscope/sessions/<agent>/<user>/<session>`.
@@ -501,19 +513,14 @@ impl ThreadJournalStore for WorkspaceThreadJournalStore {
                     continue;
                 };
                 // An anonymous session encodes an empty user component; discovery never
-                // crosses user namespaces.
-                let decoded_user = Some(decoded_user).filter(|user| !user.is_empty());
-                if decoded_user.as_deref() != user_id {
+                // crosses user namespaces. Blank user names are anonymous too (Java
+                // `normalizeUser`), matching how `user_id` is normalized above.
+                let decoded_user = normalize_user(&decoded_user);
+                if decoded_user != user_id {
                     continue;
                 }
-                self.collect_sessions(
-                    &storage,
-                    &user_path,
-                    &agent_id,
-                    decoded_user.as_deref(),
-                    &mut keys,
-                )
-                .await?;
+                self.collect_sessions(&storage, &user_path, &agent_id, decoded_user, &mut keys)
+                    .await?;
             }
         }
         // Legacy layout: `agents/<agent>/sessions/<user>/<session>`, read-only fallback.
@@ -528,18 +535,12 @@ impl ThreadJournalStore for WorkspaceThreadJournalStore {
                 else {
                     continue;
                 };
-                let decoded_user = Some(decoded_user).filter(|user| !user.is_empty());
-                if decoded_user.as_deref() != user_id {
+                let decoded_user = normalize_user(&decoded_user);
+                if decoded_user != user_id {
                     continue;
                 }
-                self.collect_sessions(
-                    &storage,
-                    &user_path,
-                    &agent_id,
-                    decoded_user.as_deref(),
-                    &mut keys,
-                )
-                .await?;
+                self.collect_sessions(&storage, &user_path, &agent_id, decoded_user, &mut keys)
+                    .await?;
             }
         }
         keys.sort();
@@ -1016,6 +1017,60 @@ mod tests {
         let other = RuntimeContext::new().with_user_id("bob");
         assert!(store.list(&other).await.unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_user_treats_blank_ids_as_anonymous() {
+        assert_eq!(normalize_user(""), None);
+        assert_eq!(normalize_user("   "), None);
+        assert_eq!(normalize_user("\t\n"), None);
+        assert_eq!(normalize_user("alice"), Some("alice"));
+        // Non-blank ids are kept verbatim (Java `isBlank` only rejects whitespace-only).
+        assert_eq!(normalize_user(" alice "), Some(" alice "));
+    }
+
+    #[tokio::test]
+    async fn a_blank_user_id_is_normalized_to_an_anonymous_session() {
+        // Java `WorkspaceThreadJournalStore.normalizeUser`: a blank user id names no user
+        // namespace, so it must discover the anonymous directory and never match a named
+        // user's sessions.
+        let dir = temp_dir("blank_user");
+        let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::new(dir.clone()));
+        let store = WorkspaceThreadJournalStore::new(Arc::clone(&fs));
+        let anonymous = ThreadKey::new(None::<String>, "agent", "s-anon").unwrap();
+        let named = ThreadKey::new(Some("alice"), "agent", "s-alice").unwrap();
+
+        for (key, ctx) in [
+            (&anonymous, RuntimeContext::new()),
+            (&named, RuntimeContext::new().with_user_id("alice")),
+        ] {
+            let log = store.open(key, &ctx).await.unwrap();
+            let writer = log
+                .acquire("run-1", std::time::Duration::from_secs(60))
+                .await
+                .unwrap();
+            log.commit(&writer, "b1", 0, &[event(1, "run/start")])
+                .await
+                .unwrap();
+            log.release(&writer).await.unwrap();
+        }
+
+        assert_eq!(
+            store
+                .list(&RuntimeContext::new().with_user_id("   "))
+                .await
+                .unwrap(),
+            vec![anonymous]
+        );
+        // A named user still sees only their own sessions.
+        assert_eq!(
+            store
+                .list(&RuntimeContext::new().with_user_id("alice"))
+                .await
+                .unwrap(),
+            vec![named]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

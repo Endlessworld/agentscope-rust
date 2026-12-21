@@ -134,6 +134,11 @@ fn estimate_tool_result_tokens(tr: &ToolResultBlock) -> usize {
 /// Marker name identifying injected compaction-summary messages.
 pub const SUMMARY_MSG_NAME: &str = "__compaction_summary__";
 
+/// Boolean metadata flag for synthetic messages that must not be sent to the compaction
+/// summary or memory-flush model. The message remains eligible for normal reasoning.
+pub const EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY: &str =
+    "agentscope.compaction.exclude_from_model_input";
+
 /// The default summarization prompt template (contains `{messages}`).
 ///
 /// Mirrors Java `CompactionConfig.DEFAULT_SUMMARY_PROMPT` verbatim: seven sections plus
@@ -439,9 +444,9 @@ pub struct TruncateArgsConfig {
     pub trigger_tokens: usize,
     pub keep_messages: usize,
     pub keep_tokens: usize,
-    /// Max characters of any single tool argument value (the kept prefix plus the suffix).
+    /// Max characters of any single tool argument value above which it is replaced.
     pub max_arg_length: usize,
-    /// Suffix appended after the kept prefix of a truncated argument.
+    /// History-only explanation embedded inside the truncated argument placeholder.
     pub truncation_text: String,
 }
 
@@ -453,15 +458,98 @@ impl Default for TruncateArgsConfig {
             keep_messages: 20,
             keep_tokens: 0,
             max_arg_length: 2_000,
-            truncation_text: "...(argument truncated)".to_string(),
+            truncation_text: Self::DEFAULT_TRUNCATION_TEXT.to_string(),
         }
     }
 }
 
 impl TruncateArgsConfig {
+    /// Machine-detectable prefix placed at the start of every truncated historical argument so
+    /// the model does not see raw file/code headers followed by natural-language ellipsis and
+    /// downstream write/exec tools can deterministically reject echoed placeholders.
+    pub const OMITTED_ARG_SENTINEL: &'static str = "<<AGENTSCOPE_HISTORY_ARG_OMITTED";
+
+    /// Stable prefix of [`Self::DEFAULT_TRUNCATION_TEXT`] matched case-insensitively so
+    /// paraphrased tails or stripped sentinel wrappers are still caught by tool guards.
+    pub const DEFAULT_TRUNCATION_NOTE_PREFIX: &'static str =
+        "history view only; original tool call already executed";
+
+    /// Default history-view-only explanation appended inside the sentinel envelope.
+    pub const DEFAULT_TRUNCATION_TEXT: &'static str = "history view only; original tool call already executed with full argument and disk files are intact. Never output this marker in new tool calls; use read_file to inspect.";
+
+    const MIN_CUSTOM_MARKER_LENGTH: usize = 24;
+
     pub fn builder() -> TruncateArgsConfigBuilder {
         TruncateArgsConfigBuilder::default()
     }
+
+    /// Empty or blank configured text falls back to [`Self::DEFAULT_TRUNCATION_TEXT`].
+    pub(crate) fn normalize_truncation_text(text: String) -> String {
+        if text.trim().is_empty() {
+            Self::DEFAULT_TRUNCATION_TEXT.to_string()
+        } else {
+            text
+        }
+    }
+
+    /// Formats the sentinel-first placeholder replacing an oversized historical argument value.
+    pub fn format_truncated_arg(&self, original_chars: usize) -> String {
+        let note = self.truncation_text.trim();
+        if starts_with_ignore_case(note, Self::OMITTED_ARG_SENTINEL) {
+            return if contains_ignore_case(note, "original_chars=") {
+                note.to_string()
+            } else {
+                format!(
+                    "{} original_chars={}{}",
+                    Self::OMITTED_ARG_SENTINEL,
+                    original_chars,
+                    note.get(Self::OMITTED_ARG_SENTINEL.len()..).unwrap_or("")
+                )
+            };
+        }
+        format!(
+            "{} original_chars={}>> ({})",
+            Self::OMITTED_ARG_SENTINEL,
+            original_chars,
+            note
+        )
+    }
+
+    /// Returns `true` if `text` contains the framework history-omission sentinel, the default
+    /// history-only notice prefix, or a non-trivial custom `truncation_text` configured on
+    /// `config` (all matched case-insensitively).
+    pub fn contains_omitted_arg_placeholder(
+        text: &str,
+        config: Option<&TruncateArgsConfig>,
+    ) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if contains_ignore_case(text, Self::OMITTED_ARG_SENTINEL)
+            || contains_ignore_case(text, Self::DEFAULT_TRUNCATION_NOTE_PREFIX)
+        {
+            return true;
+        }
+        let Some(config) = config else {
+            return false;
+        };
+        extract_custom_marker(&config.truncation_text)
+            .is_some_and(|custom| contains_ignore_case(text, custom))
+    }
+}
+
+fn contains_ignore_case(text: &str, needle: &str) -> bool {
+    text.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.to_lowercase().starts_with(&prefix.to_lowercase())
+}
+
+fn extract_custom_marker(configured_text: &str) -> Option<&str> {
+    let trimmed = configured_text.trim();
+    let core = trimmed.trim_start_matches(['.', '…']).trim();
+    (core.chars().count() >= TruncateArgsConfig::MIN_CUSTOM_MARKER_LENGTH).then_some(core)
 }
 
 /// Builder for [`TruncateArgsConfig`].
@@ -521,7 +609,7 @@ impl TruncateArgsConfigBuilder {
             keep_messages: self.keep_messages,
             keep_tokens: self.keep_tokens,
             max_arg_length: self.max_arg_length,
-            truncation_text: self.truncation_text,
+            truncation_text: TruncateArgsConfig::normalize_truncation_text(self.truncation_text),
         }
     }
 }
@@ -932,13 +1020,13 @@ impl ConversationCompactor {
         prefix: &[Msg],
         config: &CompactionConfig,
     ) -> agentscope_core::error::Result<String> {
-        if prefix.is_empty() {
+        let formatted = format_messages_for_summary(prefix);
+        if formatted.trim().is_empty() {
             return Ok("No previous conversation history.".to_string());
         }
         let Some(model) = &self.model else {
             return Ok("(summary unavailable - no model configured)".to_string());
         };
-        let formatted = format_messages_for_summary(prefix);
         // The template travels with the rendered messages, so its instructions must come out of
         // the same budget or the request overshoots the cap by the prompt body.
         let reserve = config
@@ -1061,11 +1149,28 @@ fn find_safe_cutoff_point(messages: &[Msg], cutoff: usize) -> usize {
 // Summarization formatting & summary message construction
 // ---------------------------------------------------------------------------
 
+/// Whether `message` opted out of compaction model inputs.
+///
+/// Only synthetic messages can opt out; an ordinary user message that happens to carry the
+/// key is still sent.
+pub fn excluded_from_compaction_model_input(message: &Msg) -> bool {
+    let metadata = &message.metadata;
+    metadata
+        .get(Msg::METADATA_SYNTHETIC)
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        && metadata
+            .get(EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY)
+            .and_then(|v| v.as_bool())
+            == Some(true)
+}
+
 /// Formats messages as a human-readable block for the summarization LLM.
 pub fn format_messages_for_summary(messages: &[Msg]) -> String {
     messages
         .iter()
         .filter(|m| m.role != MsgRole::System)
+        .filter(|m| !excluded_from_compaction_model_input(m))
         .map(render_message_for_summary)
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -1313,22 +1418,23 @@ fn truncate_tool_use_args(msg: &Msg, cfg: &TruncateArgsConfig) -> Msg {
 }
 
 fn truncate_tool_use_block(tu: &ToolUseBlock, cfg: &TruncateArgsConfig) -> ToolUseBlock {
+    if tu.is_server_tool()
+        || tu
+            .metadata
+            .get(TOOL_ARGS_TRUNCATED_METADATA_KEY)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        return tu.clone();
+    }
     let mut any_modified = false;
     let mut new_input = tu.input.clone();
-    // `max_arg_length` is the length the truncated argument keeps (ellipsis included), not
-    // just the threshold: a fixed 20-character head made a 50k-argument tool result read as
-    // almost empty to the model that has to continue the work.
-    let keep = cfg
-        .max_arg_length
-        .saturating_sub(cfg.truncation_text.chars().count())
-        .max(1);
     for (k, v) in &tu.input {
         if let Some(s) = v.as_str() {
             if s.chars().count() > cfg.max_arg_length {
-                let head: String = s.chars().take(keep).collect();
                 new_input.insert(
                     k.clone(),
-                    serde_json::Value::String(head + &cfg.truncation_text),
+                    serde_json::Value::String(cfg.format_truncated_arg(s.chars().count())),
                 );
                 any_modified = true;
             }
@@ -1337,12 +1443,23 @@ fn truncate_tool_use_block(tu: &ToolUseBlock, cfg: &TruncateArgsConfig) -> ToolU
     if !any_modified {
         return tu.clone();
     }
+    let mut metadata = tu.metadata.clone();
+    metadata.insert(
+        TOOL_ARGS_TRUNCATED_METADATA_KEY.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    // Drop raw content so request formatters serialize the truncated input.
     ToolUseBlock::builder()
         .id(tu.id.clone())
         .name(tu.name.clone())
         .input(new_input)
+        .metadata(metadata)
+        .state(tu.state)
         .build()
 }
+
+/// Metadata marker preventing already-truncated tool arguments from being rewritten again.
+pub const TOOL_ARGS_TRUNCATED_METADATA_KEY: &str = "agentscope.tool_args_truncated";
 
 /// Metadata key marking a tool result that pruning already rewrote.
 ///
@@ -1738,8 +1855,8 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_argument_keeps_max_arg_length_characters() {
-        let long = "x".repeat(10_000);
+    fn a_truncated_argument_is_a_sentinel_first_placeholder_without_any_raw_head() {
+        let original = "x".repeat(10_000);
         let cfg = TruncateArgsConfig::builder()
             .trigger_messages(1)
             .keep_messages(1)
@@ -1747,7 +1864,10 @@ mod tests {
             .truncation_text("...(truncated)")
             .build();
         let mut input = serde_json::Map::new();
-        input.insert("command".to_string(), serde_json::Value::String(long));
+        input.insert(
+            "command".to_string(),
+            serde_json::Value::String(original.clone()),
+        );
         let messages = vec![
             Msg::assistant_blocks(vec![ContentBlock::ToolUse(
                 ToolUseBlock::builder()
@@ -1764,10 +1884,256 @@ mod tests {
             panic!("the tool call must survive truncation");
         };
         let kept = tool_use.input["command"].as_str().unwrap_or_default();
-        // The kept prefix plus the suffix is exactly the configured budget: a fixed
-        // 20-character head left the model with almost nothing to continue from.
-        assert_eq!(kept.chars().count(), 50);
-        assert!(kept.ends_with("...(truncated)"));
+        // The placeholder is the sentinel envelope, not a raw head of the original value:
+        // a fixed 20-character raw head made old write commands look like real fragments.
+        assert_eq!(kept, cfg.format_truncated_arg(original.chars().count()));
+        assert!(
+            kept.starts_with(&format!(
+                "{} original_chars=10000>>",
+                TruncateArgsConfig::OMITTED_ARG_SENTINEL
+            )),
+            "{kept}"
+        );
+        assert!(!kept.starts_with("xxxx"), "no raw head may survive: {kept}");
+        assert_eq!(
+            tool_use.metadata.get(TOOL_ARGS_TRUNCATED_METADATA_KEY),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert!(tool_use.content.is_none());
+    }
+
+    #[test]
+    fn truncating_an_already_truncated_tool_use_changes_nothing() {
+        use agentscope_core::message::ToolCallState;
+
+        let cfg = TruncateArgsConfig::builder()
+            .trigger_messages(1)
+            .keep_messages(1)
+            .max_arg_length(50)
+            .build();
+        let mut input = serde_json::Map::new();
+        input.insert(
+            "command".to_string(),
+            serde_json::Value::String("y".repeat(5_000)),
+        );
+        let messages = vec![
+            Msg::assistant_blocks(vec![ContentBlock::ToolUse(
+                ToolUseBlock::builder()
+                    .id("call-1")
+                    .name("execute")
+                    .input(input)
+                    .content("{\"command\":\"raw\"}")
+                    .state(ToolCallState::Allowed)
+                    .build(),
+            )]),
+            Msg::user("continue"),
+        ];
+
+        let first = truncate_args(&messages, Some(&cfg));
+        let second = truncate_args(&first, Some(&cfg));
+        assert_eq!(
+            serde_json::to_value(&second).unwrap(),
+            serde_json::to_value(&first).unwrap(),
+            "a second pass must leave already-truncated arguments alone"
+        );
+        let ContentBlock::ToolUse(tool_use) = &first[0].content[0] else {
+            panic!("the tool call must survive truncation");
+        };
+        assert_eq!(
+            tool_use.metadata.get(TOOL_ARGS_TRUNCATED_METADATA_KEY),
+            Some(&serde_json::Value::Bool(true)),
+            "idempotency marker must be recorded"
+        );
+        assert!(tool_use.content.is_none());
+        assert_eq!(tool_use.state, ToolCallState::Allowed);
+        assert_eq!(tool_use.id, "call-1");
+        assert_eq!(tool_use.name, "execute");
+    }
+
+    #[test]
+    fn omitted_arg_placeholders_are_recognized() {
+        let default_cfg = TruncateArgsConfig::default();
+        assert!(TruncateArgsConfig::contains_omitted_arg_placeholder(
+            &default_cfg.format_truncated_arg(100),
+            None
+        ));
+        assert!(TruncateArgsConfig::contains_omitted_arg_placeholder(
+            "prefix history view only; original tool call already executed suffix",
+            None
+        ));
+        assert!(!TruncateArgsConfig::contains_omitted_arg_placeholder(
+            "echo hello",
+            Some(&default_cfg)
+        ));
+        assert!(!TruncateArgsConfig::contains_omitted_arg_placeholder(
+            "",
+            Some(&default_cfg)
+        ));
+
+        // A short custom note is too weak to match on its own.
+        let short_cfg = TruncateArgsConfig::builder()
+            .truncation_text("...(truncated)")
+            .build();
+        assert!(!TruncateArgsConfig::contains_omitted_arg_placeholder(
+            "some (truncated) text",
+            Some(&short_cfg)
+        ));
+
+        // A long custom marker (after stripping leading dots) matches case-insensitively.
+        let custom_cfg = TruncateArgsConfig::builder()
+            .truncation_text("...CUSTOM HISTORY MARKER WITH ENOUGH LENGTH")
+            .build();
+        assert!(TruncateArgsConfig::contains_omitted_arg_placeholder(
+            "echo custom history marker with enough length",
+            Some(&custom_cfg)
+        ));
+        assert!(!TruncateArgsConfig::contains_omitted_arg_placeholder(
+            "echo custom history marker with enough length",
+            Some(&default_cfg)
+        ));
+    }
+
+    #[test]
+    fn sentinel_prefixed_truncation_text_keeps_its_tail() {
+        let sentinel = TruncateArgsConfig::OMITTED_ARG_SENTINEL;
+        let cfg = TruncateArgsConfig::builder()
+            .truncation_text(format!("{sentinel}>> custom history note"))
+            .build();
+        assert_eq!(
+            cfg.format_truncated_arg(5000),
+            format!("{sentinel} original_chars=5000>> custom history note")
+        );
+        // An already-enveloped note is returned verbatim.
+        let already = format!("{sentinel} original_chars=77>> custom history note");
+        let already_cfg = TruncateArgsConfig::builder()
+            .truncation_text(already.clone())
+            .build();
+        assert_eq!(already_cfg.format_truncated_arg(5000), already);
+
+        // Blank truncation_text falls back to the history-view-only default.
+        let defaults = TruncateArgsConfig::default();
+        assert_eq!(
+            defaults.truncation_text,
+            TruncateArgsConfig::DEFAULT_TRUNCATION_TEXT
+        );
+        let blank = TruncateArgsConfig::builder().truncation_text("   ").build();
+        assert_eq!(
+            blank.truncation_text,
+            TruncateArgsConfig::DEFAULT_TRUNCATION_TEXT
+        );
+        assert_eq!(
+            defaults.format_truncated_arg(100),
+            format!(
+                "{sentinel} original_chars=100>> ({})",
+                TruncateArgsConfig::DEFAULT_TRUNCATION_TEXT
+            )
+        );
+    }
+
+    fn excluded_synthetic(text: &str) -> Msg {
+        Msg::builder()
+            .role(MsgRole::User)
+            .text_content(text)
+            .metadata_entry(Msg::METADATA_SYNTHETIC, serde_json::json!(true))
+            .metadata_entry(
+                EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                serde_json::json!(true),
+            )
+            .build()
+    }
+
+    #[test]
+    fn only_synthetic_excluded_messages_are_filtered_from_the_summary() {
+        let synthetic_only = Msg::builder()
+            .role(MsgRole::User)
+            .text_content("SYNTHETIC REMINDER")
+            .metadata_entry(Msg::METADATA_SYNTHETIC, serde_json::json!(true))
+            .build();
+        let key_only = Msg::builder()
+            .role(MsgRole::User)
+            .text_content("ORDINARY USER WITH KEY")
+            .metadata_entry(
+                EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                serde_json::json!(true),
+            )
+            .build();
+        let filtered = format_messages_for_summary(&[
+            excluded_synthetic("EXCLUDED MARKER"),
+            synthetic_only,
+            key_only,
+            Msg::user("PLAIN USER"),
+        ]);
+        assert!(!filtered.contains("EXCLUDED MARKER"), "{filtered}");
+        assert!(filtered.contains("SYNTHETIC REMINDER"), "{filtered}");
+        assert!(filtered.contains("ORDINARY USER WITH KEY"), "{filtered}");
+        assert!(filtered.contains("PLAIN USER"), "{filtered}");
+    }
+
+    #[tokio::test]
+    async fn excluded_synthetic_messages_are_not_sent_to_the_compaction_model() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let compactor = ConversationCompactor::with_model(Arc::new(PromptRecordingModel {
+            seen: Arc::clone(&seen),
+            window: 200_000,
+        }));
+        let config = CompactionConfig::builder()
+            .trigger_messages(3)
+            .trigger_tokens(0)
+            .keep_messages(1)
+            .build();
+        let conversation = vec![
+            excluded_synthetic("EXCLUDED SYNTHETIC REMINDER"),
+            Msg::user("NORMAL HISTORY TURN"),
+            Msg::user("tail"),
+        ];
+
+        let replacement = compactor
+            .compact_if_needed(conversation, &config, "agent", "session")
+            .await
+            .unwrap();
+        assert!(replacement.is_some());
+        let prompt = seen.lock().unwrap().clone();
+        assert!(prompt.contains("NORMAL HISTORY TURN"), "{prompt}");
+        assert!(!prompt.contains("EXCLUDED SYNTHETIC REMINDER"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_prefix_of_only_excluded_messages_skips_the_compaction_model() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let compactor = ConversationCompactor::with_model(Arc::new(PromptRecordingModel {
+            seen: Arc::clone(&seen),
+            window: 200_000,
+        }));
+        let config = CompactionConfig::builder()
+            .trigger_messages(2)
+            .trigger_tokens(0)
+            .keep_messages(1)
+            .build();
+        let conversation = vec![
+            excluded_synthetic("EXCLUDED SYNTHETIC REMINDER"),
+            Msg::user("tail"),
+        ];
+
+        let replacement = compactor
+            .compact_if_needed(conversation, &config, "agent", "session")
+            .await
+            .unwrap();
+        let compacted = replacement.expect("the excluded prefix still compacts");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the summarizer model must not be called for an excluded-only prefix"
+        );
+        let summary_text = compacted[0].text_content();
+        assert!(
+            summary_text.contains("No previous conversation history."),
+            "{summary_text}"
+        );
+    }
+
+    #[test]
+    fn the_summary_carries_no_message_when_every_prefix_message_is_excluded() {
+        let rendered = format_messages_for_summary(&[excluded_synthetic("EXCLUDED MARKER")]);
+        assert!(rendered.trim().is_empty(), "{rendered:?}");
     }
 
     #[test]

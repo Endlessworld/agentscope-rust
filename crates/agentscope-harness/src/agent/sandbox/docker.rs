@@ -442,16 +442,31 @@ impl DockerSandbox {
     /// ...). Replaying them unconditionally is what keeps a sandbox-side shell write from
     /// surviving: only fresh workspaces used to be projected, so a restorable snapshot
     /// carried the edited copy into the next session (#3388).
-    async fn replay_host_projection(&mut self) -> Result<()> {
+    ///
+    /// `fresh_initialization` marks a workspace built from scratch in this start (Branch D,
+    /// including a snapshot restore that degraded to a fresh workspace). Java #4716 needed the
+    /// flag because a cold start could skip a projection whose stored hash merely looked
+    /// unchanged; here [`projection_replay_required`] keeps the replay unconditional, so a
+    /// fresh workspace can never skip the host definitions because of a matching hash.
+    async fn replay_host_projection(&mut self, fresh_initialization: bool) -> Result<()> {
         let Some(spec) = self.docker().workspace_spec.clone() else {
             return Ok(());
         };
         let Some(payload) = projection_payload(&spec)? else {
             return Ok(());
         };
+        let stored_hash = self.docker().workspace_projection_hash.clone();
+        if !projection_replay_required(fresh_initialization, stored_hash.as_deref(), &payload.hash)
+        {
+            debug!(
+                "[sandbox-docker] Host projection unchanged, skipping replay: hash={}",
+                payload.hash
+            );
+            return Ok(());
+        }
         debug!(
-            "[sandbox-docker] Replaying host projection: {} files, hash={}",
-            payload.file_count, payload.hash
+            "[sandbox-docker] Replaying host projection: {} files, hash={}, fresh={}",
+            payload.file_count, payload.hash, fresh_initialization
         );
         let hash = payload.hash.clone();
         self.hydrate_workspace(&payload.tar_bytes).await?;
@@ -497,28 +512,32 @@ impl DockerSandbox {
 
         let workspace_ready = self.docker().workspace_root_ready;
         let root_present = workspace_ready && self.probe_workspace_root().await;
-
-        if root_present {
+        let restored_from_snapshot = if root_present {
             // Branch A: workspace preserved — re-materialize the spec entries.
             debug!("[sandbox-docker] Branch A: workspace preserved");
             self.apply_workspace_spec(&spec).await?;
+            false
         } else if self.try_restore_snapshot().await? {
             // Branch B/C: workspace lost (or fresh container) but a snapshot is restorable —
             // hydrate the archive, then re-apply the spec (materialization is idempotent, so
             // non-ephemeral entries are refreshed and ephemeral entries are always re-applied).
             debug!("[sandbox-docker] Branch B/C: restored from snapshot");
             self.apply_workspace_spec(&spec).await?;
+            true
         } else {
-            // Branch D: fresh workspace initialization.
+            // Branch D: fresh workspace initialization (includes a B/C start whose snapshot
+            // was missing, not restorable, or failed to restore).
             debug!("[sandbox-docker] Branch D: fresh workspace initialization");
             self.setup_workspace().await?;
             self.apply_workspace_spec(&spec).await?;
-        }
+            false
+        };
+        let fresh_initialization = is_fresh_initialization(root_present, restored_from_snapshot);
 
         self.docker_mut().workspace_root_ready = true;
         // Host definitions are replayed after the spec on every start, so an edited sandbox
         // copy never outlives the call that produced it.
-        self.replay_host_projection().await?;
+        self.replay_host_projection(fresh_initialization).await?;
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1051,6 +1070,30 @@ fn projection_payload(spec: &WorkspaceSpec) -> Result<Option<super::helpers::Pro
     super::helpers::WorkspaceProjectionApplier::build(&layout)
 }
 
+/// Whether this start built the workspace from scratch (Java `freshInitialization`, #4716).
+///
+/// True for Branch D and for Branch B/C that degraded to a fresh workspace (no restorable
+/// snapshot, or its restore failed); false for a preserved workspace (Branch A) and for a
+/// successful snapshot restore.
+fn is_fresh_initialization(root_present: bool, restored_from_snapshot: bool) -> bool {
+    !root_present && !restored_from_snapshot
+}
+
+/// Whether the host projection must be hydrated during this start.
+///
+/// Unconditional on purpose: a fresh workspace has no host copy to keep (Java #4716: a cold
+/// start must never skip a projection because the stored hash happens to match), and a
+/// preserved or snapshot-restored workspace must not keep a sandbox-side rewrite of
+/// `AGENTS.md` / `skills/` either (#3388). Keeping the decision in one place means any future
+/// hash-based skip has to honour both rules.
+fn projection_replay_required(
+    _fresh_initialization: bool,
+    _stored_hash: Option<&str>,
+    _current_hash: &str,
+) -> bool {
+    true
+}
+
 /// Joins a container-absolute workspace root with a workspace-relative path.
 fn workspace_path(root: &str, relative: &str) -> String {
     let relative = relative.replace('\\', "/");
@@ -1284,6 +1327,25 @@ mod tests {
             .unwrap()
             .is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fresh_workspace_never_skips_the_projection_on_a_matching_hash() {
+        // Branch D (no preserved workspace, no snapshot restored) is a fresh initialization;
+        // a degraded snapshot restore lands here too because try_restore_snapshot reported no
+        // restore. Branch A (preserved) and a successful snapshot restore are not fresh.
+        assert!(is_fresh_initialization(false, false));
+        assert!(!is_fresh_initialization(false, true));
+        assert!(!is_fresh_initialization(true, false));
+
+        // A cold start must replay the host projection even when the stored hash matches the
+        // current one (Java #4716): the workspace has no host copy to keep.
+        assert!(projection_replay_required(true, Some("same"), "same"));
+        // Preserved and snapshot-restored workspaces keep the unconditional replay, so a
+        // sandbox-side rewrite of AGENTS.md cannot survive into the next start (#3388).
+        assert!(projection_replay_required(false, Some("same"), "same"));
+        assert!(projection_replay_required(false, Some("old"), "new"));
+        assert!(projection_replay_required(false, None, "new"));
     }
 
     #[test]

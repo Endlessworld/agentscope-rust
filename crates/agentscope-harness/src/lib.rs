@@ -49,8 +49,9 @@ pub use agent::{
     ToolsConfigLoader, TruncateArgsConfig, TruncateArgsConfigBuilder, WakeupDispatcher,
     WakeupTarget, WorkspaceAsyncToolRegistry, WorkspaceConstants, WorkspaceIndex, WorkspaceManager,
     WorkspaceMessageBus, WorkspacePathNormalizer, WorkspaceSpec, WorkspaceSpecApplier,
-    WorkspaceTaskRepository, DEFAULT_SUMMARY_PROMPT, SUBAGENTS_DIR, SUBAGENT_GLOB,
-    SUMMARY_MSG_NAME, SUPPRESS_COMPLETION_CALLBACK,
+    WorkspaceTaskRepository, DEFAULT_SUMMARY_PROMPT, EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+    SUBAGENTS_DIR, SUBAGENT_GLOB, SUMMARY_MSG_NAME, SUPPRESS_COMPLETION_CALLBACK,
+    TOOL_ARGS_TRUNCATED_METADATA_KEY,
 };
 pub use filesystem::{
     validate_path, CompositeFilesystem, ExecuteResponse, FileData, FileInfo, Filesystem, GrepMatch,

@@ -360,7 +360,7 @@ impl From<TruncateArgsConfigRepr> for TruncateArgsConfig {
             keep_messages: value.keep_messages,
             keep_tokens: value.keep_tokens,
             max_arg_length: value.max_arg_length,
-            truncation_text: value.truncation_text,
+            truncation_text: TruncateArgsConfig::normalize_truncation_text(value.truncation_text),
         }
     }
 }

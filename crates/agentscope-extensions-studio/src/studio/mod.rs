@@ -40,11 +40,20 @@ struct Installed {
     config: StudioConfig,
     client: Arc<StudioClient>,
     ws_client: Arc<StudioWebSocketClient>,
+    hook: Arc<StudioMessageHook>,
 }
 
 fn slot() -> &'static RwLock<Option<Installed>> {
     static SLOT: OnceLock<RwLock<Option<Installed>>> = OnceLock::new();
     SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// The manager's one hook instance, kept across shutdown and re-initialization so
+/// agents that copied it follow client changes (mirrors Java's static `messageHook`).
+fn shared_hook() -> Arc<StudioMessageHook> {
+    static HOOK: OnceLock<Arc<StudioMessageHook>> = OnceLock::new();
+    HOOK.get_or_init(|| Arc::new(StudioMessageHook::disabled()))
+        .clone()
 }
 
 /// Central manager providing a simplified API for initializing Studio
@@ -72,6 +81,16 @@ impl StudioManager {
         slot().read().ok()?.as_ref().map(|i| i.config.clone())
     }
 
+    /// Gets the shared Studio message hook while Studio is initialized.
+    ///
+    /// The manager keeps one hook instance across shutdown and re-initialization:
+    /// [`shutdown`](Self::shutdown) deactivates it (agents holding it stop forwarding)
+    /// and a later initialization points it at the new client. Rust has no global
+    /// system-hook registry, so hosts attach the hook returned here as middleware.
+    pub fn message_hook() -> Option<Arc<StudioMessageHook>> {
+        slot().read().ok()?.as_ref().map(|i| i.hook.clone())
+    }
+
     /// Whether Studio integration is initialized.
     pub fn is_initialized() -> bool {
         slot().read().map(|g| g.is_some()).unwrap_or(false)
@@ -79,16 +98,18 @@ impl StudioManager {
 
     /// Shuts down Studio integration and releases resources.
     pub fn shutdown() {
-        if let Ok(mut guard) = slot().write() {
-            if let Some(installed) = guard.take() {
-                installed.client.shutdown();
-                // WebSocket close is async; best-effort fire-and-forget.
-                let ws = installed.ws_client.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = ws.close().await;
-                    });
-                }
+        let installed = slot().write().ok().and_then(|mut guard| guard.take());
+        if let Some(installed) = installed {
+            // Deactivate first so agents holding the shared hook stop forwarding even if
+            // closing the socket synchronously triggers callbacks.
+            installed.hook.deactivate();
+            installed.client.shutdown();
+            // WebSocket close is async; best-effort fire-and-forget.
+            let ws = installed.ws_client.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = ws.close().await;
+                });
             }
         }
     }
@@ -149,12 +170,23 @@ impl StudioManager {
             tracing::warn!(error = %err, "studio websocket connect failed (continuing)");
         }
 
-        let mut guard = slot().write().map_err(|_| StudioError::NotInitialized)?;
-        *guard = Some(Installed {
-            config,
-            client,
-            ws_client,
-        });
+        let hook = shared_hook();
+        hook.update_client(client.clone());
+        let previous = {
+            let mut guard = slot().write().map_err(|_| StudioError::NotInitialized)?;
+            guard.replace(Installed {
+                config,
+                client,
+                ws_client,
+                hook,
+            })
+        };
+        if let Some(previous) = previous {
+            // Re-initialization supersedes the previous installation: release its clients
+            // instead of leaking the socket (Java closes the superseded ws client).
+            previous.client.shutdown();
+            let _ = previous.ws_client.close().await;
+        }
         Ok(())
     }
 }
@@ -285,10 +317,17 @@ mod tests {
     use super::*;
     use crate::studio::http::testing::{Outcome, ScriptedTransport};
 
-    /// A transport that records connects and always reports a ready connection.
+    /// Serializes tests that drive the process-global [`StudioManager`] slot.
+    fn manager_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A transport that records connects and closes and always reports a ready connection.
     #[derive(Debug, Default)]
     struct ReadyTransport {
         connects: AtomicUsize,
+        closes: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -299,6 +338,7 @@ mod tests {
         }
 
         async fn close(&self) -> StudioResult<()> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -311,6 +351,7 @@ mod tests {
     /// production host does not have to reach for `initialize_with_transports`.
     #[tokio::test]
     async fn the_builder_installs_the_injected_transports() {
+        let _guard = manager_test_lock();
         let scripted = Arc::new(ScriptedTransport::always(Outcome::ok(200, "")));
         let http: Arc<dyn StudioHttpTransport> = scripted.clone();
         let transport = Arc::new(ReadyTransport::default());
@@ -334,6 +375,71 @@ mod tests {
         assert!(
             client.is_connected(),
             "the injected transport is the installed one"
+        );
+        StudioManager::shutdown();
+    }
+
+    #[tokio::test]
+    async fn shutdown_deactivates_the_hook_and_keeps_one_instance_across_reinit() {
+        let _guard = manager_test_lock();
+        StudioManager::init()
+            .studio_url("http://127.0.0.1:3000")
+            .run_id("run-hook")
+            .http_transport(Arc::new(ScriptedTransport::always(Outcome::ok(200, ""))))
+            .transport(Arc::new(ReadyTransport::default()))
+            .initialize()
+            .await
+            .expect("initializes offline");
+        let hook = StudioManager::message_hook().expect("hook installed");
+
+        StudioManager::shutdown();
+        StudioManager::shutdown();
+        assert!(StudioManager::message_hook().is_none());
+
+        StudioManager::init()
+            .studio_url("http://127.0.0.1:3000")
+            .run_id("run-hook-2")
+            .http_transport(Arc::new(ScriptedTransport::always(Outcome::ok(200, ""))))
+            .transport(Arc::new(ReadyTransport::default()))
+            .initialize()
+            .await
+            .expect("re-initializes offline");
+        let current = StudioManager::message_hook().expect("hook reinstalled");
+        assert!(
+            Arc::ptr_eq(&hook, &current),
+            "the manager keeps one hook instance across re-initialization"
+        );
+        StudioManager::shutdown();
+    }
+
+    #[tokio::test]
+    async fn reinitialization_closes_the_superseded_socket() {
+        let _guard = manager_test_lock();
+        let first = Arc::new(ReadyTransport::default());
+        StudioManager::init()
+            .studio_url("http://127.0.0.1:3000")
+            .run_id("run-first")
+            .http_transport(Arc::new(ScriptedTransport::always(Outcome::ok(200, ""))))
+            .transport(first.clone())
+            .initialize()
+            .await
+            .expect("first initialization");
+
+        let second = Arc::new(ReadyTransport::default());
+        StudioManager::init()
+            .studio_url("http://127.0.0.1:3000")
+            .run_id("run-second")
+            .http_transport(Arc::new(ScriptedTransport::always(Outcome::ok(200, ""))))
+            .transport(second.clone())
+            .initialize()
+            .await
+            .expect("second initialization");
+
+        assert_eq!(second.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first.closes.load(Ordering::SeqCst),
+            1,
+            "re-initialization must close the superseded socket"
         );
         StudioManager::shutdown();
     }
