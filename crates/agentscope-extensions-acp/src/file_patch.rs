@@ -5,9 +5,15 @@
 //! unified diff plus line counts. Rendering it here keeps patch text out of the harness result
 //! and puts the presentation format where the ACP conversion lives.
 
-/// Largest LCS table that is built. Above it a change is reported as a whole-file replacement:
-/// the counts stay correct without risking an `O(n * m)` allocation.
+use std::time::{Duration, Instant};
+
+/// Largest LCS table that is built. Above it the hunk comes from Myers' O(ND) diff, so
+/// reporting counts never needs an `O(n * m)` allocation even for large files.
 const MAX_LCS_CELLS: usize = 4_000_000;
+
+/// Time budget for the large-file Myers fallback. When it expires the remaining middle is
+/// rendered as one replacement block.
+const MYERS_BUDGET: Duration = Duration::from_millis(500);
 
 /// Largest patch text handed to a client. A tool-call update is one frame, so an oversized
 /// change is cut on a line boundary and flagged with `truncated`.
@@ -42,7 +48,7 @@ impl Patch {
 pub(crate) fn unified(path: &str, old: Option<&str>, new: &str) -> Patch {
     let before = lines(old.unwrap_or_default());
     let after = lines(new);
-    if old.is_some() && before == after {
+    if old.is_some() && same_lines(&before, &after) {
         return Patch::empty();
     }
 
@@ -54,7 +60,7 @@ pub(crate) fn unified(path: &str, old: Option<&str>, new: &str) -> Patch {
         .saturating_mul(after.len().saturating_add(1))
         > MAX_LCS_CELLS
     {
-        whole_file(&before, &after)
+        myers_hunk(&before, &after)
     } else {
         lcs_hunk(&before, &after)
     };
@@ -112,23 +118,14 @@ fn lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A change reported as one replacement hunk covering the whole file.
-fn whole_file(before: &[&str], after: &[&str]) -> (String, usize, usize) {
-    let mut body = String::new();
-    body.push_str(&format!(
-        "@@ -{},{} +{},{} @@\n",
-        if before.is_empty() { 0 } else { 1 },
-        before.len(),
-        if after.is_empty() { 0 } else { 1 },
-        after.len()
-    ));
-    for line in before {
-        body.push_str(&format!("-{line}\n"));
-    }
-    for line in after {
-        body.push_str(&format!("+{line}\n"));
-    }
-    (body, after.len(), before.len())
+/// Line equality that ignores the CR of CRLF: rewriting CRLF to LF must not turn every line
+/// into a change. Rendered lines keep their original `\r` so CRLF patches stay CRLF.
+fn same_line(a: &str, b: &str) -> bool {
+    a.strip_suffix('\r').unwrap_or(a) == b.strip_suffix('\r').unwrap_or(b)
+}
+
+fn same_lines(before: &[&str], after: &[&str]) -> bool {
+    before.len() == after.len() && before.iter().zip(after).all(|(a, b)| same_line(a, b))
 }
 
 #[derive(Clone, Copy)]
@@ -144,7 +141,7 @@ fn lcs_hunk(before: &[&str], after: &[&str]) -> (String, usize, usize) {
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if before[i] == after[j] {
+            dp[i][j] = if same_line(before[i], after[j]) {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -155,7 +152,7 @@ fn lcs_hunk(before: &[&str], after: &[&str]) -> (String, usize, usize) {
     let mut ops = Vec::with_capacity(n + m);
     let (mut i, mut j) = (0, 0);
     while i < n || j < m {
-        if i < n && j < m && before[i] == after[j] {
+        if i < n && j < m && same_line(before[i], after[j]) {
             ops.push(Op::Keep(i));
             i += 1;
             j += 1;
@@ -167,7 +164,78 @@ fn lcs_hunk(before: &[&str], after: &[&str]) -> (String, usize, usize) {
             i += 1;
         }
     }
+    render_hunk(&ops, before, after)
+}
 
+/// Large-file fallback: Myers' O(ND) diff over the lines (CRLF ignored for equality), with a
+/// deadline so pathological inputs degrade to a replacement block instead of spinning.
+fn myers_hunk(before: &[&str], after: &[&str]) -> (String, usize, usize) {
+    let before_norm: Vec<&str> = before
+        .iter()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let after_norm: Vec<&str> = after
+        .iter()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    // A large file replaced wholesale has no common lines. Handle it without entering Myers'
+    // worst case (D = N + M).
+    let before_set: std::collections::HashSet<&str> = before_norm.iter().copied().collect();
+    if !after_norm.iter().any(|line| before_set.contains(line)) {
+        let ops: Vec<Op> = (0..before.len())
+            .map(Op::Delete)
+            .chain((0..after.len()).map(Op::Insert))
+            .collect();
+        return render_hunk(&ops, before, after);
+    }
+    let ops = similar::capture_diff_slices_deadline(
+        similar::Algorithm::Myers,
+        &before_norm,
+        &after_norm,
+        Some(Instant::now() + MYERS_BUDGET),
+    );
+    let mut line_ops = Vec::with_capacity(before.len() + after.len());
+    for op in ops {
+        use similar::DiffOp;
+        match op {
+            DiffOp::Equal { old_index, len, .. } => {
+                for offset in 0..len {
+                    line_ops.push(Op::Keep(old_index + offset));
+                }
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                for offset in 0..old_len {
+                    line_ops.push(Op::Delete(old_index + offset));
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for offset in 0..new_len {
+                    line_ops.push(Op::Insert(new_index + offset));
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                for offset in 0..old_len {
+                    line_ops.push(Op::Delete(old_index + offset));
+                }
+                for offset in 0..new_len {
+                    line_ops.push(Op::Insert(new_index + offset));
+                }
+            }
+        }
+    }
+    render_hunk(&line_ops, before, after)
+}
+
+fn render_hunk(ops: &[Op], before: &[&str], after: &[&str]) -> (String, usize, usize) {
     let additions = ops.iter().filter(|op| matches!(op, Op::Insert(_))).count();
     let deletions = ops.iter().filter(|op| matches!(op, Op::Delete(_))).count();
     let Some(first) = ops.iter().position(|op| !matches!(op, Op::Keep(_))) else {
@@ -276,6 +344,41 @@ mod tests {
         assert!(patch.text.contains(" a\r\n"), "{:?}", patch.text);
         assert!(patch.text.contains("-b\r\n"), "{:?}", patch.text);
         assert!(patch.text.contains("+B\r\n"), "{:?}", patch.text);
+    }
+
+    #[test]
+    fn a_large_file_reports_only_the_edited_lines() {
+        let old: String = (0..2600).map(|i| format!("line {i}\r\n")).collect();
+        let new = old
+            .replace("\r\n", "\n")
+            .replace("line 1300\n", "line 1300 changed\n");
+        let patch = unified("large.txt", Some(&old), &new);
+        assert_eq!(patch.additions, 1);
+        assert_eq!(patch.deletions, 1);
+        assert!(patch.text.contains("-line 1300\r\n"), "{}", patch.text);
+        assert!(
+            patch.text.contains("+line 1300 changed\n"),
+            "{}",
+            patch.text
+        );
+    }
+
+    #[test]
+    fn a_large_file_with_scattered_edits_keeps_exact_counts() {
+        let old: String = (0..2600).map(|i| format!("line {i}\n")).collect();
+        let new = old
+            .replace("line 10\n", "line 10 changed\n")
+            .replace("line 2500\n", "line 2500 changed\n");
+        let patch = unified("scattered.txt", Some(&old), &new);
+        assert_eq!(patch.additions, 2);
+        assert_eq!(patch.deletions, 2);
+    }
+
+    #[test]
+    fn crlf_to_lf_without_content_changes_is_not_a_diff() {
+        let patch = unified("eol.txt", Some("a\r\nb\r\n"), "a\nb\n");
+        assert!(patch.text.is_empty(), "{}", patch.text);
+        assert_eq!((patch.additions, patch.deletions), (0, 0));
     }
 
     #[test]
