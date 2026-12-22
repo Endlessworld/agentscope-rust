@@ -58,7 +58,9 @@ pub(crate) fn tool_kind_for(name: &str) -> ToolKind {
     } else if n.contains("mode") {
         ToolKind::SwitchMode
     } else {
-        ToolKind::Edit
+        // Unknown tools fall back to the generic kind (clients pick a generic icon);
+        // they must not be misclassified as file edits.
+        ToolKind::Other
     }
 }
 
@@ -1987,6 +1989,9 @@ mod tests {
         assert_eq!(tool_kind_for("edit_file"), ToolKind::Edit);
         assert_eq!(tool_kind_for("bash"), ToolKind::Execute);
         assert_eq!(tool_kind_for("web_search"), ToolKind::Fetch);
+        // Unknown tools (built-in compaction / third-party MCP tools) fall back to Other, not Edit
+        assert_eq!(tool_kind_for("compact_conversation"), ToolKind::Other);
+        assert_eq!(tool_kind_for("mcp_custom_tool"), ToolKind::Other);
     }
 
     #[test]
