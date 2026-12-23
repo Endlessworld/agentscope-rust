@@ -1,5 +1,8 @@
 //! PostgreSQL dialect, mirroring `PostgresDialect`.
 
+use agentscope_harness::filesystem::remote::store::prefix_upper_bound;
+
+use crate::backend::{JdbcError, JdbcExecutor, JdbcResult};
 use crate::dialect::abstract_dialect::{
     AbstractJdbcDialect, DialectKind, TableNameConfigurable, TableNames,
 };
@@ -27,6 +30,59 @@ impl TableNameConfigurable for PostgresDialect {
 }
 
 impl StoreDialect for PostgresDialect {
+    /// Only the built-in `varchar`/`text` key types are safe to batch: a projected parameter
+    /// could resolve to a different equality operator (e.g. `citext`), so anything else
+    /// falls back to point reads.
+    fn store_requires_point_reads_for_batch(
+        &self,
+        executor: &dyn JdbcExecutor,
+    ) -> JdbcResult<bool> {
+        let table = self.resolved_store_table_name();
+        let bound = BoundSql::new(
+            "SELECT a.atttypid NOT IN ('pg_catalog.varchar'::pg_catalog.regtype, \
+             'pg_catalog.text'::pg_catalog.regtype) \
+             FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = pg_catalog.to_regclass(?) \
+             AND a.attname = 'item_key' AND NOT a.attisdropped",
+            vec![SqlParam::Text(table.clone())],
+        );
+        let rows = executor.query(&bound).map_err(|e| {
+            JdbcError::database(format!("Failed to read key type for {table}: {e}"))
+        })?;
+        let Some(row) = rows.first() else {
+            return Err(JdbcError::database(format!(
+                "Store table or key column does not exist: {table}"
+            )));
+        };
+        // Boolean columns decode to 0/1 in this crate's column model.
+        Ok(row.first().and_then(|c| c.as_int()).unwrap_or(0) != 0)
+    }
+
+    /// Uses a `"C"`-collation key range when the prefix has an ASCII successor; otherwise
+    /// falls back to a `LIKE` pattern. Unicode prefixes stay on `LIKE` because a non-ASCII
+    /// upper bound may not be representable in the server encoding.
+    fn store_list_keys(
+        &self,
+        namespace_path: &str,
+        key_prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> BoundSql {
+        let upper = if has_ascii_successor(key_prefix) {
+            prefix_upper_bound(key_prefix)
+        } else {
+            None
+        };
+        list_keys_sql(
+            self,
+            namespace_path,
+            key_prefix,
+            upper.as_deref(),
+            limit,
+            offset,
+        )
+    }
+
     fn store_create_table_ddls(&self) -> Vec<String> {
         vec![
             format!(
@@ -222,6 +278,64 @@ impl SkillResourcesDialect for PostgresDialect {
             ),
         ]
     }
+}
+
+/// `item_key` compared bytewise in `"C"` order — the key range predicate.
+const PREFIX_KEY: &str = "item_key::text COLLATE pg_catalog.\"C\"";
+
+fn has_ascii_successor(prefix: &str) -> bool {
+    prefix
+        .chars()
+        .next_back()
+        .is_some_and(|last| (last as u32) < 0x7f)
+}
+
+fn list_keys_sql(
+    dialect: &PostgresDialect,
+    namespace: &str,
+    prefix: &str,
+    upper: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> BoundSql {
+    let table = dialect.resolved_store_table_name();
+    let select = format!("SELECT item_key FROM {table} WHERE namespace_path = ?");
+    let page = " ORDER BY item_key LIMIT ? OFFSET ?";
+    if prefix.is_empty() {
+        return BoundSql::new(
+            format!("{select}{page}"),
+            vec![
+                SqlParam::Text(namespace.to_string()),
+                SqlParam::Int(limit as i64),
+                SqlParam::Int(offset as i64),
+            ],
+        );
+    }
+    if let Some(upper) = upper {
+        // The range compares keys bytewise; pagination keeps the key column's collation.
+        return BoundSql::new(
+            format!("{select} AND {PREFIX_KEY} >= ? AND {PREFIX_KEY} < ?{page}"),
+            vec![
+                SqlParam::Text(namespace.to_string()),
+                SqlParam::Text(prefix.to_string()),
+                SqlParam::Text(upper.to_string()),
+                SqlParam::Int(limit as i64),
+                SqlParam::Int(offset as i64),
+            ],
+        );
+    }
+    BoundSql::new(
+        format!(
+            "{select} AND {PREFIX_KEY} LIKE ? ESCAPE '{}'{page}",
+            dialect.store_like_escape_char()
+        ),
+        vec![
+            SqlParam::Text(namespace.to_string()),
+            SqlParam::Text(dialect.like_pattern(prefix)),
+            SqlParam::Int(limit as i64),
+            SqlParam::Int(offset as i64),
+        ],
+    )
 }
 
 impl AbstractJdbcDialect for PostgresDialect {

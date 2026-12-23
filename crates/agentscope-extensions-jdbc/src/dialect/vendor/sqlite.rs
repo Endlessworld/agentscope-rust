@@ -47,6 +47,41 @@ impl StoreDialect for SqliteDialect {
         ]
     }
 
+    /// Keys are compared as bytes (`instr` over `BLOB`s): SQLite's `LIKE` folds ASCII case
+    /// and cannot be made binary, so it is never used for the prefix predicate.
+    fn store_list_keys(
+        &self,
+        namespace_path: &str,
+        key_prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> BoundSql {
+        let select = format!(
+            "SELECT item_key FROM {} WHERE namespace_path = ?",
+            self.resolved_store_table_name()
+        );
+        let page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        if key_prefix.is_empty() {
+            return BoundSql::new(
+                format!("{select}{page}"),
+                vec![
+                    SqlParam::Text(namespace_path.to_string()),
+                    SqlParam::Int(limit as i64),
+                    SqlParam::Int(offset as i64),
+                ],
+            );
+        }
+        BoundSql::new(
+            format!("{select} AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1{page}"),
+            vec![
+                SqlParam::Text(namespace_path.to_string()),
+                SqlParam::Blob(key_prefix.as_bytes().to_vec()),
+                SqlParam::Int(limit as i64),
+                SqlParam::Int(offset as i64),
+            ],
+        )
+    }
+
     fn store_upsert(
         &self,
         namespace_path: &str,

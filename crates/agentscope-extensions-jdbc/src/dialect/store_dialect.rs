@@ -5,6 +5,8 @@
 //! [`crate::dialect::AbstractJdbcDialect`] implements this together with the other
 //! table-domain traits; vendor dialects override only what differs.
 
+use crate::backend::{ColumnValue, JdbcExecutor, JdbcResult};
+
 use super::abstract_dialect::TableNameConfigurable;
 use super::bound_sql::{BoundSql, SqlParam};
 
@@ -123,13 +125,14 @@ pub trait StoreDialect: TableNameConfigurable + Send + Sync {
         )
     }
 
-    /// The `LIKE` escape character used by [`Self::store_search`].
+    /// The `LIKE` escape character used by the store queries.
     fn store_like_escape_char(&self) -> char {
         '!'
     }
 
-    /// Prefix search by `namespace_path LIKE 'prefix%'`, ordered by key with pagination.
+    /// Legacy prefix search by `namespace_path LIKE 'prefix%'`, ordered by key with pagination.
     /// Projection: `(item_key, value_json, version)`.
+    #[deprecated(note = "use `store_search_exact`; JdbcStore::search matches one exact namespace")]
     fn store_search(&self, namespace_prefix: &str, limit: usize, offset: usize) -> BoundSql {
         BoundSql::new(
             format!(
@@ -144,5 +147,121 @@ pub trait StoreDialect: TableNameConfigurable + Send + Sync {
                 SqlParam::Int(offset as i64),
             ],
         )
+    }
+
+    /// Search of one exact namespace, ordered by key with pagination.
+    /// Projection: `(item_key, value_json, version)`.
+    ///
+    /// The parameter is the raw `namespace_path` value, never a `LIKE` pattern:
+    /// a namespace is an exact container, so child namespaces are never returned.
+    fn store_search_exact(&self, namespace_path: &str, limit: usize, offset: usize) -> BoundSql {
+        BoundSql::new(
+            format!(
+                "SELECT item_key, value_json, version FROM {} \
+                 WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?",
+                self.resolved_store_table_name()
+            ),
+            vec![
+                SqlParam::Text(namespace_path.to_string()),
+                SqlParam::Int(limit as i64),
+                SqlParam::Int(offset as i64),
+            ],
+        )
+    }
+
+    /// Escapes a literal key prefix and appends the `LIKE` wildcard.
+    fn like_pattern(&self, prefix: &str) -> String {
+        if prefix.is_empty() {
+            return "%".to_string();
+        }
+        let escape = self.store_like_escape_char();
+        let mut out = String::with_capacity(prefix.len() + 2);
+        for ch in prefix.chars() {
+            if ch == escape || ch == '%' || ch == '_' {
+                out.push(escape);
+            }
+            out.push(ch);
+        }
+        out.push('%');
+        out
+    }
+
+    /// Lists keys inside one namespace under a literal key prefix.
+    /// Projection: `(item_key)` — the values are left unread.
+    fn store_list_keys(
+        &self,
+        namespace_path: &str,
+        key_prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> BoundSql {
+        BoundSql::new(
+            format!(
+                "SELECT item_key FROM {} WHERE namespace_path = ? \
+                 AND item_key LIKE ? ESCAPE '{}' ORDER BY item_key LIMIT ? OFFSET ?",
+                self.resolved_store_table_name(),
+                self.store_like_escape_char()
+            ),
+            vec![
+                SqlParam::Text(namespace_path.to_string()),
+                SqlParam::Text(self.like_pattern(key_prefix)),
+                SqlParam::Int(limit as i64),
+                SqlParam::Int(offset as i64),
+            ],
+        )
+    }
+
+    /// Reads the key column of a [`Self::store_list_keys`] row.
+    fn store_listed_key(&self, row: &[ColumnValue]) -> Option<String> {
+        row.first().and_then(|c| c.as_text()).map(str::to_string)
+    }
+
+    /// Whether the key column's type rules out a batched read, in which case the store falls
+    /// back to point reads. Probed lazily; callers cache only a successful probe.
+    fn store_requires_point_reads_for_batch(
+        &self,
+        _executor: &dyn JdbcExecutor,
+    ) -> JdbcResult<bool> {
+        Ok(false)
+    }
+
+    /// SQL expression binding one requested key in [`Self::store_batch_select`].
+    fn store_batch_key_parameter(&self) -> &str {
+        "?"
+    }
+
+    /// Batch read of `keys` in one namespace. Projection: `(item_key, value_json, version)`.
+    ///
+    /// The result is unordered; the store re-orders it to the requested keys itself.
+    /// `keys` must not be empty: an empty `IN ()` would not be valid SQL.
+    fn store_batch_select(&self, namespace_path: &str, keys: &[String]) -> BoundSql {
+        debug_assert!(
+            !keys.is_empty(),
+            "store_batch_select requires at least one key"
+        );
+        let key_parameter = self.store_batch_key_parameter();
+        let placeholders = vec![key_parameter; keys.len()].join(", ");
+        let mut params = Vec::with_capacity(keys.len() + 1);
+        params.push(SqlParam::Text(namespace_path.to_string()));
+        params.extend(keys.iter().map(|key| SqlParam::Text(key.clone())));
+        BoundSql::new(
+            format!(
+                "SELECT item_key, value_json, version FROM {} \
+                 WHERE namespace_path = ? AND item_key IN ({})",
+                self.resolved_store_table_name(),
+                placeholders
+            ),
+            params,
+        )
+    }
+
+    /// Reads the key column of a [`Self::store_batch_select`] row.
+    fn store_batch_result_key(&self, row: &[ColumnValue]) -> Option<String> {
+        row.first().and_then(|c| c.as_text()).map(str::to_string)
+    }
+
+    /// Reads the JSON payload column of a [`Self::store_batch_select`] row.
+    fn store_batch_result_json(&self, row: &[ColumnValue]) -> Option<String> {
+        row.get(1).and_then(|c| c.as_text()).map(str::to_string)
     }
 }

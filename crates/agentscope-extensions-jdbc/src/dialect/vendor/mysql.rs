@@ -1,5 +1,6 @@
 //! MySQL / MariaDB dialect, mirroring `MysqlDialect`.
 
+use crate::backend::ColumnValue;
 use crate::dialect::abstract_dialect::{
     AbstractJdbcDialect, DialectKind, TableNameConfigurable, TableNames,
 };
@@ -27,6 +28,69 @@ impl TableNameConfigurable for MysqlDialect {
 }
 
 impl StoreDialect for MysqlDialect {
+    /// Byte-level key listing: the UTF-8 bytes are bound as a blob and decoded from the
+    /// binary projection, so a lossy connection charset (`character_set_results`) cannot
+    /// mangle keys, and `utf8mb4_bin` makes `LIKE` literal and case-sensitive.
+    fn store_list_keys(
+        &self,
+        namespace_path: &str,
+        key_prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> BoundSql {
+        BoundSql::new(
+            format!(
+                "SELECT {} FROM {} WHERE namespace_path = {} \
+                 AND item_key LIKE {} COLLATE utf8mb4_bin ESCAPE '{}' \
+                 ORDER BY item_key COLLATE utf8mb4_bin LIMIT ? OFFSET ?",
+                utf8_projection("item_key"),
+                self.resolved_store_table_name(),
+                utf8_text("?"),
+                utf8_text("?"),
+                self.store_like_escape_char()
+            ),
+            vec![
+                utf8_bytes(namespace_path),
+                utf8_bytes(&self.like_pattern(key_prefix)),
+                SqlParam::Int(limit as i64),
+                SqlParam::Int(offset as i64),
+            ],
+        )
+    }
+
+    fn store_listed_key(&self, row: &[ColumnValue]) -> Option<String> {
+        read_utf8(row, 0)
+    }
+
+    /// Byte-level batch read. `JSON_UNQUOTE(JSON_QUOTE(...))` keeps the comparison coercible
+    /// so the indexed key column's collation wins, including on legacy non-binary columns.
+    fn store_batch_select(&self, namespace_path: &str, keys: &[String]) -> BoundSql {
+        let placeholders = vec![utf8_comparison("?"); keys.len()].join(", ");
+        let mut params = Vec::with_capacity(keys.len() + 1);
+        params.push(utf8_bytes(namespace_path));
+        params.extend(keys.iter().map(|key| utf8_bytes(key)));
+        BoundSql::new(
+            format!(
+                "SELECT {}, {}, version FROM {} \
+                 WHERE namespace_path = {} AND item_key IN ({})",
+                utf8_projection("item_key"),
+                utf8_projection("value_json"),
+                self.resolved_store_table_name(),
+                utf8_comparison("?"),
+                placeholders
+            ),
+            params,
+        )
+    }
+
+    fn store_batch_result_key(&self, row: &[ColumnValue]) -> Option<String> {
+        read_utf8(row, 0)
+    }
+
+    fn store_batch_result_json(&self, row: &[ColumnValue]) -> Option<String> {
+        read_utf8(row, 1)
+    }
+
     fn store_create_table_ddls(&self) -> Vec<String> {
         // Keep the composite PK under InnoDB's utf8mb4 3072-byte limit:
         // (512 + 255) * 4 = 3068 bytes; idx_namespace (512 * 4 = 2048 bytes) also fits.
@@ -212,6 +276,33 @@ impl SkillResourcesDialect for MysqlDialect {
             self.resolved_skill_table_name()
         )]
     }
+}
+
+fn utf8_bytes(value: &str) -> SqlParam {
+    SqlParam::Blob(value.as_bytes().to_vec())
+}
+
+/// Reinterprets raw UTF-8 bytes as text.
+fn utf8_text(binary_expression: &str) -> String {
+    format!("CONVERT(CAST({binary_expression} AS BINARY) USING utf8mb4)")
+}
+
+/// Coercible comparison value so the indexed column's collation wins.
+fn utf8_comparison(binary_expression: &str) -> String {
+    format!("JSON_UNQUOTE(JSON_QUOTE({}))", utf8_text(binary_expression))
+}
+
+/// Binary projection: bypasses `character_set_results`, even for a lossy connection.
+fn utf8_projection(column: &str) -> String {
+    format!("CAST(CONVERT({column} USING utf8mb4) AS BINARY)")
+}
+
+fn read_utf8(row: &[ColumnValue], index: usize) -> Option<String> {
+    let column = row.get(index)?;
+    if let Some(bytes) = column.as_blob() {
+        return Some(String::from_utf8_lossy(bytes).into_owned());
+    }
+    column.as_text().map(str::to_string)
 }
 
 impl AbstractJdbcDialect for MysqlDialect {

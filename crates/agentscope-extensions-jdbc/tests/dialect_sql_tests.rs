@@ -13,8 +13,9 @@ use agentscope_extensions_jdbc::dialect::vendor::{
 use agentscope_extensions_jdbc::dialect::{
     detect_dialect, validate_identifier, AbstractJdbcDialect, BoundSql, DialectKind,
     JdbcDialectBuilder, SessionStateDialect, SkillDialect, SkillResourcesDialect, SnapshotDialect,
-    StoreDialect, TableNameConfigurable, TableNames,
+    SqlParam, StoreDialect, TableNameConfigurable, TableNames,
 };
+use agentscope_extensions_jdbc::{ColumnValue, JdbcExecutor, JdbcResult};
 
 // ---------------------------------------------------------------------------
 //  Table-name resolution (prefix + base, override)
@@ -444,14 +445,380 @@ fn all_dialects_inherit_identical_store_select_and_delete() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn store_search_uses_dialect_escape_char_and_pagination() {
-    // Java: StoreDialect.storeSearch / storeLikeEscapeChar (default '!')
+    // Java: StoreDialect.storeSearch / storeLikeEscapeChar (default '!').
+    // The legacy hook is kept (deprecated) for custom dialects; JdbcStore::search uses
+    // `store_search_exact`.
     let bs = SqliteDialect::new().store_search("ns%", 10, 0);
     assert!(bs.sql.contains("LIKE ? ESCAPE '!'"));
     assert!(bs.sql.contains("ORDER BY item_key LIMIT ? OFFSET ?"));
     assert_eq!(bs.params.len(), 3);
     assert_eq!(SqliteDialect::new().store_like_escape_char(), '!');
     assert_eq!(SqliteDialect::new().session_state_like_escape_char(), '!');
+}
+
+// ---------------------------------------------------------------------------
+//  StoreDialect — exact search, key listing and batch reads (9f5898b5c)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn store_search_exact_matches_one_namespace_without_a_like_pattern() {
+    let expected_sql = "SELECT item_key, value_json, version FROM agentscope_store \
+                        WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?";
+    for d in [
+        Arc::new(PostgresDialect::new()) as Arc<dyn AbstractJdbcDialect>,
+        Arc::new(MysqlDialect::new()),
+        Arc::new(AnsiDialect::new()),
+        Arc::new(SqliteDialect::new()),
+    ] {
+        let bound = d.store_search_exact("parent\u{1F}", 10, 2);
+        assert_eq!(bound.sql, expected_sql);
+        assert_eq!(
+            bound.params,
+            vec![
+                SqlParam::Text("parent\u{1F}".to_string()),
+                SqlParam::Int(10),
+                SqlParam::Int(2),
+            ]
+        );
+    }
+}
+
+#[test]
+fn like_pattern_escapes_wildcards_and_the_escape_character() {
+    let d = SqliteDialect::new();
+    assert_eq!(d.like_pattern(""), "%");
+    assert_eq!(d.like_pattern("/notes/"), "/notes/%");
+    assert_eq!(d.like_pattern("/a_b"), "/a!_b%");
+    assert_eq!(d.like_pattern("/a%b"), "/a!%b%");
+    assert_eq!(d.like_pattern("/a!b"), "/a!!b%");
+    assert_eq!(d.like_pattern("/笔记"), "/笔记%");
+}
+
+#[test]
+fn mysql_store_list_keys_uses_utf8_bytes_and_binary_projection() {
+    let bound = MysqlDialect::new().store_list_keys("ns", "/a_b", 10, 2);
+    assert_eq!(
+        bound.sql,
+        "SELECT CAST(CONVERT(item_key USING utf8mb4) AS BINARY) FROM agentscope_store \
+         WHERE namespace_path = CONVERT(CAST(? AS BINARY) USING utf8mb4) \
+         AND item_key LIKE CONVERT(CAST(? AS BINARY) USING utf8mb4) \
+         COLLATE utf8mb4_bin ESCAPE '!' ORDER BY item_key COLLATE utf8mb4_bin \
+         LIMIT ? OFFSET ?"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Blob(b"ns".to_vec()),
+            SqlParam::Blob(b"/a!_b%".to_vec()),
+            SqlParam::Int(10),
+            SqlParam::Int(2),
+        ]
+    );
+}
+
+#[test]
+fn mysql_store_batch_select_binds_utf8_bytes() {
+    let keys = vec!["a".to_string(), "b".to_string()];
+    let bound = MysqlDialect::new().store_batch_select("ns", &keys);
+    assert_eq!(
+        bound.sql,
+        "SELECT CAST(CONVERT(item_key USING utf8mb4) AS BINARY), \
+         CAST(CONVERT(value_json USING utf8mb4) AS BINARY), version FROM agentscope_store \
+         WHERE namespace_path = JSON_UNQUOTE(JSON_QUOTE(CONVERT(CAST(? AS BINARY) USING utf8mb4))) \
+         AND item_key IN (JSON_UNQUOTE(JSON_QUOTE(CONVERT(CAST(? AS BINARY) USING utf8mb4))), \
+         JSON_UNQUOTE(JSON_QUOTE(CONVERT(CAST(? AS BINARY) USING utf8mb4))))"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Blob(b"ns".to_vec()),
+            SqlParam::Blob(b"a".to_vec()),
+            SqlParam::Blob(b"b".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn mysql_store_decodes_listed_and_batched_columns_from_bytes() {
+    let d = MysqlDialect::new();
+    let key = "笔记.txt";
+    let listed = vec![ColumnValue::Blob(key.as_bytes().to_vec())];
+    assert_eq!(d.store_listed_key(&listed).as_deref(), Some(key));
+
+    let row = vec![
+        ColumnValue::Blob(key.as_bytes().to_vec()),
+        ColumnValue::Blob(b"{\"v\":1}".to_vec()),
+        ColumnValue::Int(3),
+    ];
+    assert_eq!(d.store_batch_result_key(&row).as_deref(), Some(key));
+    assert_eq!(
+        d.store_batch_result_json(&row).as_deref(),
+        Some("{\"v\":1}")
+    );
+    let text_row = vec![ColumnValue::Text(key.to_string())];
+    assert_eq!(d.store_listed_key(&text_row).as_deref(), Some(key));
+}
+
+#[test]
+fn postgres_store_list_keys_uses_the_key_range_for_ascii_successors() {
+    let bound = PostgresDialect::new().store_list_keys("ns", "/notes/", 10, 2);
+    assert_eq!(
+        bound.sql,
+        "SELECT item_key FROM agentscope_store WHERE namespace_path = ? \
+         AND item_key::text COLLATE pg_catalog.\"C\" >= ? \
+         AND item_key::text COLLATE pg_catalog.\"C\" < ? \
+         ORDER BY item_key LIMIT ? OFFSET ?"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Text("ns".to_string()),
+            SqlParam::Text("/notes/".to_string()),
+            SqlParam::Text("/notes0".to_string()),
+            SqlParam::Int(10),
+            SqlParam::Int(2),
+        ]
+    );
+    // 0x7E has the ASCII successor 0x7F, so it still uses the range predicate.
+    let tilde = PostgresDialect::new().store_list_keys("ns", "\u{7E}", 10, 0);
+    assert!(tilde.sql.contains(">= ? AND"), "{}", tilde.sql);
+    assert_eq!(tilde.params[2], SqlParam::Text("\u{7F}".to_string()));
+}
+
+#[test]
+fn postgres_store_list_keys_falls_back_to_like_without_an_ascii_successor() {
+    let d = PostgresDialect::new();
+    for prefix in ["\u{10FFFF}", "/\u{1F600}", "/ä", "\u{7F}"] {
+        let bound = d.store_list_keys("ns", prefix, 10, 0);
+        assert!(
+            bound
+                .sql
+                .contains("item_key::text COLLATE pg_catalog.\"C\" LIKE ? ESCAPE '!'"),
+            "{prefix}: {}",
+            bound.sql
+        );
+        assert_eq!(
+            bound.params,
+            vec![
+                SqlParam::Text("ns".to_string()),
+                SqlParam::Text(format!("{prefix}%")),
+                SqlParam::Int(10),
+                SqlParam::Int(0),
+            ]
+        );
+    }
+    let escaped = d.store_list_keys("ns", "/a_b%!\u{7F}", 10, 0);
+    assert_eq!(
+        escaped.params[1],
+        SqlParam::Text("/a!_b!%!!\u{7F}%".to_string())
+    );
+}
+
+#[test]
+fn postgres_store_list_keys_without_a_prefix_reads_the_whole_namespace() {
+    let bound = PostgresDialect::new().store_list_keys("ns", "", 10, 0);
+    assert_eq!(
+        bound.sql,
+        "SELECT item_key FROM agentscope_store WHERE namespace_path = ? \
+         ORDER BY item_key LIMIT ? OFFSET ?"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Text("ns".to_string()),
+            SqlParam::Int(10),
+            SqlParam::Int(0),
+        ]
+    );
+}
+
+#[derive(Debug)]
+struct RecordingExecutor {
+    rows: Vec<Vec<ColumnValue>>,
+    queries: std::sync::Mutex<Vec<BoundSql>>,
+}
+
+impl RecordingExecutor {
+    fn new(rows: Vec<Vec<ColumnValue>>) -> Self {
+        Self {
+            rows,
+            queries: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_queries(&self) -> Vec<BoundSql> {
+        std::mem::take(&mut *self.queries.lock().unwrap())
+    }
+}
+
+impl JdbcExecutor for RecordingExecutor {
+    fn execute(&self, _bound: &BoundSql) -> JdbcResult<usize> {
+        Ok(0)
+    }
+
+    fn query(&self, bound: &BoundSql) -> JdbcResult<Vec<Vec<ColumnValue>>> {
+        self.queries.lock().unwrap().push(bound.clone());
+        Ok(self.rows.clone())
+    }
+}
+
+#[test]
+fn postgres_store_batch_probe_reads_the_key_column_type() {
+    let d = PostgresDialect::new();
+
+    let composite = RecordingExecutor::new(vec![vec![ColumnValue::Int(1)]]);
+    assert!(d.store_requires_point_reads_for_batch(&composite).unwrap());
+    let queries = composite.take_queries();
+    assert_eq!(queries.len(), 1);
+    assert!(queries[0].sql.contains("pg_catalog.pg_attribute"));
+    assert!(queries[0].sql.contains("pg_catalog.to_regclass(?)"));
+    assert_eq!(
+        queries[0].params,
+        vec![SqlParam::Text("agentscope_store".to_string())]
+    );
+
+    let varchar = RecordingExecutor::new(vec![vec![ColumnValue::Int(0)]]);
+    assert!(!d.store_requires_point_reads_for_batch(&varchar).unwrap());
+
+    let missing = RecordingExecutor::new(Vec::new());
+    let error = d
+        .store_requires_point_reads_for_batch(&missing)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Store table or key column does not exist"),
+        "{error}"
+    );
+}
+
+#[test]
+fn sqlite_store_list_keys_compares_the_prefix_as_bytes() {
+    let d = SqliteDialect::new();
+    let bound = d.store_list_keys("ns", "/notes/", 10, 2);
+    assert_eq!(
+        bound.sql,
+        "SELECT item_key FROM agentscope_store WHERE namespace_path = ? \
+         AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1 \
+         ORDER BY item_key LIMIT ? OFFSET ?"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Text("ns".to_string()),
+            SqlParam::Blob(b"/notes/".to_vec()),
+            SqlParam::Int(10),
+            SqlParam::Int(2),
+        ]
+    );
+
+    let empty = d.store_list_keys("ns", "", 10, 0);
+    assert_eq!(
+        empty.sql,
+        "SELECT item_key FROM agentscope_store WHERE namespace_path = ? \
+         ORDER BY item_key LIMIT ? OFFSET ?"
+    );
+    assert_eq!(
+        empty.params,
+        vec![
+            SqlParam::Text("ns".to_string()),
+            SqlParam::Int(10),
+            SqlParam::Int(0),
+        ]
+    );
+}
+
+#[test]
+fn h2_store_list_keys_adds_the_literal_instr_prefix_check() {
+    let bound = AnsiDialect::new().store_list_keys("ns", "/notes/", 10, 0);
+    assert_eq!(
+        bound.sql,
+        "SELECT item_key FROM agentscope_store WHERE namespace_path = ? \
+         AND item_key LIKE ? ESCAPE '!' AND INSTR(item_key, ?) = 1 \
+         ORDER BY item_key LIMIT ? OFFSET ?"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Text("ns".to_string()),
+            SqlParam::Text("/notes/%".to_string()),
+            SqlParam::Text("/notes/".to_string()),
+            SqlParam::Int(10),
+            SqlParam::Int(0),
+        ]
+    );
+}
+
+#[test]
+fn h2_store_list_keys_skips_the_instr_check_for_an_empty_prefix() {
+    let bound = AnsiDialect::new().store_list_keys("ns", "", 10, 2);
+    assert_eq!(
+        bound.sql,
+        "SELECT item_key FROM agentscope_store WHERE namespace_path = ? \
+         ORDER BY item_key LIMIT ? OFFSET ?"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Text("ns".to_string()),
+            SqlParam::Int(10),
+            SqlParam::Int(2),
+        ]
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "store_batch_select requires at least one key")]
+fn store_batch_select_rejects_an_empty_key_list() {
+    // An empty `IN ()` is invalid SQL; the trait contract says callers must not ask for one.
+    AnsiDialect::new().store_batch_select("ns", &[]);
+}
+
+#[test]
+fn h2_store_batch_select_casts_its_key_parameters() {
+    let keys = vec!["a".to_string(), "b".to_string()];
+    let bound = AnsiDialect::new().store_batch_select("ns", &keys);
+    assert_eq!(
+        bound.sql,
+        "SELECT item_key, value_json, version FROM agentscope_store \
+         WHERE namespace_path = ? AND item_key IN (CAST(? AS VARCHAR), CAST(? AS VARCHAR))"
+    );
+    assert_eq!(
+        bound.params,
+        vec![
+            SqlParam::Text("ns".to_string()),
+            SqlParam::Text("a".to_string()),
+            SqlParam::Text("b".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn default_store_batch_select_builds_an_in_list() {
+    for d in [
+        Arc::new(PostgresDialect::new()) as Arc<dyn AbstractJdbcDialect>,
+        Arc::new(SqliteDialect::new()),
+    ] {
+        let keys = vec!["a".to_string(), "a".to_string(), "b".to_string()];
+        let bound = d.store_batch_select("ns\u{1F}", &keys);
+        assert_eq!(
+            bound.sql,
+            "SELECT item_key, value_json, version FROM agentscope_store \
+             WHERE namespace_path = ? AND item_key IN (?, ?, ?)"
+        );
+        assert_eq!(
+            bound.params,
+            vec![
+                SqlParam::Text("ns\u{1F}".to_string()),
+                SqlParam::Text("a".to_string()),
+                SqlParam::Text("a".to_string()),
+                SqlParam::Text("b".to_string()),
+            ]
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -31,6 +31,53 @@ impl StoreDialect for AnsiDialect {
         "store"
     }
 
+    /// H2 requires an explicit parameter type for the batch key comparison.
+    fn store_batch_key_parameter(&self) -> &str {
+        "CAST(? AS VARCHAR)"
+    }
+
+    /// Keeps the `LIKE` pattern for index narrowing and adds a literal `INSTR` prefix
+    /// check on the raw key so `%`/`_`/escape characters in the prefix stay literal.
+    fn store_list_keys(
+        &self,
+        namespace_path: &str,
+        key_prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> BoundSql {
+        let page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        // An empty prefix matches every key: skip the `INSTR(item_key, '') = 1` predicate
+        // (only H2 defines it, and the other dialects short-circuit it the same way).
+        if key_prefix.is_empty() {
+            return BoundSql::new(
+                format!(
+                    "SELECT item_key FROM {} WHERE namespace_path = ?{page}",
+                    self.resolved_store_table_name()
+                ),
+                vec![
+                    SqlParam::Text(namespace_path.to_string()),
+                    SqlParam::Int(limit as i64),
+                    SqlParam::Int(offset as i64),
+                ],
+            );
+        }
+        BoundSql::new(
+            format!(
+                "SELECT item_key FROM {} WHERE namespace_path = ? \
+                 AND item_key LIKE ? ESCAPE '{}' AND INSTR(item_key, ?) = 1{page}",
+                self.resolved_store_table_name(),
+                self.store_like_escape_char()
+            ),
+            vec![
+                SqlParam::Text(namespace_path.to_string()),
+                SqlParam::Text(self.like_pattern(key_prefix)),
+                SqlParam::Text(key_prefix.to_string()),
+                SqlParam::Int(limit as i64),
+                SqlParam::Int(offset as i64),
+            ],
+        )
+    }
+
     fn store_create_table_ddls(&self) -> Vec<String> {
         vec![
             format!(

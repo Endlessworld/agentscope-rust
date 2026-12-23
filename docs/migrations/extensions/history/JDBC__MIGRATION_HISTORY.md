@@ -531,3 +531,11 @@ cargo build -p agentscope-extensions-mysql --features jdbc-bridge            # �
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 
 > **2026-10-31 收口口径（优先于下文 1–7 项的历史描述）**：① PostgreSQL 执行后端已落地（`feature = "postgres-executor"`）+ PostgreSQL 集成测试（env 门控）已落地；② 原生锁的宿主装配点已落地（`JdbcDistributedStore::with_native_lock_guard`），端到端已有真实装配路径用例；③ §3.5 三项 P2（`dialect/mod.rs` 文档、`check_table_exists` 默认实现、PG 版本自增断言）全部关闭；④ ~~MySQL 执行后端 + MySQL 集成测试转「跨模块请求」~~ → **2026-10-31 二轮已全部落地**（`feature = "mysql-executor"` + `tests/mysql_integration_tests.rs`，见文末「二轮收口记录」）；⑤ `in_transaction` 前置约束的最终文档措辞已在 `src/backend/mod.rs` 定稿。明细见文末收口记录。
+
+## 2026-12-23 第六批迁移（batch6）
+
+- **范围**：Java `dba58d730..7078e2329`，本模块涉及 `9f5898b5c`（精确查询 / 前缀列举 / 批量读）。
+- **JDBC-24（已完成）**：`crates/agentscope-extensions-jdbc/src/dialect/store_dialect.rs` 新增 `store_search_exact`、`store_list_keys`、`like_pattern`、`store_requires_point_reads_for_batch`、`store_batch_select`，旧 `store_search` 标记 deprecated；`src/store/jdbc_store.rs` exact search、`supports_native_key_listing=true`、`list_keys`、`get_many`（500 分块 + point-read 回退，失败不缓存探测结果）。vendor：MySQL 字节级 SQL（`utf8_projection`/`utf8_comparison`，namespace 与 IN 值用 `JSON_UNQUOTE(JSON_QUOTE(CONVERT(CAST(? AS BINARY) USING utf8mb4)))`）、PG `pg_attribute` 类型探测 + `COLLATE "C"` 范围/LIKE、SQLite `instr(CAST(... AS BLOB))`、H2 `CAST(? AS VARCHAR)`/`INSTR`。
+- **裁定/差异**：PG 索引引导/savepoint 未移植。
+- **修复记录**：`mysql_store_batch_select_binds_utf8_bytes` 测试期望的 namespace 条件对齐 Java（加 `JSON_UNQUOTE(JSON_QUOTE(...))`）；清理 `jdbc_store.rs` 未使用 import。
+- **验证**：`cargo test -p agentscope-extensions-jdbc --no-fail-fast -j 2` 全绿（`dialect_sql_tests` 72 passed，`store_tests` 等全绿）；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。

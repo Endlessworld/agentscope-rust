@@ -328,3 +328,9 @@
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/JDBC__MIGRATION_HISTORY.md`](./history/JDBC__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| JDBC-24 | `9f5898b5c` | 已完成 | `crates/agentscope-extensions-jdbc/src/dialect/store_dialect.rs` 新增 `store_search_exact`、`store_list_keys`、`like_pattern`、`store_requires_point_reads_for_batch`、`store_batch_select`，旧 `store_search` 标记 deprecated；`src/store/jdbc_store.rs` exact search、`supports_native_key_listing=true`、`list_keys`、`get_many`（500 分块 + point-read 回退，失败不缓存探测结果）。vendor：MySQL 字节级 SQL（`utf8_projection`/`utf8_comparison`，namespace 与 IN 值用 `JSON_UNQUOTE(JSON_QUOTE(CONVERT(CAST(? AS BINARY) USING utf8mb4)))`）、PG `pg_attribute` 类型探测 + `COLLATE "C"` 范围/LIKE、SQLite `instr(CAST(... AS BLOB))`、H2 `CAST(? AS VARCHAR)`/`INSTR`。**裁定/差异**：PG 索引引导/savepoint 未移植 | `cargo test -p agentscope-extensions-jdbc --no-fail-fast -j 2` 全绿（`dialect_sql_tests` 72 passed，`store_tests` 等全绿）；修复记录：`mysql_store_batch_select_binds_utf8_bytes` 测试期望的 namespace 条件对齐 Java（加 `JSON_UNQUOTE(JSON_QUOTE(...))`），清理 `jdbc_store.rs` 未使用 import |
