@@ -93,9 +93,18 @@ fn text_delta(text: &str) -> AgentEvent {
 }
 
 fn finished() -> AgentEvent {
+    finished_with("success", None)
+}
+
+/// A `subagent_finished` frame carrying the outcome the harness emits for a child that did not
+/// end normally (`cancelled` / `error`).
+fn finished_with(outcome: &str, error: Option<&str>) -> AgentEvent {
     let mut fields = serde_json::Map::new();
     fields.insert("kind".to_string(), serde_json::json!("subagent_finished"));
-    fields.insert("outcome".to_string(), serde_json::json!("success"));
+    fields.insert("outcome".to_string(), serde_json::json!(outcome));
+    if let Some(error) = error {
+        fields.insert("error".to_string(), serde_json::json!(error));
+    }
     AgentEvent::with_fields(AgentEventType::Custom, fields)
 }
 
@@ -482,6 +491,179 @@ async fn a_live_child_is_reported_as_an_open_session() {
                     .block_task()
                     .await?;
                 assert_eq!(status.status, SessionStatus::Open);
+                Ok(())
+            },
+        )
+        .await
+        .expect("client run");
+    let _ = agent_task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A child whose task was cancelled (the harness drop guard emits `outcome: cancelled`) must
+/// close its card with the cancelled stop reason, otherwise the client keeps it spinning.
+#[tokio::test]
+async fn a_cancelled_child_closes_its_card_with_the_cancelled_stop_reason() {
+    let root = fresh_root("subagent_cancelled");
+    let (agent, sink) = agent_with_captured_channel(&root);
+    let (agent_channel, client_channel) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.run_with_transport(agent_channel).await });
+
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_notifications = Arc::clone(&seen);
+    let root_for_client = root.clone();
+
+    Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let Ok(value) = serde_json::to_value(&notification) {
+                    seen_notifications.lock().unwrap().push(value);
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            client_channel,
+            |connection: ConnectionTo<Agent>| async move {
+                connection
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new().subagents(SubagentCapabilities::new()),
+                        ),
+                    )
+                    .block_task()
+                    .await?;
+                let session_id = connection
+                    .send_request(NewSessionRequest::new(root_for_client.clone()))
+                    .block_task()
+                    .await?
+                    .session_id;
+                connection
+                    .send_request(PromptRequest::new(
+                        session_id.clone(),
+                        vec![ContentBlock::Text(TextContent::new("hi"))],
+                    ))
+                    .block_task()
+                    .await?;
+
+                let parent = session_id.to_string();
+                let events = sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .expect("the session factory received the subagent channel");
+                events
+                    .send(frame(CHILD, exposure(CHILD, "探索仓库结构")))
+                    .expect("frames are accepted");
+                events
+                    .send(frame(CHILD, text_delta("partial work")))
+                    .expect("frames are accepted");
+                events
+                    .send(frame(CHILD, finished_with("cancelled", None)))
+                    .expect("frames are accepted");
+
+                let frames = wait_for(&seen, |frames| {
+                    subagent_frames(frames)
+                        .iter()
+                        .any(|frame| frame["update"]["state"]["state"] == "idle")
+                })
+                .await;
+                let idle = subagent_frames(&frames)
+                    .into_iter()
+                    .find(|frame| frame["update"]["state"]["state"] == "idle")
+                    .expect("the idle frame closes the card");
+                assert_eq!(idle["sessionId"], parent.as_str());
+                assert_eq!(idle["update"]["sessionId"], CHILD);
+                assert_eq!(idle["update"]["state"]["stopReason"], "cancelled");
+                Ok(())
+            },
+        )
+        .await
+        .expect("client run");
+    let _ = agent_task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A child whose turn panicked closes its card with the error stop reason and the panic text,
+/// so the client neither keeps the card running nor guesses why it stopped.
+#[tokio::test]
+async fn a_failed_child_closes_its_card_with_the_error_stop_reason() {
+    let root = fresh_root("subagent_failed");
+    let (agent, sink) = agent_with_captured_channel(&root);
+    let (agent_channel, client_channel) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.run_with_transport(agent_channel).await });
+
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_notifications = Arc::clone(&seen);
+    let root_for_client = root.clone();
+
+    Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let Ok(value) = serde_json::to_value(&notification) {
+                    seen_notifications.lock().unwrap().push(value);
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            client_channel,
+            |connection: ConnectionTo<Agent>| async move {
+                connection
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new().subagents(SubagentCapabilities::new()),
+                        ),
+                    )
+                    .block_task()
+                    .await?;
+                let session_id = connection
+                    .send_request(NewSessionRequest::new(root_for_client.clone()))
+                    .block_task()
+                    .await?
+                    .session_id;
+                connection
+                    .send_request(PromptRequest::new(
+                        session_id.clone(),
+                        vec![ContentBlock::Text(TextContent::new("hi"))],
+                    ))
+                    .block_task()
+                    .await?;
+
+                let events = sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .expect("the session factory received the subagent channel");
+                events
+                    .send(frame(CHILD, exposure(CHILD, "探索仓库结构")))
+                    .expect("frames are accepted");
+                events
+                    .send(frame(
+                        CHILD,
+                        finished_with("error", Some("the subagent turn panicked")),
+                    ))
+                    .expect("frames are accepted");
+
+                let frames = wait_for(&seen, |frames| {
+                    subagent_frames(frames)
+                        .iter()
+                        .any(|frame| frame["update"]["state"]["state"] == "idle")
+                })
+                .await;
+                let idle = subagent_frames(&frames)
+                    .into_iter()
+                    .find(|frame| frame["update"]["state"]["state"] == "idle")
+                    .expect("the idle frame closes the card");
+                assert_eq!(idle["update"]["state"]["stopReason"], "error");
+                assert_eq!(
+                    idle["update"]["state"]["error"]["message"],
+                    "the subagent turn panicked"
+                );
                 Ok(())
             },
         )
