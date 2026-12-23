@@ -384,6 +384,71 @@ impl Drop for FinishedOnDrop {
     }
 }
 
+/// Closes the child's activity on the host's subagent channel when the future is dropped before
+/// it can do so itself.
+///
+/// `task_cancel` (and `end_spawn`, a session cancel) aborts the background task, which drops the
+/// `run_child_turn` future: the trailing `subagent_finished` frame never goes out and the host
+/// keeps rendering the child as running (its routing table, card and background-task set never
+/// hear that it stopped). The guard sends that frame on every exit path, exactly once: the
+/// normal path sends it itself and disarms the guard.
+struct SubagentFinishedOnDrop {
+    sink: Option<SubagentEventSink>,
+    parent_session: Option<String>,
+    child_session: String,
+    source: String,
+    armed: bool,
+}
+
+impl SubagentFinishedOnDrop {
+    /// Builds the guard for one child turn; with no host sink it is inert.
+    fn new(
+        sink: &Option<SubagentEventSink>,
+        parent_session: &Option<String>,
+        child_session: &str,
+        source: String,
+    ) -> Self {
+        Self {
+            sink: sink.clone(),
+            parent_session: parent_session.clone(),
+            child_session: child_session.to_string(),
+            source,
+            armed: sink.is_some(),
+        }
+    }
+
+    fn send(&mut self, outcome: &Result<String>, timed_out: bool) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(events) = &self.sink {
+            let _ = events.send(SubagentFrame {
+                parent_session: self.parent_session.clone(),
+                child_session: self.child_session.clone(),
+                event: finished_event(outcome, timed_out).with_source(self.source.clone()),
+            });
+        }
+    }
+}
+
+impl Drop for SubagentFinishedOnDrop {
+    fn drop(&mut self) {
+        // A panic unwinds the future through this guard too; the host must see a failure
+        // rather than a cancel.
+        let outcome = if std::thread::panicking() {
+            Err(agentscope_core::Error::Tool(
+                "the subagent turn panicked".to_string(),
+            ))
+        } else {
+            Err(agentscope_core::Error::Cancelled(
+                "the subagent task was cancelled".to_string(),
+            ))
+        };
+        self.send(&outcome, false);
+    }
+}
+
 impl AgentSpawnTool {
     pub fn new(manager: Arc<DefaultAgentManager>) -> Self {
         Self {
@@ -912,6 +977,18 @@ impl AgentSpawnTool {
             let turn_lock = self.turn_lock(&key);
             let task_child_session = child_session.clone();
             let host_session = parent.clone();
+            // Built before the task is spawned: an abort before its first poll still sends the
+            // closing frame (the guard lives inside the future from creation).
+            let closing = SubagentFinishedOnDrop::new(
+                &events,
+                &host_session,
+                &task_child_session,
+                child_source_path(
+                    host_session.as_deref(),
+                    agent.agent_id(),
+                    &task_child_session,
+                ),
+            );
             let spec = TaskRunSpec::Adopted {
                 future: tokio::spawn(async move {
                     let _release = FinishedOnDrop {
@@ -935,6 +1012,7 @@ impl AgentSpawnTool {
                             events,
                             pinned_model,
                             child_budget,
+                            Some(closing),
                         ),
                     ))
                     .await;
@@ -1279,6 +1357,18 @@ impl Tool for AgentSpawnTool {
             let finished_key = key;
             let event_sink = self.event_sink.clone();
             let task_child_session = child_session.clone();
+            // Built before the task is spawned: an abort before its first poll still sends the
+            // closing frame (the guard lives inside the future from creation).
+            let closing = SubagentFinishedOnDrop::new(
+                &event_sink,
+                &parent,
+                &task_child_session,
+                child_source_path(
+                    parent.as_deref(),
+                    exec_agent.agent_id(),
+                    &task_child_session,
+                ),
+            );
             let pinned_model = if pins_parent_model {
                 self.model_slot.as_ref().and_then(|slot| slot.get())
             } else {
@@ -1308,6 +1398,7 @@ impl Tool for AgentSpawnTool {
                         event_sink,
                         pinned_model,
                         child_budget,
+                        Some(closing),
                     )
                     .await
                 }),
@@ -1416,6 +1507,7 @@ async fn run_child_turn(
     sink: Option<SubagentEventSink>,
     pinned_model: Option<Arc<dyn Model>>,
     budget: ChildTurnBudget,
+    closing: Option<SubagentFinishedOnDrop>,
 ) -> Result<String> {
     /// How the watchdog stopped: the turn finished, or its budget ran out.
     enum Exit {
@@ -1424,9 +1516,17 @@ async fn run_child_turn(
     }
 
     let mut timed_out = false;
-    // Every frame names the spawned instance: two children of the same type under one parent
-    // must stay apart in the host's rendering (Java `buildSourcePath`).
-    let source = child_source_path(parent.as_deref(), agent.agent_id(), &child_session);
+    // The background caller builds the guard before spawning its task, so an abort that lands
+    // before this future is first polled (or while it waits for the turn lock) still sends the
+    // closing frame. Direct callers (tests) get one built here.
+    let mut closing = closing.unwrap_or_else(|| {
+        SubagentFinishedOnDrop::new(
+            &sink,
+            &parent,
+            &child_session,
+            child_source_path(parent.as_deref(), agent.agent_id(), &child_session),
+        )
+    });
     // Only a streaming turn reports progress: without a sink there is nothing to refresh the
     // idle window with, so such a turn is bounded by `total` alone.
     let refreshed_by_events = sink.is_some();
@@ -1503,13 +1603,7 @@ async fn run_child_turn(
             .await
         }
     };
-    if let Some(events) = &sink {
-        let _ = events.send(SubagentFrame {
-            parent_session: parent,
-            child_session,
-            event: finished_event(&outcome, timed_out).with_source(source),
-        });
-    }
+    closing.send(&outcome, timed_out);
     outcome
 }
 
@@ -1889,6 +1983,14 @@ impl Tool for AgentSendTool {
         let live = Arc::clone(&self.spawn.live);
         let finished_key = key.clone();
         let turn_lock = self.spawn.turn_lock(&key);
+        // Built before the task is spawned: an abort before its first poll, or while it waits
+        // for the turn lock, still sends the closing frame.
+        let closing = SubagentFinishedOnDrop::new(
+            &events,
+            &host_session,
+            &child_session,
+            child_source_path(host_session.as_deref(), agent.agent_id(), &child_session),
+        );
         let spec = TaskRunSpec::Adopted {
             future: tokio::spawn(async move {
                 // A follow-up turn reuses the entry (so `touch` cleared `finished`); release
@@ -1917,6 +2019,7 @@ impl Tool for AgentSendTool {
                         events,
                         pinned_model,
                         child_budget,
+                        Some(closing),
                     )))
                     .await;
                 match outcome {
@@ -2176,6 +2279,7 @@ mod tests {
             None,
             None,
             ChildTurnBudget::default(),
+            None,
         )
         .await
         .expect("the replayed turn must succeed");
@@ -2234,6 +2338,7 @@ mod tests {
             None,
             None,
             ChildTurnBudget::default(),
+            None,
         )
         .await
         .expect_err("a non-journal failure must propagate");
@@ -2364,6 +2469,7 @@ mod tests {
             None,
             None,
             ChildTurnBudget::default(),
+            None,
         )
         .await
         .expect("the spawn path settles the leftover outcome instead of reporting it");
@@ -2472,6 +2578,7 @@ mod tests {
             Some(tx),
             None,
             ChildTurnBudget::default(),
+            None,
         )
         .await
         .expect("the child turn succeeds");
@@ -2672,6 +2779,7 @@ mod tests {
             None,
             None,
             ChildTurnBudget::default(),
+            None,
         )
         .await
         .expect("the child turn succeeds");
@@ -2737,6 +2845,7 @@ mod tests {
                 total: Some(Duration::from_millis(50)),
                 idle: DEFAULT_CHILD_TURN_IDLE_TIMEOUT,
             },
+            None,
         )
         .await
         .expect("a turn past its budget is reported, not raised as an error");
@@ -2848,6 +2957,7 @@ mod tests {
                 total: Some(Duration::from_secs(30)),
                 idle: Duration::from_millis(100),
             },
+            None,
         )
         .await
         .expect("a progressing turn succeeds");
@@ -2882,6 +2992,7 @@ mod tests {
                 total: Some(Duration::from_secs(30)),
                 idle: Duration::from_millis(50),
             },
+            None,
         )
         .await
         .expect("an expired turn is a normal result");

@@ -1,7 +1,7 @@
 //! Wiring tests for `HarnessAgent::build()`: the spawn/send/list agent tools must be
 //! registered on the toolkit and declarations must materialise into callable leaf
 //! subagents (mirrors Java `buildSubagentEntries` + `SubagentsMiddleware.getTools()`).
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use agentscope_core::agent::{Agent, RuntimeContext, StreamOptions};
@@ -1143,4 +1143,120 @@ async fn the_wakeup_guard_sees_both_task_results_and_inbox_hints() {
         !agent.has_pending_background_work(&ctx).await,
         "a delivered result leaves nothing to wake for"
     );
+}
+
+/// Reports when it was called and then never answers: keeps the child's turn running until the
+/// task is cancelled.
+struct HangingModel {
+    entered: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Model for HangingModel {
+    fn stream(
+        &self,
+        _messages: Vec<Msg>,
+        _tools: Vec<ToolSchema>,
+        _options: GenerateOptions,
+    ) -> futures::stream::BoxStream<'_, agentscope_core::error::Result<ChatResponse>> {
+        self.entered.store(true, Ordering::SeqCst);
+        Box::pin(futures::stream::pending())
+    }
+
+    fn model_name(&self) -> &str {
+        "hanging"
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_child_closes_its_activity_on_the_subagent_channel() {
+    // `task_cancel` aborts the child's background task, dropping its turn future; the host still
+    // has to hear that the child stopped, otherwise its card stays "running" forever.
+    let dir = temp_dir("cancelled-frame");
+    let entered = Arc::new(AtomicBool::new(false));
+    let (events, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    let agent = HarnessAgent::builder()
+        .name("main")
+        .model(Arc::new(HangingModel {
+            entered: entered.clone(),
+        }))
+        .cwd(dir.to_path_buf())
+        .workspace(dir.join("ws"))
+        .max_iters(2)
+        .subagent(SubagentDeclaration::new("worker", "does work", "You work."))
+        .subagent_events(events)
+        .build();
+    let ctx = ToolExecutionContext {
+        runtime: serde_json::Map::from_iter([(
+            "sessionId".to_string(),
+            serde_json::Value::String("sess-1".to_string()),
+        )]),
+        ..Default::default()
+    };
+    let started = agent
+        .toolkit()
+        .get_tool("agent_spawn")
+        .expect("agent_spawn registered")
+        .call(
+            args(&[
+                ("agent", serde_json::json!("worker")),
+                ("prompt", serde_json::json!("go")),
+            ]),
+            ctx.clone(),
+        )
+        .await
+        .expect("spawn ok")
+        .text_content();
+    let task_id = task_id_of(&started);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !entered.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the child reached its model call");
+    let cancelled = agent
+        .toolkit()
+        .get_tool("task_cancel")
+        .expect("task_cancel registered")
+        .call(args(&[("task_id", serde_json::json!(task_id))]), ctx)
+        .await
+        .expect("task_cancel ok")
+        .text_content();
+    assert!(cancelled.contains("status: cancel"), "out: {cancelled}");
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(frame) = frames.recv().await {
+            let data = frame.event.data();
+            if data.fields.get("kind").and_then(|v| v.as_str()) == Some("subagent_finished") {
+                return data.fields.clone();
+            }
+        }
+        panic!("the channel closed without a subagent_finished frame");
+    })
+    .await
+    .expect("a subagent_finished frame arrived");
+    assert_eq!(
+        finished["outcome"],
+        serde_json::json!("cancelled"),
+        "fields: {finished:?}"
+    );
+    // Exactly once: nothing else closes the child after its closing frame.
+    let duplicate = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        while let Some(frame) = frames.recv().await {
+            if frame
+                .event
+                .data()
+                .fields
+                .get("kind")
+                .and_then(|v| v.as_str())
+                == Some("subagent_finished")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(!duplicate, "the child must close exactly once");
 }
