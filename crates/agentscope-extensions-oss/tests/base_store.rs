@@ -273,6 +273,40 @@ fn store_with(client: Arc<dyn OssClient>) -> OssStore {
 }
 
 #[test]
+fn list_keys_filters_sorts_and_paginates() {
+    // Page cap 2 forces a multi-page listing even for a handful of objects.
+    let client = Arc::new(InMemoryOssClient::with_page_size(2));
+    let s = store(client);
+    for key in ["a", "a.txt", "b.txt", "c.txt"] {
+        s.put(&ns(), key, value());
+    }
+
+    assert_eq!(
+        s.list_keys(&ns(), None, 10, 0),
+        vec!["a", "a.txt", "b.txt", "c.txt"]
+    );
+    // "a." matches only the `.json` suffix of item "a", whose restored key is not
+    // under the requested prefix.
+    assert_eq!(s.list_keys(&ns(), Some("a."), 10, 0), vec!["a.txt"]);
+    assert_eq!(s.list_keys(&ns(), None, 2, 1), vec!["a.txt", "b.txt"]);
+    assert_eq!(s.list_keys(&ns(), Some("b"), 10, 0), vec!["b.txt"]);
+    assert!(s.list_keys(&ns(), None, 0, 0).is_empty());
+    assert!(s.list_keys(&ns(), None, 10, 9).is_empty());
+    // `.version` sidecars never surface as keys.
+    assert!(s
+        .list_keys(&ns(), None, 10, 0)
+        .iter()
+        .all(|k| !k.ends_with(".version")));
+}
+
+#[test]
+fn base_store_reports_key_normalization_without_native_key_listing() {
+    let s = store(common::mem_client());
+    assert!(s.normalizes_keys());
+    assert!(!s.supports_native_key_listing());
+}
+
+#[test]
 fn search_strict_errors_when_listed_key_is_outside_namespace_prefix() {
     let s = store_with(Arc::new(OutsidePrefixClient));
 

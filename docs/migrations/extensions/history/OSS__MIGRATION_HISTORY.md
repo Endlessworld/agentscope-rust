@@ -370,3 +370,11 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 > **2026-10-31 Round 2 实测（本子智能体，`cargo test -p agentscope-extensions-oss -j 2 --no-fail-fast`）**：默认 **82 passed / 0 failed / EXIT=0 + 1 doc-test**（lib 内联 2 + `agent_state_store` 18 + `base_store` 17 + `conditional_writes` 6 + `guard_and_distributed` 7 + `pagination` 13 + `snapshot` 7 + `strict_errors` 12；`async_bridge`/`s3*` 在默认下 0 例）；`--features s3` **107 passed / 0 failed / EXIT=0 + 2 doc-test**（再加 lib 内联 4 + `s3` 7 + `s3_conditional` 6 + `s3_resilience` 5 + `async_bridge` 3）。
 
 > 2026-10-31 复核归并：本节为 OSS 模块全部「不迁移 / 行为不同」项的集中清单，与 §3.5 缺口编号互不重叠。
+
+## 2026-12-23 第六批迁移（batch6）
+
+- **范围**：Java `dba58d730..7078e2329`，本模块涉及 `bd308edb1`（B3）与 `9f5898b5c`。
+- **OSS-21（已完成）**：`crates/agentscope-extensions-oss/src/base_store.rs` `normalizes_keys()` 返回 `true`；测试 `normalizes_leading_slashes_in_keys` 及集成测试 `base_store_reports_key_normalization_without_native_key_listing`。
+- **OSS-22（已完成）**：`base_store.rs` 抽 `list_data_keys(prefix, wanted, matches)` 有界流式列举（恢复 `LIST_OVERSCAN=2`，按剩余所需键数请求 `list_page`，收集到 offset+limit 个匹配项即停，越界 key 报 Backend 错误）+ `list_keys`；保留分页效率（修复重写后 `pagination` 测试失败）。
+- **差异**：无。
+- **验证**：`cargo test -p agentscope-extensions-oss --no-fail-fast -j 2` 全绿（`base_store` 19、`pagination` 16 passed）；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。

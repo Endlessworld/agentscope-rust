@@ -184,3 +184,10 @@ ust_mcp_sdk::error::SdkResult 未使用导入、ExposedSession dead_code、gent
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/OSS__MIGRATION_HISTORY.md`](./history/OSS__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| OSS-21 | `bd308edb1`（B3） | 已完成 | `crates/agentscope-extensions-oss/src/base_store.rs`：`normalizes_keys()` 返回 `true` | `normalizes_leading_slashes_in_keys`、集成测试 `base_store_reports_key_normalization_without_native_key_listing` |
+| OSS-22 | `9f5898b5c` | 已完成 | `base_store.rs` 抽 `list_data_keys(prefix, wanted, matches)` 有界流式列举（恢复 `LIST_OVERSCAN=2`，按剩余所需键数请求 `list_page`，收集到 offset+limit 个匹配项即停，越界 key 报 Backend 错误）+ `list_keys`；保留分页效率（修复重写后 `pagination` 测试失败） | `cargo test -p agentscope-extensions-oss --no-fail-fast -j 2` 全绿（`base_store` 19、`pagination` 16 passed） |

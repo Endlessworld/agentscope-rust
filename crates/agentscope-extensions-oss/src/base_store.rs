@@ -51,8 +51,8 @@ pub const DEFAULT_KEY_PREFIX: &str = "agentscope/store/";
 const JSON_SUFFIX: &str = ".json";
 const VERSION_SUFFIX: &str = ".version";
 
-/// Keys requested per listing call in [`OssStore::search_strict`], relative to the number
-/// of items still needed (an item is two objects: `{key}.json` + `{key}.version`).
+/// Keys requested per listing call relative to the number of items still needed
+/// (an item is two objects: `{key}.json` + `{key}.version`).
 const LIST_OVERSCAN: usize = 2;
 
 /// Upper bound of a single listing request (S3/OSS page limit).
@@ -101,6 +101,12 @@ impl BaseStore for OssStore {
         }
     }
 
+    /// Object keys are built from [`strip_leading_slashes`] of the item key, so
+    /// `/x` and `x` address the same object.
+    fn normalizes_keys(&self) -> bool {
+        true
+    }
+
     fn search(&self, namespace: &[String], limit: usize, offset: usize) -> Vec<StoreItem> {
         // `BaseStore::search` cannot report failures, so the strict variant is
         // used and errors degrade to an empty page *with a log* — never to
@@ -112,6 +118,55 @@ impl BaseStore for OssStore {
                 Vec::new()
             }
         }
+    }
+
+    /// Lists item keys under `prefix` from the physical `{namespace}{prefix}` listing.
+    ///
+    /// The physical prefix can match only the `.json` suffix of a shorter key (e.g. prefix
+    /// `a.` matches `a.json`), so the restored key is filtered again. Object keys are not
+    /// treated as an exact-namespace boundary here, hence `supports_native_key_listing` stays
+    /// `false`.
+    fn list_keys(
+        &self,
+        namespace: &[String],
+        prefix: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        // Object keys strip leading slashes from the item key (see `strip_leading_slashes`
+        // at the write sites), so the prefix must be stripped too or `/notes/` never
+        // matches object `notes/…`.
+        let key_prefix = strip_leading_slashes(prefix.unwrap_or(""));
+        let key_prefix = key_prefix.as_str();
+        let ns_prefix = self.namespace_prefix(namespace);
+        let physical_prefix = format!("{ns_prefix}{key_prefix}");
+        let data_keys =
+            match self.list_data_keys(&physical_prefix, offset.saturating_add(limit), |data_key| {
+                data_key
+                    .strip_prefix(ns_prefix.as_str())
+                    .and_then(|k| k.strip_suffix(JSON_SUFFIX))
+                    .is_some_and(|item_key| item_key.starts_with(key_prefix))
+            }) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to list keys");
+                    return Vec::new();
+                }
+            };
+        data_keys
+            .into_iter()
+            .filter_map(|data_key| {
+                data_key
+                    .strip_prefix(ns_prefix.as_str())
+                    .and_then(|k| k.strip_suffix(JSON_SUFFIX))
+                    .map(str::to_string)
+            })
+            .skip(offset)
+            .take(limit)
+            .collect()
     }
 
     fn delete(&self, namespace: &[String], key: &str) {
@@ -261,6 +316,51 @@ impl OssStore {
         self.client.delete(&version_key)
     }
 
+    /// Lists `.json` data object keys under `prefix` until `wanted` keys accepted by
+    /// `matches` are collected, asking each listing call for no more than the remaining
+    /// work needs; a listed key outside `prefix` is a backend inconsistency
+    /// (`OssError::Backend`), mirroring Java's unchecked `substring`.
+    fn list_data_keys<F>(&self, prefix: &str, wanted: usize, matches: F) -> OssResult<Vec<String>>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut data_keys: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let remaining = wanted.saturating_sub(data_keys.len());
+            let max_keys = remaining
+                .saturating_mul(LIST_OVERSCAN)
+                .clamp(1, MAX_KEYS_PER_LIST);
+            let page = self.client.list_page(prefix, max_keys, token.as_deref())?;
+            for object in page.objects {
+                let key = object.key;
+                // Only `.json` payloads are items; `.version` sidecars are excluded.
+                // (A `.list.json` payload can only appear under a state-store prefix,
+                // never under this store's namespace prefix.)
+                if !key.ends_with(JSON_SUFFIX) || key.ends_with(VERSION_SUFFIX) {
+                    continue;
+                }
+                if !key.starts_with(prefix) {
+                    return Err(OssError::Backend(format!(
+                        "listed object key '{key}' is outside namespace prefix '{prefix}'"
+                    )));
+                }
+                if matches(&key) {
+                    data_keys.push(key);
+                }
+            }
+            if !page.truncated || data_keys.len() >= wanted {
+                break;
+            }
+            match page.next_token {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        data_keys.sort();
+        Ok(data_keys)
+    }
+
     /// Searches `namespace` and returns a page of items, **propagating backend
     /// errors**.
     ///
@@ -285,42 +385,10 @@ impl OssStore {
             return Ok(Vec::new());
         }
         let prefix = self.namespace_prefix(namespace);
-        // Stop listing as soon as `offset + limit` items are in hand: the backend has no
-        // offset, so keys before `offset` must be walked, but there is no reason to list
-        // (and keep) the whole namespace.
-        let wanted = offset.saturating_add(limit);
-
-        let mut data_keys: Vec<String> = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let remaining = wanted.saturating_sub(data_keys.len());
-            // Each item is two objects (`{key}.json` + `{key}.version`), so overscanning
-            // by the item count keeps the usual case down to one request.
-            let max_keys = remaining
-                .saturating_mul(LIST_OVERSCAN)
-                .clamp(1, MAX_KEYS_PER_LIST);
-            let page = self.client.list_page(&prefix, max_keys, token.as_deref())?;
-            data_keys.extend(
-                page.objects
-                    .into_iter()
-                    .map(|object| object.key)
-                    // Only `.json` payloads are items; `.version` sidecars are excluded.
-                    // (A `.list.json` payload can only appear under a state-store prefix,
-                    // never under this store's namespace prefix.)
-                    .filter(|key| key.ends_with(JSON_SUFFIX) && !key.ends_with(VERSION_SUFFIX)),
-            );
-            if !page.truncated || data_keys.len() >= wanted {
-                break;
-            }
-            match page.next_token {
-                Some(next) => token = Some(next),
-                None => break,
-            }
-        }
-        data_keys.sort();
+        let data_keys = self.list_data_keys(&prefix, offset.saturating_add(limit), |_| true)?;
 
         let start = offset.min(data_keys.len());
-        let end = (start + limit).min(data_keys.len());
+        let end = start.saturating_add(limit).min(data_keys.len());
         let page = &data_keys[start..end];
 
         let mut items = Vec::with_capacity(page.len());
@@ -462,5 +530,45 @@ impl OssStoreBuilder {
             bucket_name,
             key_prefix,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::InMemoryOssClient;
+
+    #[test]
+    fn normalizes_leading_slashes_in_keys() {
+        let s = OssStore::builder()
+            .client(Arc::new(InMemoryOssClient::new()))
+            .bucket_name("test-bucket")
+            .build()
+            .unwrap();
+        assert!(s.normalizes_keys());
+        assert!(!s.supports_native_key_listing());
+    }
+
+    #[test]
+    fn list_keys_strips_leading_slashes_from_the_prefix() {
+        let s = OssStore::builder()
+            .client(Arc::new(InMemoryOssClient::new()))
+            .bucket_name("test-bucket")
+            .build()
+            .unwrap();
+        let ns = vec!["sessions".to_string(), "s1".to_string()];
+        for key in ["notes/a.md", "notes/b.txt", "other.md"] {
+            let mut value = StoreValue::new();
+            value.insert("content".to_string(), serde_json::json!(key));
+            s.put(&ns, key, value);
+        }
+        // Object keys are written without leading slashes, so a routed `/notes/` prefix must be
+        // normalized the same way or it matches nothing.
+        assert_eq!(
+            s.list_keys(&ns, Some("/notes/"), 10, 0),
+            vec!["notes/a.md", "notes/b.txt"]
+        );
+        assert_eq!(s.list_keys(&ns, Some("/other"), 10, 0), vec!["other.md"]);
+        assert!(s.list_keys(&ns, Some("/absent/"), 10, 0).is_empty());
     }
 }
