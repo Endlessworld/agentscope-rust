@@ -477,3 +477,13 @@ cargo test -p agentscope-extensions-model
 > 本轮方法：枚举 7 个子模块的 Java 主代码文件（anthropic 13 / dashscope 29 / gemini 11 / ollama 22 / openai 53 / **openai-official 15** / e2e-tests 0，合计 **143**；§2.8 记 14 类为历史值，本轮补记 `tool/ResponsesToolHelper.java` 为第 15 个）并逐类映射到 Rust；Rust 侧 62 个 `.rs` 逐文件核对，关键行为用 2–3 个同义词 grep 交叉验证。测试密度**只引用 §1.1 既有实测（419 passed / 0 failed，另 5 个集成用例）与源码静态计数**，本轮未运行 cargo。
 
 > **2026-10-31 状态：本表已清零。** 原第 1–9 条全部落为「已完成」或「已完成（设计决定，不迁移）」；第 10–12 条为**跨模块需求**（不阻塞本 crate，纯记录）。
+
+## 2026-12-23 第六批迁移（batch6）
+
+### MODEL-47：xAI provider（Java `4ce52319a`）
+
+- **裁定**：破例新建 `XAiProvider`（其余厂商仍遵守「不建每厂商独立 provider」）。
+- **改动位置**：新增 `crates/agentscope-extensions-model/src/openai/xai.rs`（`XAiProvider`：复用 `OpenAiChatModel`、`XAI_API_KEY`、默认 `https://api.x.ai/v1`、`supports` 仅 `grok*`）；`src/openai/mod.rs`、`src/lib.rs`、`src/assembly.rs` 注册（位于 `OpenAiProvider` 之前，provider 数 7→8）。ACP 的 `grok→Responses` 保持不变。
+- **测试**：`openai::xai` 7 条离线测试；`assembly` 新增 `xai:grok-4.7` 解析测试。
+- **验证**：model 全部测试通过（lib 598，+7）。
+- **差异/简化**：未新增 wire 能力，仅在 provider 路由层复用既有 OpenAI Chat 适配。

@@ -58,6 +58,9 @@ use crate::common::{diagnostics, resolve_capabilities_with, usage, ModelMap};
 pub mod compat;
 pub mod reasoning_replay;
 pub mod schema_flatten;
+pub mod xai;
+
+pub use xai::XAiProvider;
 
 /// Connection-establishment timeout for the underlying HTTP client.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -866,8 +869,13 @@ impl ModelProvider for OpenAiProvider {
 }
 
 /// Builds a registry pre-populated with the default OpenAI-compatible provider.
+///
+/// `XAiProvider` is registered first: `OpenAiProvider` claims any model id, so a model id
+/// naming xAI would otherwise be routed to the OpenAI client (same order as
+/// `agentscope_extensions_model::full_registry`).
 pub fn default_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
+    registry.register(Arc::new(XAiProvider::new()));
     registry.register(Arc::new(OpenAiProvider::new()));
     registry
 }
@@ -5170,5 +5178,28 @@ mod tests {
         };
         assert_eq!(error.http_status_code(), Some(503));
         assert!(error.is_retryable(), "{error}");
+    }
+
+    #[test]
+    fn default_registry_routes_bare_grok_ids_to_xai_before_the_openai_catch_all() {
+        let registry = default_registry();
+        assert_eq!(registry.len(), 2, "xai + openai");
+        // An empty base provider id skips the `provider:model` split, so resolution walks the
+        // registry in registration order. `OpenAiProvider` claims every model id and builds
+        // without a key; `XAiProvider` requires `XAI_API_KEY`, so the key error proves xai came
+        // first (an openai fallback would resolve successfully instead).
+        let saved = std::env::var("XAI_API_KEY").ok();
+        std::env::remove_var("XAI_API_KEY");
+        let resolved = registry.resolve_with("grok-4", ModelCreationContext::new("", "grok-4"));
+        if let Some(value) = saved {
+            std::env::set_var("XAI_API_KEY", value);
+        }
+        let error = resolved.err().expect(
+            "the xai provider must claim a bare grok id first: the openai catch-all builds without a key",
+        );
+        assert!(
+            error.to_string().contains("XAI_API_KEY"),
+            "the xai provider's key error proves it claimed the id: {error}"
+        );
     }
 }

@@ -577,6 +577,8 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 | MODEL-X11 | 流式缺省 | `options.stream.unwrap_or(true)`（`src/openai/mod.rs:271`、`src/responses/mod.rs:343` 固定 `stream: Some(true)`） | Java `OpenAIChatModel.doStream0` 的局部缺省是 `false`（`OpenAIChatModel.java:122`–`123`），实际由 Builder 的 `stream=true`（`Builder` 字段）覆盖 | 与 Java 生效值一致且更直观；`Some(false)` 时 Rust 走 `create_byot` 非流式并省略 `stream_options`（用例 `non_stream_request_sets_stream_false_and_omits_stream_options`） |
 | MODEL-X12 | 测试策略 | 全离线：`MemoryTransport` 记录请求 + 金标字面量（DashScope 加密用 Java JCE 导出向量，`src/dashscope/crypto.rs`）+ `tests/registry_semantics.rs` 钉 registry 不变量 | Java 用 JUnit5 + Mockito + 部分 live e2e | 可在 CI 无密钥运行；金标双向交叉验证防「实现与测试同源一起错」 |
 
+> **例外备注（2026-12-23，MODEL-47）**：Java `4ce52319a` 的 xAI 支持裁定为**破例新建 `XAiProvider`**（`src/openai/xai.rs`，复用 `OpenAiChatModel`、`XAI_API_KEY`、默认 `https://api.x.ai/v1`、`supports` 仅 `grok*`，注册于 `OpenAiProvider` 之前）；除该例外外，其余厂商仍遵守「不建每厂商独立 provider」的口径（§4.2 第 3 条 / MODEL-X06、MODEL-X07）。
+
 ## 5. 执行约定（所有会话必须遵守）
 - 开工前：读本文件 + `docs/migrations/MIGRATION_GAP_TRACKER.md` + `git status`；确认 `cargo build -p agentscope-extensions-model` 基线。
 - 改动中：保持 `cargo build -p agentscope-extensions-model` / `cargo test -p agentscope-extensions-model` 通过。
@@ -601,3 +603,9 @@ cargo test  -p agentscope-extensions-model   -> 198 passed（2026-09-21）/ 236 
 
 - 落地位置在 **core**：`ModelRegistry` 属 core 的单实例 provider 表（本 crate 的 `full_registry()` 只是往它注册 provider），因此「词汇统一 + 未命中错误列出已安装 provider id」在 `agentscope-core/src/model/{mod,model,provider}.rs` 完成，本 crate 无需改动。
 - 未迁移的 Java registry 能力（命名实例、creation-context 轮换、解析缓存与驱逐、指纹漂移告警、多 provider 歧义报错）逐条理由见 `CORE__GAP_TRACKER.md` 的同一批次小节；核心不变式仍是「无缓存、`register` 覆盖同 id、`resolve` 每次新建实例」（§4.2 #11）。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 提交 | 结论 | Rust 位置 / 说明 | 测试 |
+|---|---|---|---|
+| `4ce52319a`（MODEL-47）xAI provider | **已完成**（裁定：破例新建 `XAiProvider`） | 新增 `crates/agentscope-extensions-model/src/openai/xai.rs`（`XAiProvider`，复用 `OpenAiChatModel`、`XAI_API_KEY`、默认 `https://api.x.ai/v1`、`supports` 仅 `grok*`）；`src/openai/mod.rs`、`src/lib.rs`、`src/assembly.rs` 注册（位于 `OpenAiProvider` 之前，provider 数 7→8）；ACP 的 `grok→Responses` 保持不变；§4.3.2 表后已补 MODEL-47 例外备注 | `openai::xai` 7 条离线测试；`assembly` 新增 `xai:grok-4.7` 解析测试；model 全部测试通过（lib 598，+7） |

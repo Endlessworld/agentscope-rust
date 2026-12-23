@@ -49,7 +49,7 @@ use crate::common::{ReqwestTransport, SharedTransport};
 use crate::dashscope::DashScopeModelProvider;
 use crate::gemini::GeminiModelProvider;
 use crate::ollama::OllamaModelProvider;
-use crate::openai::{OpenAiChatModel, OpenAiProvider};
+use crate::openai::{OpenAiChatModel, OpenAiProvider, XAiProvider};
 use crate::openai_official::{OpenAIOfficialModelProvider, OpenAIResponsesChatModel};
 use crate::responses::{OpenAiResponsesModel, OpenAiResponsesProvider};
 
@@ -232,6 +232,7 @@ pub fn full_registry(impls: ProtocolImplementations) -> ModelRegistry {
     registry.register(Arc::new(GeminiModelProvider::new()));
     registry.register(Arc::new(DashScopeModelProvider::new()));
     registry.register(Arc::new(OllamaModelProvider::new()));
+    registry.register(Arc::new(XAiProvider::new()));
     // `OpenAiProvider::supports` claims every id: keep it last.
     registry.register(Arc::new(OpenAiProvider::new()));
     registry
@@ -401,7 +402,7 @@ mod tests {
     #[test]
     fn full_registry_registers_every_provider() {
         let registry = full_registry(ProtocolImplementations::full_capability());
-        assert_eq!(registry.len(), 7);
+        assert_eq!(registry.len(), 8);
         for id in [
             "anthropic:claude-sonnet-4-5",
             "openai-official:gpt-5",
@@ -409,6 +410,7 @@ mod tests {
             "gemini:gemini-2.0-flash",
             "dashscope:qwen-max",
             "ollama:llama3",
+            "xai:grok-4.7",
             "openai:gpt-4o",
         ] {
             assert!(registry.can_resolve(id), "registry cannot resolve {id}");
