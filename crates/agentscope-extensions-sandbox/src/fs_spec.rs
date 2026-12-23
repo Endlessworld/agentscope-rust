@@ -384,6 +384,45 @@ impl SandboxClient for ClientHandle {
     }
 }
 
+/// Maximum diagnostic output length kept in sandbox failure messages, in characters.
+///
+/// Mirrors the Java `BaseSandboxFilesystem.MAX_DIAGNOSTIC_CHARS` (#4743).
+const MAX_DIAGNOSTIC_CHARS: usize = 1024;
+
+/// Characters kept from each end of an oversized diagnostic output.
+const PREVIEW_HALF: usize = MAX_DIAGNOSTIC_CHARS / 2;
+
+/// Builds the failure message for a sandbox file command response.
+///
+/// Mirrors the Java `BaseSandboxFilesystem.executeFailureMessage`: a truncated response is
+/// called out (and fails even at exit code 0 — the partial output cannot be trusted), and
+/// oversized output keeps its head and tail joined by `\n...\n`. Lengths are counted in
+/// characters so multi-byte UTF-8 text is never split.
+fn execute_failure_message(response: &ExecuteResponse, operation: &str, target: &str) -> String {
+    let mut prefix = format!("Error {operation} '{target}': ");
+    if response.truncated {
+        prefix.push_str("sandbox output was truncated");
+        if response.exit_code == 0 {
+            return prefix;
+        }
+        prefix.push_str("; ");
+    }
+    let detail = response.output.trim();
+    if detail.is_empty() {
+        return format!("{prefix}exit code {}", response.exit_code);
+    }
+    let chars: Vec<char> = detail.chars().collect();
+    if chars.len() > MAX_DIAGNOSTIC_CHARS {
+        let head: String = chars[..PREVIEW_HALF].iter().collect();
+        let tail: String = chars[chars.len() - PREVIEW_HALF..].iter().collect();
+        return format!(
+            "{prefix}exit code {}: {head}\n...\n{tail}",
+            response.exit_code
+        );
+    }
+    format!("{prefix}exit code {}: {detail}", response.exit_code)
+}
+
 /// Adapter projecting a live harness [`Sandbox`] onto the harness [`SandboxFilesystem`] trait.
 ///
 /// The harness provides `SandboxBackedFilesystem`, but that helper wraps an inner *filesystem*
@@ -516,13 +555,13 @@ impl SandboxFilesystemAdapter {
         &self,
         command: &str,
         context: &str,
+        target: &str,
         timeout_seconds: u64,
     ) -> Result<String> {
         let response = self.run(command, timeout_seconds).await?;
-        if response.exit_code != 0 {
-            return Err(Error::Tool(format!(
-                "sandbox {context} failed (exit {}): {}",
-                response.exit_code, response.output
+        if response.exit_code != 0 || response.truncated {
+            return Err(Error::Tool(execute_failure_message(
+                &response, context, target,
             )));
         }
         Ok(response.output)
@@ -856,7 +895,7 @@ impl Filesystem for SandboxFilesystemAdapter {
     async fn ls(&self, _ctx: &RuntimeContext, path: &str) -> Result<Vec<FileInfo>> {
         let absolute = self.resolve_path(path);
         let output = self
-            .run_checked(&build_ls_command(&absolute), "ls", 60)
+            .run_checked(&build_ls_command(&absolute), "ls", path, 60)
             .await?;
         Ok(parse_ls_output(&output, &self.workspace_root))
     }
@@ -884,7 +923,7 @@ impl Filesystem for SandboxFilesystemAdapter {
         // The fallback (no native file API) still has to preserve raw bytes: exec stdout is text,
         // so the window comes back base64-encoded and is decoded here (#3966).
         let command = build_read_base64_command(&absolute, offset, limit);
-        let output = self.run_checked(&command, "read", 60).await?;
+        let output = self.run_checked(&command, "read", path, 60).await?;
         Ok(file_data_from_bytes(&decode_base64_bytes(&output)?, 0, 0))
     }
 
@@ -900,13 +939,18 @@ impl Filesystem for SandboxFilesystemAdapter {
             }
         }
         if let Some(parent) = crate::workspace::parent_dir(&absolute) {
-            self.run_checked(&format!("mkdir -p {}", shell_quote(&parent)), "mkdir", 60)
-                .await?;
+            self.run_checked(
+                &format!("mkdir -p {}", shell_quote(&parent)),
+                "mkdir",
+                &parent,
+                60,
+            )
+            .await?;
         }
         // Chunked on purpose: a single `printf` carrying the whole file overflows the 32 KiB
         // single-argument limit of `exec` (Docker/Kubernetes `sh -c`) on larger files.
         let script = build_write_script(&absolute, content.as_bytes());
-        self.run_checked(&script, "write", 60).await?;
+        self.run_checked(&script, "write", path, 60).await?;
         Ok(())
     }
 
@@ -971,11 +1015,13 @@ impl Filesystem for SandboxFilesystemAdapter {
             shell_quote(&target)
         );
         let response = self.run(&command, 60).await?;
-        // grep exits 1 on "no matches" — not an error for the caller.
-        if response.exit_code > 1 {
-            return Err(Error::Tool(format!(
-                "sandbox grep failed (exit {}): {}",
-                response.exit_code, response.output
+        // grep exits 1 on "no matches" — not an error for the caller; a truncated capture is
+        // incomplete even when it exited cleanly, so it is still a failure.
+        if response.exit_code > 1 || response.truncated {
+            return Err(Error::Tool(execute_failure_message(
+                &response,
+                "grep",
+                path.unwrap_or("."),
             )));
         }
         Ok(parse_grep_output(&response.output))
@@ -990,10 +1036,9 @@ impl Filesystem for SandboxFilesystemAdapter {
         let target = self.resolve_path(path);
         let command = build_glob_command(&target, pattern);
         let response = self.run(&command, 60).await?;
-        if response.exit_code > 1 {
-            return Err(Error::Tool(format!(
-                "sandbox glob failed (exit {}): {}",
-                response.exit_code, response.output
+        if response.exit_code > 1 || response.truncated {
+            return Err(Error::Tool(execute_failure_message(
+                &response, "glob", path,
             )));
         }
         Ok(parse_ls_output(&response.output, &self.workspace_root))
@@ -1001,8 +1046,13 @@ impl Filesystem for SandboxFilesystemAdapter {
 
     async fn delete(&self, _ctx: &RuntimeContext, path: &str) -> Result<()> {
         let absolute = self.resolve_path(path);
-        self.run_checked(&format!("rm -rf {}", shell_quote(&absolute)), "delete", 60)
-            .await?;
+        self.run_checked(
+            &format!("rm -rf {}", shell_quote(&absolute)),
+            "delete",
+            path,
+            60,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1010,12 +1060,18 @@ impl Filesystem for SandboxFilesystemAdapter {
         let src = self.resolve_path(from);
         let dst = self.resolve_path(to);
         if let Some(parent) = crate::workspace::parent_dir(&dst) {
-            self.run_checked(&format!("mkdir -p {}", shell_quote(&parent)), "mkdir", 60)
-                .await?;
+            self.run_checked(
+                &format!("mkdir -p {}", shell_quote(&parent)),
+                "mkdir",
+                &parent,
+                60,
+            )
+            .await?;
         }
         self.run_checked(
             &format!("mv {} {}", shell_quote(&src), shell_quote(&dst)),
             "move",
+            &format!("{from} -> {to}"),
             60,
         )
         .await?;
@@ -1857,6 +1913,10 @@ mod tests {
         commands: std::sync::Mutex<Vec<String>>,
         /// Canned stdout returned by every `exec` (empty by default).
         stdout: String,
+        /// Canned exit code returned by every `exec`.
+        exit_code: i32,
+        /// Whether every `exec` result reports truncated output.
+        truncated: bool,
     }
 
     impl Debug for FakeSandbox {
@@ -1889,8 +1949,8 @@ mod tests {
             Ok(ExecResult {
                 stdout: self.stdout.clone(),
                 stderr: String::new(),
-                exit_code: 0,
-                truncated: false,
+                exit_code: self.exit_code,
+                truncated: self.truncated,
             })
         }
         async fn persist_workspace(&self) -> Result<Vec<u8>> {
@@ -2127,6 +2187,147 @@ mod tests {
         assert_eq!(apply_line_window(text, 9, 0), "");
         // An unterminated final line stays unterminated.
         assert_eq!(apply_line_window("a\nb", 1, 1), "b");
+    }
+
+    // -------------------------------- diagnostics & truncation (#4743)
+
+    fn response(exit_code: i32, output: &str, truncated: bool) -> ExecuteResponse {
+        ExecuteResponse {
+            output: output.to_string(),
+            exit_code,
+            truncated,
+            timed_out: false,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn execute_failure_message_reports_exit_code_and_truncation() {
+        assert_eq!(
+            execute_failure_message(&response(2, "boom\n", false), "ls", "/w"),
+            "Error ls '/w': exit code 2: boom"
+        );
+        assert_eq!(
+            execute_failure_message(&response(0, "", true), "read", "/w/f"),
+            "Error read '/w/f': sandbox output was truncated"
+        );
+        assert_eq!(
+            execute_failure_message(&response(2, "boom", true), "grep", "/w"),
+            "Error grep '/w': sandbox output was truncated; exit code 2: boom"
+        );
+        assert_eq!(
+            execute_failure_message(&response(7, "   \n", false), "glob", "/w"),
+            "Error glob '/w': exit code 7"
+        );
+    }
+
+    #[test]
+    fn execute_failure_message_keeps_head_and_tail_in_characters() {
+        let long: String = (0..1500)
+            .map(|i| if i % 2 == 0 { '中' } else { 'a' })
+            .collect();
+        let message = execute_failure_message(&response(1, &long, false), "ls", "/w");
+        let chars: Vec<char> = long.chars().collect();
+        let head: String = chars[..PREVIEW_HALF].iter().collect();
+        let tail: String = chars[chars.len() - PREVIEW_HALF..].iter().collect();
+        assert_eq!(
+            message,
+            format!("Error ls '/w': exit code 1: {head}\n...\n{tail}")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_checked_treats_truncated_output_as_failure() {
+        let sandbox = Arc::new(FakeSandbox {
+            stdout: "partial".to_string(),
+            truncated: true,
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+        let err = Filesystem::ls(&fs, &ctx, "dir").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Error ls 'dir': sandbox output was truncated"),
+            "{err}"
+        );
+        // `exists` keeps answering from the exit code alone.
+        assert!(Filesystem::exists(&fs, &ctx, "dir").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn run_checked_reports_exit_code_with_output() {
+        let sandbox = Arc::new(FakeSandbox {
+            stdout: "denied".to_string(),
+            exit_code: 2,
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+        let err = Filesystem::delete(&fs, &ctx, "a.txt").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Error delete 'a.txt': exit code 2: denied"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_and_glob_fail_when_output_is_truncated() {
+        let sandbox = Arc::new(FakeSandbox {
+            stdout: "a.txt:1:hit\n".to_string(),
+            truncated: true,
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+
+        let grep_err = Filesystem::grep(&fs, &ctx, "hit", Some("src"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            grep_err
+                .to_string()
+                .contains("Error grep 'src': sandbox output was truncated"),
+            "{grep_err}"
+        );
+        let glob_err = Filesystem::glob(&fs, &ctx, "*.txt", "src")
+            .await
+            .unwrap_err();
+        assert!(
+            glob_err
+                .to_string()
+                .contains("Error glob 'src': sandbox output was truncated"),
+            "{glob_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_and_glob_report_error_exit_codes() {
+        let sandbox = Arc::new(FakeSandbox {
+            stdout: "grep: bad pattern".to_string(),
+            exit_code: 2,
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+
+        let grep_err = Filesystem::grep(&fs, &ctx, "[", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            grep_err
+                .to_string()
+                .contains("Error grep '.': exit code 2: grep: bad pattern"),
+            "{grep_err}"
+        );
+        let glob_err = Filesystem::glob(&fs, &ctx, "[", ".").await.unwrap_err();
+        assert!(
+            glob_err
+                .to_string()
+                .contains("Error glob '.': exit code 2: grep: bad pattern"),
+            "{glob_err}"
+        );
     }
 
     // -------------------------------- concurrent edits (lost-update regression, #5004)

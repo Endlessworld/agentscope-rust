@@ -395,3 +395,11 @@ cargo fmt -p agentscope-extensions-sandbox -- --check  -> 通过
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > **平台覆盖首要核实（`rg` 三同义词交叉验证）**：① `agentrun|AgentRun|agent-run` 在 `src/` 命中 **100 行** —— `src/agentrun.rs` 780 行、`impl RemoteBackend for AgentRunBackend` @`agentrun.rs:539`、工厂 `agentrun_client` @`agentrun.rs:654`、`src/lib.rs` 声明 `pub mod agentrun;`，**结论：已迁移**（非占位：18 处 reqwest 调用）；② `daytona|Daytona` 命中 **65 行** —— `src/daytona.rs` 489 行、`impl RemoteBackend for DaytonaBackend` @`daytona.rs:324`、`daytona_client` @`daytona.rs:422`、`src/lib.rs` 声明 `pub mod daytona;`，**结论：已迁移**（13 处 reqwest 调用）；③ `e2b`（`e2b.rs:1644`）与 `kubernetes`（`kubernetes.rs:1545`）同样为真实实现。四个 Java 子模块在 Rust 侧**无一遗留**。
+
+## 2026-12-23 第六批迁移（batch6）
+
+范围：Java `dba58d730..7078e2329`。sandbox 侧条目 SANDBOX-32（逐条见 tracker 同名节）。
+
+- **SANDBOX-32**（`7078e2329`，已完成/部分裁定）：`crates/agentscope-extensions-sandbox/src/fs_spec.rs` 新增 `MAX_DIAGNOSTIC_CHARS=1024`/`PREVIEW_HALF=512`/`execute_failure_message`（按字符头尾截断、截断前缀、exit code），`run_checked` 增 target 参数且非零或 truncated 报错，grep/glob truncated 或 exit>1 报错，FakeSandbox 增加 `exit_code`/`truncated`；`workspace.rs::ensure_success` 对 truncated 报错带 `sandbox output was truncated; `；`crates/agentscope-harness/src/agent/sandbox/docker.rs::read_capped` 仅在超 cap 还有额外字节时标记 truncated。**裁定/差异**：不修改 `grep --include`/`find -printf` shell 命令构造（BusyBox 兼容不强求）；`ReadResult`/`ExecException` 帧脚本不强求。
+- 新增测试：`execute_failure_message_reports_exit_code_and_truncation`、`execute_failure_message_keeps_head_and_tail_in_characters`、`run_checked_treats_truncated_output_as_failure`、`run_checked_reports_exit_code_with_output`、`grep_and_glob_fail_when_output_is_truncated`、`grep_and_glob_report_exit_codes`、`ensure_success_reports_truncated_output_as_failure`、`read_capped_only_flags_truncation_for_bytes_past_the_cap`。
+- 验证：`cargo test -p agentscope-extensions-sandbox --no-fail-fast -j 2` 全绿（lib 125 passed）；`cargo test -p agentscope-harness --tests --no-fail-fast -j 2` → harness lib 947 passed / 0 failed / 7 ignored，全部集成 target 绿；`cargo test -p agentscope-core --no-fail-fast -j 2` 全绿；`cargo check --workspace --all-targets -j 2` EXIT=0。

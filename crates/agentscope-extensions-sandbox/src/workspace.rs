@@ -113,18 +113,24 @@ pub fn ensure_success(
     context: &str,
     result: &ExecResult,
 ) -> std::result::Result<(), crate::SandboxExtensionError> {
-    if result.is_success() {
-        Ok(())
-    } else {
-        Err(crate::SandboxExtensionError::Runtime(
-            crate::error::SandboxErrorCode::CommandExecutionError,
-            format!(
-                "{context} failed with exit code {}: {}",
-                result.exit_code,
-                result.combined_output()
-            ),
-        ))
+    if result.is_success() && !result.truncated {
+        return Ok(());
     }
+    // A truncated capture is incomplete even at exit code 0; Java carries the flag on
+    // `ExecException` (#4743), Rust keeps it in the message text.
+    let truncation = if result.truncated {
+        "sandbox output was truncated; "
+    } else {
+        ""
+    };
+    Err(crate::SandboxExtensionError::Runtime(
+        crate::error::SandboxErrorCode::CommandExecutionError,
+        format!(
+            "{truncation}{context} failed with exit code {}: {}",
+            result.exit_code,
+            result.combined_output()
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -183,5 +189,33 @@ mod tests {
     fn short_hash_is_stable() {
         assert_eq!(short_hash("abc"), short_hash("abc"));
         assert_ne!(short_hash("abc"), short_hash("abd"));
+    }
+
+    fn result(exit_code: i32, stdout: &str, truncated: bool) -> ExecResult {
+        ExecResult {
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            exit_code,
+            truncated,
+        }
+    }
+
+    #[test]
+    fn ensure_success_reports_truncated_output_as_failure() {
+        let err = ensure_success("ls", &result(0, "partial", true))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sandbox output was truncated"), "{err}");
+        assert!(err.contains("ls failed with exit code 0: partial"), "{err}");
+
+        assert!(ensure_success("ls", &result(0, "ok", false)).is_ok());
+        let failed = ensure_success("cat", &result(2, "boom", false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            failed.contains("cat failed with exit code 2: boom"),
+            "{failed}"
+        );
+        assert!(!failed.contains("truncated"), "{failed}");
     }
 }

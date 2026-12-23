@@ -882,6 +882,7 @@ where
     R: AsyncReadExt + Unpin,
 {
     let mut collected = Vec::new();
+    let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
         match stream.read(&mut buf).await {
@@ -890,11 +891,16 @@ where
                 if collected.len() < cap {
                     let room = cap - collected.len();
                     collected.extend_from_slice(&buf[..read.min(room)]);
+                    // Bytes past the cap in the same read still mean the stream overflowed.
+                    truncated |= read > room;
+                } else {
+                    // Drain bytes past the cap so the child never blocks on a full pipe; only
+                    // their presence (not an exact-cap fill) flags truncation (#4743).
+                    truncated = true;
                 }
             }
         }
     }
-    let truncated = collected.len() >= cap;
     (collected, truncated)
 }
 
@@ -960,6 +966,8 @@ async fn run_command_with_stdin(
                 let _ = stdin_task.await;
             })
             .await;
+            // A timed-out command's output is incomplete by definition; it is reported as
+            // truncated without waiting for an EOF that may never arrive.
             return Ok(CliOutcome {
                 exit_code: None,
                 stdout: Vec::new(),
@@ -1569,5 +1577,23 @@ mod tests {
             "stdout was {:?}",
             String::from_utf8_lossy(&outcome.stdout)
         );
+    }
+
+    #[tokio::test]
+    async fn read_capped_only_flags_truncation_for_bytes_past_the_cap() {
+        let exact = vec![b'a'; 8];
+        let (bytes, truncated) = read_capped(&exact[..], 8).await;
+        assert_eq!(bytes, exact);
+        assert!(!truncated, "filling the cap exactly is not truncation");
+
+        let over = vec![b'b'; 9];
+        let (bytes, truncated) = read_capped(&over[..], 8).await;
+        assert_eq!(bytes, vec![b'b'; 8]);
+        assert!(truncated, "a byte beyond the cap must flag truncation");
+
+        let under: &[u8] = b"short";
+        let (bytes, truncated) = read_capped(under, 8).await;
+        assert_eq!(bytes, b"short");
+        assert!(!truncated);
     }
 }

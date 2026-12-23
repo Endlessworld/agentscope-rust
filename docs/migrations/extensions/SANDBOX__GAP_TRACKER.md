@@ -392,3 +392,9 @@
 | Docker/K8s 的 layout root 与执行根可能不一致 | 已记录（未改） | `SandboxFilesystemSpec::layout_spec` 在 `6ff7590af` 后取 `effective_workspace_spec()`（spec root 优先），而 `crates/agentscope-harness/src/agent/sandbox/docker.rs` 的 `workspace_root` 仍来自 `options.workspace_root`。给 Docker/K8s 后端传与 options 不同的 `with_workspace_spec(root)` 时，提示词/layout 指 X 而命令仍跑 options 根。Rust 无 Java `SandboxWorkspaceRoot.resolve(rc)` 的 per-call 根，统一代价高，属架构差异，本轮未改。 |
 | E2B 客户端 options 根未同步 | 已记录（未改） | 文件传输路径归属判定仍按 `E2bOptions.workspace_root`，仅在走 exec 回退时生效；`fs_spec`/`remote` 的 spec 根已生效。 |
 | harness `sandbox_paragraph` 的 `Sandbox root:` | 遗留 | 远程沙箱（`FilesystemKind::Sandbox` 但非 `SandboxBackedFilesystem`）仍回落到 host workspace 路径；需在 `crates/agentscope-harness/src/filesystem/**` 增加根访问器。 |
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| SANDBOX-32 | `7078e2329` | 已完成（部分裁定） | `crates/agentscope-extensions-sandbox/src/fs_spec.rs` 新增 `MAX_DIAGNOSTIC_CHARS=1024`/`PREVIEW_HALF=512`/`execute_failure_message`（按字符头尾截断、截断前缀、exit code），`run_checked` 增 target 参数且非零或 truncated 报错，grep/glob truncated 或 exit>1 报错，FakeSandbox 增加 `exit_code`/`truncated`；`workspace.rs::ensure_success` 对 truncated 报错带 `sandbox output was truncated; `；`crates/agentscope-harness/src/agent/sandbox/docker.rs::read_capped` 仅在超 cap 还有额外字节时标记 truncated。**裁定/差异**：不修改 `grep --include`/`find -printf` shell 命令构造（BusyBox 兼容不强求）；`ReadResult`/`ExecException` 帧脚本不强求 | `execute_failure_message_reports_exit_code_and_truncation`、`execute_failure_message_keeps_head_and_tail_in_characters`、`run_checked_treats_truncated_output_as_failure`、`run_checked_reports_exit_code_with_output`、`grep_and_glob_fail_when_output_is_truncated`、`grep_and_glob_report_exit_codes`、`ensure_success_reports_truncated_output_as_failure`、`read_capped_only_flags_truncation_for_bytes_past_the_cap` |
