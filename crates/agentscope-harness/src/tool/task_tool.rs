@@ -192,15 +192,19 @@ impl Tool for TaskOutputTool {
     async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
         let task_id = match required_str(&args, "task_id") {
             Ok(t) => t,
-            Err(_) => return Ok(ToolResultBlock::error("Error: task_id is required")),
+            Err(_) => return Ok(ToolResultBlock::error("task_id is required")),
         };
         let session = session_from_ctx(&ctx);
         let rc = runtime_for(&session);
         let Some(bg) = self.tool.repo.get_task(&rc, &session, &task_id).await else {
             return Ok(ToolResultBlock::error(format!(
-                "Error: No background task found with ID: {task_id}. If it was spawned in an \
-                 earlier process, its persisted record may have been lost; task_list() shows \
-                 what is still known."
+                "No background task found with ID: {task_id}. task_output only tracks subagent \
+                 tasks (task_ids returned by agent_spawn / agent_send). If this id came from a \
+                 'running in background (id=...)' notice, it is an offloaded tool call whose \
+                 result is delivered automatically as a notification when it completes; task \
+                 tools cannot look it up. A subagent task spawned in an earlier process may \
+                 also be missing if its persisted record was lost; task_list() shows what is \
+                 still known."
             )));
         };
         bg.update_last_checked_at();
@@ -216,7 +220,7 @@ impl Tool for TaskOutputTool {
             let status = bg.get_status_string();
             if self.tool.note_status_poll(&session, &task_id, &status) {
                 return Ok(ToolResultBlock::error(format!(
-                    "Error: task '{task_id}' is still {status}; repeated status polling is \
+                    "task '{task_id}' is still {status}; repeated status polling is \
                      disabled. Wait for the completion <system-reminder>, or call task_output \
                      with block=true (timeout up to 600000 ms)."
                 )));
@@ -281,7 +285,7 @@ impl Tool for TaskCancelTool {
     async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
         let task_id = match required_str(&args, "task_id") {
             Ok(t) => t,
-            Err(_) => return Ok(ToolResultBlock::error("Error: task_id is required")),
+            Err(_) => return Ok(ToolResultBlock::error("task_id is required")),
         };
         let session = session_from_ctx(&ctx);
         let rc = runtime_for(&session);
@@ -292,8 +296,10 @@ impl Tool for TaskCancelTool {
         let (status, note) = match &outcome {
             CancelOutcome::NotFound => {
                 return Ok(ToolResultBlock::error(format!(
-                    "Error: No background task found with ID: {task_id}. Its record may have been \
-                     lost after a restart; nothing is left to cancel."
+                    "No background task found with ID: {task_id}. task_cancel only tracks \
+                     subagent tasks; an offloaded tool call ('running in background (id=...)' \
+                     notice) is not a task and cannot be cancelled here. A subagent task record \
+                     may also have been lost after a restart; nothing is left to cancel."
                 )))
             }
             CancelOutcome::AlreadyTerminal(status) => (
@@ -315,7 +321,7 @@ impl Tool for TaskCancelTool {
             ),
             CancelOutcome::Failed(error) => {
                 return Ok(ToolResultBlock::error(format!(
-                    "Error: task '{task_id}' could not be cancelled: {error}. It may still be \
+                    "task '{task_id}' could not be cancelled: {error}. It may still be \
                      running remotely."
                 )))
             }

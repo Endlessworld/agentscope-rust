@@ -46,8 +46,10 @@ fn placeholder_text(name: &str, id: &str, waited: Option<u64>) -> String {
     };
     format!(
         "<system-reminder>{opened} \
-         You will be notified automatically when it finishes, so DO NOT poll, \
-         query, or wait for the result yourself. You have two options:\n\
+         This id is a background tool call id, not a subagent task id: task_output, \
+         task_cancel and task_list cannot look it up. You will be notified automatically \
+         when it finishes, so DO NOT poll, query, or wait for the result yourself. \
+         You have two options:\n\
          1. Continue with other independent tasks;\n\
          2. If nothing else to do, give a text reply without calling any tool.\
          </system-reminder>"
