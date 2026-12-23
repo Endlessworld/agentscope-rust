@@ -460,7 +460,7 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
     builder = agentscope_extensions_acp::coding_agent::with_tool_execution_policy(builder);
     // Client-declared `additionalDirectories` (server-origin only) widen the built agent's
     // filesystem roots, so the model can open them with the built-in tools.
-    builder = builder.additional_project_roots(additional_directories);
+    builder = builder.additional_project_roots(additional_directories.clone());
 
     // Subagent progress: the harness streams each spawned subagent's events out of band (a
     // child keeps running after the parent's prompt returns), and the session forwards them to
@@ -530,7 +530,11 @@ fn build_agent(ctx: SessionBuild) -> HarnessAgent {
     }
     #[cfg(feature = "script")]
     {
-        let sandbox = agentscope_extensions_script::FsSandbox::new(cwd.clone());
+        // The script sandbox registers tools the harness does not replace (`list_dir`, `grep`,
+        // `glob`, plus the script-facing fs tools), so it needs the same extra roots the harness
+        // filesystem got above — otherwise `list_dir` on an additional directory is rejected.
+        let sandbox = agentscope_extensions_script::FsSandbox::new(cwd.clone())
+            .with_additional_roots(additional_directories);
         sandbox.register(&toolkit);
         // Scripts see the fs tools plus whatever the harness registers later (the engine holds a
         // clone of this toolkit), minus the tools that would let a script recurse into itself or

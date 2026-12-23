@@ -170,6 +170,56 @@ async fn fs_rejects_path_traversal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fs_additional_roots_are_listed_and_readable() {
+    let root = temp_dir("extra-root");
+    let extra = temp_dir("extra-dir");
+    let outside = temp_dir("extra-outside");
+    std::fs::write(extra.join("note.txt"), "hello-extra").unwrap();
+    std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+    let tk = Toolkit::new();
+    FsSandbox::new(&root)
+        .with_additional_roots([extra.clone()])
+        .register(&tk);
+    let path_arg = |p: &std::path::Path| -> JsonMap {
+        serde_json::from_value(json!({ "path": p.to_string_lossy() })).unwrap()
+    };
+
+    let listed = tk
+        .call_tool(
+            &ToolUseBlock::new("t1", "list_dir", path_arg(&extra)),
+            ToolExecutionContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        tool_text(&listed).contains("note.txt"),
+        "listed={:?}",
+        tool_text(&listed)
+    );
+
+    let read = tk
+        .call_tool(
+            &ToolUseBlock::new("t2", "read_file", path_arg(&extra.join("note.txt"))),
+            ToolExecutionContext::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tool_text(&read), "hello-extra");
+
+    let rejected = match tk
+        .call_tool(
+            &ToolUseBlock::new("t3", "list_dir", path_arg(&outside)),
+            ToolExecutionContext::default(),
+        )
+        .await
+    {
+        Ok(block) => format!("{block:?}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(rejected.contains("escapes sandbox"), "rejected={rejected}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fs_grep_and_glob() {
     let dir = temp_dir("gg");
     std::fs::write(dir.join("x.txt"), "alpha\nbeta\n").unwrap();

@@ -14,6 +14,8 @@ use serde_json::json;
 #[derive(Debug, Clone)]
 pub struct FsSandbox {
     root: PathBuf,
+    /// Extra absolute roots accepted besides `root` (ACP `additionalDirectories`).
+    additional_roots: Vec<PathBuf>,
     read_only: bool,
     max_read_bytes: usize,
     max_entries: usize,
@@ -23,6 +25,7 @@ impl FsSandbox {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            additional_roots: Vec::new(),
             read_only: false,
             max_read_bytes: 8 << 20,
             max_entries: 10_000,
@@ -36,6 +39,12 @@ impl FsSandbox {
 
     pub fn max_read_bytes(mut self, n: usize) -> Self {
         self.max_read_bytes = n;
+        self
+    }
+
+    /// Accepts extra absolute directories besides `root`; relative paths still anchor at `root`.
+    pub fn with_additional_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.additional_roots = roots.into_iter().map(|root| normalize(&root)).collect();
         self
     }
 
@@ -62,10 +71,19 @@ impl FsSandbox {
 
     fn resolve(&self, path: &str) -> Result<PathBuf> {
         let root_norm = self.root_norm();
-        let root_canon = self
-            .root
-            .canonicalize()
-            .unwrap_or_else(|_| root_norm.clone());
+        // (logical, canonical) pair per accepted root; the canonical form backs the symlink check.
+        let mut roots: Vec<(PathBuf, PathBuf)> = vec![(
+            root_norm.clone(),
+            self.root
+                .canonicalize()
+                .unwrap_or_else(|_| root_norm.clone()),
+        )];
+        for extra in &self.additional_roots {
+            roots.push((
+                extra.clone(),
+                extra.canonicalize().unwrap_or_else(|_| extra.clone()),
+            ));
+        }
 
         let raw = if Path::new(path).is_absolute() {
             PathBuf::from(path)
@@ -74,7 +92,7 @@ impl FsSandbox {
         };
         let norm = normalize(&raw);
         // Logical check first (rejects `..` traversal even for paths that do not exist yet).
-        if !norm.starts_with(&root_norm) {
+        if !roots.iter().any(|(logical, _)| norm.starts_with(logical)) {
             return Err(Error::Tool(format!("path escapes sandbox: {path}")));
         }
 
@@ -105,7 +123,10 @@ impl FsSandbox {
             }
             real
         };
-        if !real.starts_with(&root_canon) {
+        if !roots
+            .iter()
+            .any(|(_, canonical)| real.starts_with(canonical))
+        {
             return Err(Error::Tool(format!("path escapes sandbox: {path}")));
         }
         Ok(real)
