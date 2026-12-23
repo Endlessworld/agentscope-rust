@@ -238,6 +238,11 @@ pub struct CompactionConfig {
     pub reserved: usize,
     /// Recent conversation messages to keep verbatim (message-count keep mode).
     pub keep_messages: usize,
+    /// Maximum inline images retained in the conversation history (`0` = unlimited).
+    ///
+    /// Excess older images are replaced by notices before a compaction runs (Java
+    /// `CompactionConfig.maxImages`).
+    pub max_images: usize,
     /// Token budget for the preserved tail (`-1` dynamic, `0` message-count, `>0` static).
     pub keep_tokens: i64,
     pub keep_tokens_min: usize,
@@ -262,6 +267,7 @@ impl Default for CompactionConfig {
             trigger_tokens: 0,
             reserved: 20_000,
             keep_messages: 20,
+            max_images: 0,
             keep_tokens: -1,
             keep_tokens_min: 2_000,
             keep_tokens_max: 8_000,
@@ -333,6 +339,7 @@ pub struct CompactionConfigBuilder {
     pub trigger_tokens: usize,
     pub reserved: usize,
     pub keep_messages: usize,
+    pub max_images: usize,
     pub keep_tokens: i64,
     pub keep_tokens_min: usize,
     pub keep_tokens_max: usize,
@@ -352,6 +359,7 @@ impl Default for CompactionConfigBuilder {
             trigger_tokens: d.trigger_tokens,
             reserved: d.reserved,
             keep_messages: d.keep_messages,
+            max_images: d.max_images,
             keep_tokens: d.keep_tokens,
             keep_tokens_min: d.keep_tokens_min,
             keep_tokens_max: d.keep_tokens_max,
@@ -380,6 +388,11 @@ impl CompactionConfigBuilder {
     }
     pub fn keep_messages(mut self, v: usize) -> Self {
         self.keep_messages = v;
+        self
+    }
+    /// Caps retained inline images at this count; `0` leaves images unlimited (default).
+    pub fn max_images(mut self, v: usize) -> Self {
+        self.max_images = v;
         self
     }
     pub fn keep_tokens(mut self, v: i64) -> Self {
@@ -424,6 +437,7 @@ impl CompactionConfigBuilder {
             trigger_tokens: self.trigger_tokens,
             reserved: self.reserved,
             keep_messages: self.keep_messages,
+            max_images: self.max_images,
             keep_tokens: self.keep_tokens,
             keep_tokens_min: self.keep_tokens_min,
             keep_tokens_max: self.keep_tokens_max,
@@ -1588,6 +1602,15 @@ fn build_prune_preview(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn max_images_defaults_to_unlimited_and_the_builder_sets_it() {
+        assert_eq!(CompactionConfig::default().max_images, 0);
+        assert_eq!(CompactionConfig::builder().build().max_images, 0);
+        let configured = CompactionConfig::builder().max_images(3).build();
+        assert_eq!(configured.max_images, 3);
+        assert_eq!(configured.clone().with_effective(1, 2).max_images, 3);
+    }
+
     #[test]
     fn declared_non_prunable_tools_join_prune_exclusions() {
         let mut config = CompactionConfig::default();

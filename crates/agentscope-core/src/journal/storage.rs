@@ -4,6 +4,8 @@
 //! is `Ok(None)`; read/write failures are errors. Implementations must durably store bytes
 //! before acknowledging.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 
 use super::journal_error;
@@ -33,6 +35,21 @@ pub trait AtomicJournalStorage: Send + Sync {
     /// Reads a value; `Ok(None)` when absent.
     async fn read(&self, path: &str) -> crate::error::Result<Option<StorageValue>>;
 
+    /// Reads several values in one round-trip when the backend can; paths that do not exist
+    /// are absent from the result. The default falls back to per-path reads.
+    async fn read_all(
+        &self,
+        paths: &[String],
+    ) -> crate::error::Result<HashMap<String, StorageValue>> {
+        let mut values = HashMap::new();
+        for path in paths {
+            if let Some(value) = self.read(path).await? {
+                values.insert(path.clone(), value);
+            }
+        }
+        Ok(values)
+    }
+
     /// Atomic compare-and-set. `expected_version = 0` creates only when absent.
     async fn compare_and_set(
         &self,
@@ -56,5 +73,54 @@ pub trait AtomicJournalStorage: Send + Sync {
         Err(journal_error(
             "This session storage does not support deletion",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MapStorage {
+        values: HashMap<String, Vec<u8>>,
+    }
+
+    #[async_trait]
+    impl AtomicJournalStorage for MapStorage {
+        async fn read(&self, path: &str) -> crate::error::Result<Option<StorageValue>> {
+            Ok(self
+                .values
+                .get(path)
+                .map(|bytes| StorageValue::new(1, bytes.clone())))
+        }
+
+        async fn compare_and_set(
+            &self,
+            _path: &str,
+            _expected_version: u64,
+            _bytes: &[u8],
+        ) -> crate::error::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn read_all_keeps_requested_paths_and_skips_missing_ones() {
+        let storage = MapStorage {
+            values: HashMap::from([
+                ("a".to_string(), b"first".to_vec()),
+                ("b".to_string(), b"second".to_vec()),
+            ]),
+        };
+        let paths = vec![
+            "a".to_string(),
+            "missing".to_string(),
+            "b".to_string(),
+            "a".to_string(),
+        ];
+        let values = storage.read_all(&paths).await.unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values["a"].bytes, b"first".to_vec());
+        assert_eq!(values["b"].bytes, b"second".to_vec());
+        assert!(!values.contains_key("missing"));
     }
 }

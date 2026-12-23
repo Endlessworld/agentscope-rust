@@ -468,6 +468,18 @@ impl Filesystem for LocalFilesystem {
             .map_err(Error::Io)?;
         Ok(())
     }
+
+    async fn write_bytes(&self, ctx: &RuntimeContext, path: &str, content: &[u8]) -> Result<()> {
+        let resolved = self.resolve(ctx, path)?;
+        if let Some(parent) = resolved.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(Error::Io)?;
+        }
+        tokio::fs::write(&resolved, content)
+            .await
+            .map_err(Error::Io)?;
+        Ok(())
+    }
+
     async fn edit(
         &self,
         ctx: &RuntimeContext,

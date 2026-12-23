@@ -264,6 +264,8 @@ struct CompactionConfigRepr {
     trigger_tokens: usize,
     reserved: usize,
     keep_messages: usize,
+    #[serde(default)]
+    max_images: usize,
     keep_tokens: i64,
     keep_tokens_min: usize,
     keep_tokens_max: usize,
@@ -303,6 +305,7 @@ impl From<&CompactionConfig> for CompactionConfigRepr {
             trigger_tokens: value.trigger_tokens,
             reserved: value.reserved,
             keep_messages: value.keep_messages,
+            max_images: value.max_images,
             keep_tokens: value.keep_tokens,
             keep_tokens_min: value.keep_tokens_min,
             keep_tokens_max: value.keep_tokens_max,
@@ -326,6 +329,7 @@ impl From<CompactionConfigRepr> for CompactionConfig {
             trigger_tokens: value.trigger_tokens,
             reserved: value.reserved,
             keep_messages: value.keep_messages,
+            max_images: value.max_images,
             keep_tokens: value.keep_tokens,
             keep_tokens_min: value.keep_tokens_min,
             keep_tokens_max: value.keep_tokens_max,
@@ -420,6 +424,7 @@ impl PartialEq for CompactionConfig {
             && self.trigger_tokens == other.trigger_tokens
             && self.reserved == other.reserved
             && self.keep_messages == other.keep_messages
+            && self.max_images == other.max_images
             && self.keep_tokens == other.keep_tokens
             && self.keep_tokens_min == other.keep_tokens_min
             && self.keep_tokens_max == other.keep_tokens_max

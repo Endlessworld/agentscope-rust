@@ -183,9 +183,11 @@ impl RemoteFilesystemSpec {
     }
 
     /// Routes an extra workspace-relative prefix to the shared store.
+    ///
+    /// Adding an existing prefix again is ignored; built-in routes keep their namespace.
     pub fn add_shared_prefix(mut self, prefix: impl Into<String>) -> Self {
         let normalized = normalize_prefix(&prefix.into());
-        if !normalized.is_empty() {
+        if !normalized.is_empty() && !self.extra_shared_prefixes.contains(&normalized) {
             self.extra_shared_prefixes.push(normalized);
         }
         self
@@ -260,7 +262,14 @@ impl RemoteFilesystemSpec {
             ),
         ));
         for prefix in &self.extra_shared_prefixes {
-            routes.push(self.prefix_route(workspace, prefix, route_segment(prefix), agent_id));
+            if is_builtin_route(prefix, agent_id) {
+                continue;
+            }
+            // A trailing `/` is what makes `CompositeFilesystem` treat the route as a directory
+            // mount: without it the mount root resolves to `<prefix>` inside the backend and
+            // `ls`/`grep`/`glob` over the prefix find nothing.
+            let directory = format!("{prefix}/");
+            routes.push(self.prefix_route(workspace, &directory, route_segment(prefix), agent_id));
         }
         Arc::new(CompositeFilesystem::new(default_backend, routes))
     }
@@ -363,6 +372,29 @@ fn normalize_prefix(prefix: &str) -> String {
         .trim()
         .trim_matches('/')
         .to_string()
+}
+
+/// Whether `prefix` (normalized) names a route already registered by the built-in layout:
+/// exact workspace-root files, shared directories, the `.agentscope/` journal route, or the
+/// per-agent sessions/tasks routes.
+///
+/// A prefix nested inside a built-in directory route counts as built-in too: a route for
+/// `memory/private` is more specific than `memory/` and could hijack its shared namespace.
+fn is_builtin_route(prefix: &str, agent_id: &str) -> bool {
+    fn within(key: &str, directory: &str) -> bool {
+        key == directory
+            || key
+                .strip_prefix(directory)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+    let key = normalize_prefix(prefix);
+    ROOT_SHARED_FILES.iter().any(|file| *file == key)
+        || SHARED_PREFIXES
+            .iter()
+            .any(|shared| within(&key, shared.trim_end_matches('/')))
+        || within(&key, ".agentscope")
+        || within(&key, &format!("agents/{agent_id}/sessions"))
+        || within(&key, &format!("agents/{agent_id}/tasks"))
 }
 
 /// Namespace segment for a workspace prefix (`memory/` → `memory`).
@@ -701,6 +733,98 @@ mod tests {
         );
         // The journal never hit the replica-local workspace.
         assert!(!first.join(path).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_spec_deduplicates_shared_prefixes() {
+        let spec = RemoteFilesystemSpec::new(Arc::new(InMemoryStore::new()))
+            .add_shared_prefix("custom/")
+            .add_shared_prefix("custom")
+            .add_shared_prefix("/custom/")
+            .add_shared_prefix("\\other\\")
+            .add_shared_prefix("other")
+            .add_shared_prefix("/")
+            .add_shared_prefix("");
+        assert_eq!(spec.extra_shared_prefixes, vec!["custom", "other"]);
+    }
+
+    #[test]
+    fn remote_spec_recognizes_builtin_routes() {
+        for prefix in [
+            "memory/",
+            "memory",
+            "skills/",
+            "subagents/",
+            "knowledge/",
+            "plans/",
+            ".agentscope/",
+            ".agentscope",
+            "/agents/agent-x/sessions/",
+            "agents/agent-x/tasks/",
+            // Nested inside a built-in directory route.
+            "memory/private",
+            "skills/x/y",
+            ".agentscope/sessions/s_1",
+            "agents/agent-x/tasks/send-1/",
+        ] {
+            assert!(is_builtin_route(prefix, "agent-x"), "{prefix}");
+        }
+        for file in ROOT_SHARED_FILES {
+            assert!(is_builtin_route(file, "agent-x"), "{file}");
+        }
+        assert!(!is_builtin_route("custom", "agent-x"));
+        assert!(!is_builtin_route("memoryx", "agent-x"));
+        assert!(!is_builtin_route("agents/agent-y/sessions/", "agent-x"));
+    }
+
+    #[tokio::test]
+    async fn remote_spec_extra_prefixes_do_not_override_builtin_routes() {
+        let root = temp_dir("extra_builtin");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("memory")).unwrap();
+        std::fs::create_dir_all(workspace.join(".agentscope")).unwrap();
+        let store = Arc::new(InMemoryStore::new());
+        let fs = RemoteFilesystemSpec::new(store.clone())
+            .add_shared_prefix("memory/")
+            .add_shared_prefix(".agentscope/")
+            .build(&workspace, "agent-x");
+        let ctx = RuntimeContext::default().with_user_id("u1");
+        fs.write(&ctx, "memory/notes.md", "note").await.unwrap();
+        assert_eq!(store.size(), 1);
+        // The built-in `.agentscope/` route has its own user-scoped namespace, and the extra
+        // prefix cannot introduce a second route for the same workspace path.
+        fs.write(&ctx, ".agentscope/state.json", "state")
+            .await
+            .unwrap();
+        assert_eq!(store.size(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remote_spec_extra_prefix_routes_serve_their_children() {
+        let root = temp_dir("extra_dir");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("custom")).unwrap();
+        let store = Arc::new(InMemoryStore::new());
+        let fs = RemoteFilesystemSpec::new(store.clone())
+            .add_shared_prefix("custom/")
+            .build(&workspace, "agent-x");
+        let ctx = RuntimeContext::default().with_user_id("u1");
+        fs.write(&ctx, "custom/notes.md", "note").await.unwrap();
+        assert_eq!(
+            store.size(),
+            1,
+            "writes under the prefix belong to the store"
+        );
+        assert!(!workspace.join("custom").join("notes.md").exists());
+        let listed = fs.ls(&ctx, "custom/").await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|entry| entry.path.trim_end_matches('/').ends_with("notes.md")),
+            "the mount root must list its children: {listed:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

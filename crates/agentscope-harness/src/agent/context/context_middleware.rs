@@ -32,6 +32,7 @@ use crate::agent::memory::compaction::{
     CompactionConfig, CompactionMetrics, ConversationCompactor,
 };
 use crate::agent::middleware::conversation_compaction::compaction_event;
+use crate::filesystem::Filesystem;
 
 /// In-band build-outcome event name, mirroring Java
 /// `ModelRequestPreparer.BUILD_EVENT_NAME`.
@@ -83,6 +84,11 @@ fn build_event(
 pub struct ContextOverflowCompaction {
     pub compactor: Arc<ConversationCompactor>,
     pub config: CompactionConfig,
+    /// Scoped workspace filesystem used to offload excess inline images while compacting.
+    ///
+    /// Set through [`ContextMiddleware::with_overflow_filesystem`]; `None` when a host wires the
+    /// overflow fallback without one (excess images are then replaced by a notice only).
+    pub filesystem: Option<Arc<dyn Filesystem>>,
 }
 
 /// The result of a budget-overflow compaction.
@@ -147,6 +153,7 @@ struct ContextLengthRetry {
     overflow: ContextOverflowCompaction,
     state: Option<Arc<std::sync::Mutex<agentscope_core::state::AgentState>>>,
     recorder: Option<Arc<agentscope_core::journal::InvocationRecorder>>,
+    ctx: RuntimeContext,
     delta_tx: Option<
         futures::channel::mpsc::UnboundedSender<
             agentscope_core::error::Result<agentscope_core::event::AgentEvent>,
@@ -209,6 +216,7 @@ async fn retry_after_context_length<'a>(
         // throttles of the proactive path must not skip it.
         false,
         true,
+        &retry.ctx,
     )
     .await
     else {
@@ -335,7 +343,29 @@ impl ContextMiddleware {
         compactor: Arc<ConversationCompactor>,
         config: CompactionConfig,
     ) -> Self {
-        self.overflow = Some(ContextOverflowCompaction { compactor, config });
+        self.overflow = Some(ContextOverflowCompaction {
+            compactor,
+            config,
+            filesystem: None,
+        });
+        self
+    }
+
+    /// Routes inline-image offload through `filesystem` when the fallback compacts.
+    ///
+    /// Only takes effect after [`Self::with_overflow_compaction`] installed the fallback: without
+    /// it there is no overflow compaction to cap images for, and the call is a no-op.
+    ///
+    /// **No caller in this workspace today.** `HarnessAgent` has retired the overflow fallback
+    /// (see [`Self::with_overflow_compaction`]), so on that path `filesystem` stays `None` and
+    /// `max_images` stays dormant; the active path for `max_images` is `HarnessAgent::compact_now`,
+    /// which hands its workspace filesystem to `context_images::cap_images` directly. This hook
+    /// is kept for hosts that install the fallback themselves and for parity with Java
+    /// `ContextImageOffloader`, and should be called right after `with_overflow_compaction`.
+    pub fn with_overflow_filesystem(mut self, filesystem: Arc<dyn Filesystem>) -> Self {
+        if let Some(overflow) = &mut self.overflow {
+            overflow.filesystem = Some(filesystem);
+        }
         self
     }
 
@@ -382,6 +412,9 @@ impl Middleware for ContextMiddleware {
         let state = ctx.state.clone();
         let agent_id = ctx.agent_id().unwrap_or("agent").to_string();
         let session_id = ctx.session_id().unwrap_or_default().to_string();
+        // The runtime context travels into the provider-rejection retry so an offload lands in
+        // the same scoped workspace namespace.
+        let runtime_ctx = ctx.clone();
         // A recorder attached by the session scheduler makes the fallback compaction's
         // `compaction/start` and `compaction/end` durable session facts.
         let recorder = ctx.extension::<agentscope_core::journal::InvocationRecorder>(
@@ -413,6 +446,7 @@ impl Middleware for ContextMiddleware {
                 Arc::new(ContextLengthRetry {
                     overflow: overflow.clone(),
                     state: state.clone(),
+                    ctx: runtime_ctx.clone(),
                     recorder: recorder.clone(),
                     delta_tx: delta_tx.clone(),
                     agent_id: agent_id.clone(),
@@ -512,6 +546,7 @@ impl Middleware for ContextMiddleware {
                     recorder.as_ref(),
                     summary_only,
                     false,
+                    &runtime_ctx,
                 )
                 .await
                 else {
@@ -707,6 +742,7 @@ async fn compact_overflow(
     recorder: Option<&Arc<agentscope_core::journal::InvocationRecorder>>,
     summary_only: bool,
     force: bool,
+    ctx: &RuntimeContext,
 ) -> Option<OverflowCompacted> {
     let history: Vec<Msg> = messages
         .iter()
@@ -734,6 +770,22 @@ async fn compact_overflow(
     } else {
         config.keep_messages = config.keep_messages.min(history.len().saturating_sub(1));
     }
+    // Cap inline images before the compactor chooses what to preserve or summarize. This
+    // runs only on the budget-overflow / provider-rejection compaction paths, never on a
+    // regular model call; a continued history keeps its untouched images when no compaction
+    // result is produced.
+    let history = match (&overflow.filesystem, config.max_images) {
+        (Some(filesystem), max_images) if max_images > 0 => {
+            crate::agent::memory::context_images::cap_images(
+                &history,
+                max_images,
+                Some(filesystem),
+                ctx,
+            )
+            .await
+        }
+        _ => history,
+    };
 
     // A forced compaction skips the trigger: the provider already rejected the request, so a
     // history below the local thresholds must not be left untouched.

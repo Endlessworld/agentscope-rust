@@ -72,6 +72,10 @@ impl Filesystem for OverlayFilesystem {
         self.upper.write(ctx, path, content).await
     }
 
+    async fn write_bytes(&self, ctx: &RuntimeContext, path: &str, content: &[u8]) -> Result<()> {
+        self.upper.write_bytes(ctx, path, content).await
+    }
+
     async fn edit(
         &self,
         ctx: &RuntimeContext,

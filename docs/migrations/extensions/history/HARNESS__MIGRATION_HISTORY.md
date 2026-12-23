@@ -43,3 +43,24 @@
 
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+
+## 2026-12-23 第六批迁移（batch6）
+
+范围：Java `dba58d730..7078e2329`。harness 侧条目 HARNESS-62..70（逐条见 tracker 同名节）。
+
+### 落地摘要
+
+- **HARNESS-62**（`f136f0441`，已完成）：`agent/memory/compaction.rs` 新增 `CompactionConfig.max_images`（默认 0 + builder）；新增 `agent/memory/context_images.rs::cap_images`（替换超限内联图片为文本通知，Base64 按 SHA-256 卸载到 `large_tool_results/context-images/{sha256}.{ext}`，文件 URL/远程 URL 不解析不抓取只移除，未知 MIME 用 `.bin`）；`filesystem/mod.rs` 新增默认 `write_bytes`，`local.rs` 实现；`harness_agent.rs::compact_now` 显式压缩路径也应用 max_images。**裁定/差异**：仅在实际触发压缩时应用（不照搬 Java 未触发也写回，保护 KV cache）；`ContentBlock::Image(Source::Url)` 需 URL 类型推断为 image 才算图片，未知扩展名不算。测试：`context_images` 11 条（含 `url_backed_excess_images_are_removed_without_fetching_or_writing`、`identical_images_are_uploaded_once_and_share_one_path` 等）+ `harness_agent::tests::compact_now_caps_excess_inline_images_through_the_workspace`。
+- **HARNESS-63**（`bd308edb1` A，已完成）：`harness_agent.rs` 移除 WorkspaceIndex 自动 open/upsert，改用 `WorkspaceManager::with_fs`；`workspace/manager.rs` 的 `with_index` 标记 deprecated 并委托 `with_fs`，`with_namespace` 改 3 参数；`workspace/index.rs` 加 deprecated 标注。测试：`no_harness_agent_opens_a_workspace_index`。
+- **HARNESS-64/70**（`bd308edb1` B1/B3、`9f5898b5c`，已完成）：`filesystem/remote/store.rs` BaseStore 新增默认 `supports_native_key_listing()`、`normalizes_keys()`、`list_keys(namespace, prefix, limit, offset)`、`get_many(namespace, keys)`；新增 `MAX_KEYS_PER_STATEMENT=500`、`key_batches`、`prefix_upper_bound`；`InMemoryStore` 改为 `(Vec<String>, String)` 精确 namespace 键并覆写 `list_keys`/`supports_native_key_listing=true`、精确 `search`，删除 `namespace_prefix`/`compound_key`；COS/OSS `normalizes_keys()->true`（COS-19/OSS-21）。差异：`requires_legacy_filesystem_replay` 无 Rust 落点（见 DURABLE-20）。测试 8 条（含 `search_and_list_keys_exclude_child_namespaces`）。
+- **HARNESS-65**（`bd308edb1` C，已完成）：`filesystem/remote/mod.rs` 有界查找与键形状：`list_all_keys` 走 `list_keys`（1000/页，空页停止，回退 search）；canonical/legacy 双键别名（写只写 canonical，delete 删双别名，move 同路径 no-op）；ls/grep/glob/delete/move_path/exists 使用前缀键 + `key_batches` 500 批读。
+- **HARNESS-66**（`bd308edb1` D，已完成）：`filesystem/composite.rs` 新增 scoped ls/grep/glob（嵌套挂载祖先、合并排序、通配预过滤）；跨路由 delete/move 在修改前拒绝（`Cannot delete across routes: ...`、`Cannot move across routes: ... to ...`）；移除跨后端 copy 路径；新增 3 条测试。**跳过项（记录差异）**：D3 prefixRoutes、D4 appendText、D5 snapshot、C2 legacy replay、C acceptsContext 未迁。
+- **HARNESS-67**（`bd308edb1` E1，已完成）：`agent/session/store.rs` `list_paths` 增加 native `list_keys` 分支、`read_all` 用分批 `get_many`；`crates/agentscope-core/src/journal/storage.rs` `AtomicJournalStorage` 新增默认 `read_all`（缺失路径从结果省略）。测试：`read_all_keeps_requested_paths_and_skips_missing_ones`。
+- **HARNESS-68**（`bd308edb1` E4，已完成）：`filesystem/spec.rs` `add_shared_prefix` 去重 + `is_builtin_route` 防覆盖。测试：`remote_spec_extra_prefixes_do_not_override_builtin_routes` 等 3 条。
+- **HARNESS-69**（`33f73b7b5`，已完成）：生产代码已等价（`workspace_message_bus.rs` 坏 JSON completion 跳过并保留文件），仅在 `harness/tests/harness_bus_test.rs` 补回归测试 `a_corrupt_completion_entry_is_skipped_and_readable_entries_still_surface`。
+
+### 验证
+
+- `cargo test -p agentscope-harness --tests --no-fail-fast -j 2` → harness lib **947 passed / 0 failed / 7 ignored**，全部集成 target 绿。
+- `cargo test -p agentscope-extensions-sandbox --no-fail-fast -j 2` 全绿（lib 125 passed）；`cargo test -p agentscope-core --no-fail-fast -j 2` 全绿。
+- `cargo check --workspace --all-targets -j 2` EXIT=0。

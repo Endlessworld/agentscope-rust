@@ -585,3 +585,50 @@ async fn an_inbox_hint_alone_still_counts_as_pending_work() {
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+#[tokio::test]
+async fn a_corrupt_completion_entry_is_skipped_and_readable_entries_still_surface() {
+    let dir = temp_dir("completions_corrupt").await;
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(&dir));
+    let bus = WorkspaceMessageBus::new(fs, "/bus");
+
+    bus.push_background_completion("s1", json!({"taskId": "t1"}))
+        .await
+        .unwrap();
+
+    // Queue keys are hashed, so locate the session's completion queue by its published
+    // `.ready` marker instead of recomputing the key, then drop a corrupt legacy `.json`
+    // entry beside it.
+    let queues = dir.join("bus").join("queues");
+    let completion_dir = std::fs::read_dir(&queues)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            std::fs::read_dir(path)
+                .map(|mut entries| {
+                    entries.any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".ready"))
+                })
+                .unwrap_or(false)
+        })
+        .expect("a completion queue directory exists");
+    let corrupt = completion_dir.join("corrupt.json");
+    std::fs::write(&corrupt, "System this is not json").unwrap();
+
+    let completions = bus.background_completions("s1", 10).await.unwrap();
+    assert_eq!(completions.len(), 1, "the corrupt entry is skipped");
+    assert_eq!(completions[0].payload["taskId"], "t1");
+    assert!(bus.has_background_wakeup("s1").await.unwrap());
+
+    // Polling again stays healthy, and the corrupt completion is left in place: it may still
+    // be acknowledged by the parent, so it is skipped rather than deleted.
+    let again = bus.background_completions("s1", 10).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].payload["taskId"], "t1");
+    assert!(corrupt.exists(), "a corrupt completion must not be deleted");
+    assert_eq!(
+        std::fs::read_to_string(&corrupt).unwrap(),
+        "System this is not json"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

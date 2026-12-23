@@ -270,6 +270,10 @@ fn apply_compaction(value: Option<&serde_json::Value>, name: &str) -> Option<Com
                 Ok(v) => config = config.keep_messages(v as usize),
                 Err(e) => invalid = Some(e),
             },
+            "maxImages" | "max_images" => match compaction_int(key, setting) {
+                Ok(v) => config = config.max_images(v as usize),
+                Err(e) => invalid = Some(e),
+            },
             "keepTokens" | "keep_tokens" => match compaction_int(key, setting) {
                 Ok(v) => config = config.keep_tokens(v),
                 Err(e) => invalid = Some(e),
@@ -479,7 +483,7 @@ mod tests {
     fn loader_parses_compaction_configuration() {
         let decl = parse(
             "---\ndescription: Custom compaction\ncompaction:\n  triggerMessages: 9\n  \
-             triggerTokens: 12000\n  reserved: 1000\n  keepMessages: 3\n  keepTokens: 0\n  \
+             triggerTokens: 12000\n  reserved: 1000\n  keepMessages: 3\n  maxImages: 4\n  keepTokens: 0\n  \
              keepTokensMin: 500\n  keepTokensMax: 1500\n  keepTokensRatio: 0.2\n  \
              summaryPrompt: 'Summarize {messages}'\n  flushBeforeCompact: false\n---\nbody",
             "worker",
@@ -491,6 +495,7 @@ mod tests {
         assert_eq!(config.trigger_tokens, 12_000);
         assert_eq!(config.reserved, 1_000);
         assert_eq!(config.keep_messages, 3);
+        assert_eq!(config.max_images, 4);
         assert_eq!(config.keep_tokens, 0);
         assert_eq!(config.keep_tokens_min, 500);
         assert_eq!(config.keep_tokens_max, 1_500);

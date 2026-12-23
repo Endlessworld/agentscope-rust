@@ -30,8 +30,8 @@ use agentscope_core::state::ConflictPolicy;
 use agentscope_core::tool::{Tool, Toolkit};
 
 use crate::filesystem::{
-    CompositeFilesystem, Filesystem, FilesystemKind, LocalFilesystem, LocalFilesystemSpec,
-    LocalFsMode, RemoteFilesystemSpec, SandboxFilesystemSpec,
+    CompositeFilesystem, Filesystem, LocalFilesystem, LocalFilesystemSpec, LocalFsMode,
+    RemoteFilesystemSpec, SandboxFilesystemSpec,
 };
 use crate::tool::CompactConfig;
 
@@ -72,9 +72,7 @@ use super::subagent::{
 };
 use super::team::{TeamClient, TeamContext};
 use super::tools::{ToolFilter, ToolsConfig, ToolsConfigLoader};
-use super::workspace::{
-    PlanModeManager, WorkspaceIndex, WorkspaceManager, WorkspacePathNormalizer,
-};
+use super::workspace::{PlanModeManager, WorkspaceManager, WorkspacePathNormalizer};
 use crate::tool::{
     AgentListTool, AgentSendTool, AgentSpawnTool, ArtifactDeliveryTool, CompactConversationTool,
     FilesystemTool, MemoryGetTool, MemorySaveTool, MemorySearchTool, PlanModeHandle,
@@ -372,7 +370,7 @@ impl HarnessAgent {
             return Ok(None);
         };
         let state = agent.state_handle();
-        let (history, system, session_id) = {
+        let (history, system, session_id, user_id) = {
             let guard = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -388,7 +386,12 @@ impl HarnessAgent {
                 .filter(|message| message.role == agentscope_core::message::MsgRole::System)
                 .cloned()
                 .collect();
-            (history, system, guard.session_id().to_string())
+            (
+                history,
+                system,
+                guard.session_id().to_string(),
+                guard.user_id().map(str::to_string),
+            )
         };
         if history.is_empty() {
             return Ok(None);
@@ -398,6 +401,21 @@ impl HarnessAgent {
         let mut forced = config.clone();
         forced.trigger_messages = 1;
         forced.trigger_tokens = 0;
+        // Cap inline images before the forced compaction. This host path is an explicit
+        // compaction, so `max_images` applies here and never on an ordinary model call.
+        let mut ctx = agentscope_core::agent::RuntimeContext::new()
+            .with_agent_id(self.agent_id.as_str())
+            .with_session_id(session_id.as_str());
+        if let Some(user_id) = user_id {
+            ctx = ctx.with_user_id(user_id);
+        }
+        let history = crate::agent::memory::context_images::cap_images(
+            &history,
+            forced.max_images,
+            Some(&self.filesystem),
+            &ctx,
+        )
+        .await;
         let (replacement, metrics) = compactor
             .compact_if_needed_with_metrics_observed(
                 history,
@@ -2586,28 +2604,12 @@ impl HarnessAgentBuilder {
         let generate_options_defaults = self.effective_generate_options();
 
         // ---- Workspace + filesystem orchestration ----
-        // The SQLite index only indexes the local disk. With a remote/shared store the
-        // authoritative copy is the store, so the index would be a replica-local cache that
-        // every route bypasses: building it anyway left an `.index/workspace.db` where a
-        // deployment that never reads it accumulates files (#2182).
-        let remote_filesystem = self.remote_filesystem_spec.is_some()
-            || matches!(
-                filesystem.kind(),
-                FilesystemKind::Composite | FilesystemKind::Remote
-            );
-        let workspace_index = if remote_filesystem {
-            tracing::warn!(
-                workspace = %resolved_workspace.display(),
-                "skipping the workspace index: a remote/shared filesystem owns workspace content"
-            );
-            None
-        } else {
-            WorkspaceIndex::open(&resolved_workspace)
-        };
-        let workspace_manager = Arc::new(WorkspaceManager::with_index(
+        // Harness no longer opens or maintains a workspace index: workspace content is resolved
+        // through the filesystem itself, so no replica-local `.index/workspace.db` is created
+        // for any mode (#2182, Java bd308edb1).
+        let workspace_manager = Arc::new(WorkspaceManager::with_fs(
             resolved_workspace.clone(),
             Some(Arc::clone(&filesystem)),
-            workspace_index,
         ));
         let _ = workspace_manager.validate();
 
@@ -4039,11 +4041,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A remote/shared filesystem owns workspace content, so no replica-local SQLite index is
-    /// created for it (#2182).
+    /// Harness no longer opens or maintains a workspace index for any mode: no replica-local
+    /// `.index` directory is created and no manager exposes one (#2182, Java bd308edb1).
     #[test]
-    fn a_remote_filesystem_does_not_open_a_workspace_index() {
-        let root = temp_root("no_index_remote");
+    fn no_harness_agent_opens_a_workspace_index() {
+        let root = temp_root("no_index");
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let index_dir = workspace.join(".index");
@@ -4054,15 +4056,10 @@ mod tests {
             .model(Arc::new(NoopModel))
             .build();
         assert!(local.workspace_manager().is_some());
-        #[cfg(feature = "rusqlite")]
         assert!(
-            local
-                .workspace_manager()
-                .and_then(|wm| wm.index())
-                .is_some(),
-            "a local workspace keeps its index"
+            !index_dir.exists(),
+            "a local workspace must not leave a replica-local index behind"
         );
-        let _ = std::fs::remove_dir_all(&index_dir);
 
         let remote = HarnessAgent::builder()
             .cwd(root.clone())
@@ -4074,7 +4071,7 @@ mod tests {
             .build();
         assert!(remote.workspace_manager().is_some());
         assert!(
-            !index_dir.is_dir(),
+            !index_dir.exists(),
             "a remote filesystem must not leave a replica-local index behind"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -4236,6 +4233,67 @@ mod tests {
         assert!(plain.toolkit().get_tool("compact_conversation").is_none());
         assert!(plain.compact_now().await.unwrap().is_none());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn compact_now_caps_excess_inline_images_through_the_workspace() {
+        let root = temp_root("compact_images");
+        let agent = HarnessAgent::builder()
+            .name("image-compaction-agent")
+            .model(Arc::new(NoopModel))
+            .compaction(
+                CompactionConfig::builder()
+                    .max_images(1)
+                    .keep_messages(2)
+                    .build(),
+            )
+            .cwd(root.clone())
+            .workspace(root.join("workspace"))
+            .disable_web_tools()
+            .build();
+        let state = agent.agent().expect("embedded agent").state_handle();
+        {
+            let mut guard = state.lock().unwrap();
+            for data in ["AQ==", "Ag==", "Aw==", "BA=="] {
+                let block = CoreBlock::Image(agentscope_core::message::ImageBlock::new(
+                    agentscope_core::message::Source::Base64(
+                        agentscope_core::message::Base64Source::new("image/png", data),
+                    ),
+                ));
+                guard.context_mut().push(Msg::user_blocks(vec![block]));
+            }
+        }
+
+        let metrics = agent
+            .compact_now()
+            .await
+            .unwrap()
+            .expect("a compaction ran");
+
+        assert_eq!(metrics.metrics.before_msg_count, 4);
+        let context = state.lock().unwrap().context().to_vec();
+        assert_eq!(context.len(), 3, "summary plus the kept tail: {context:?}");
+        let notice = context[1].text_content();
+        assert!(
+            notice.contains("saved to workspace path large_tool_results/context-images/"),
+            "{notice}"
+        );
+        assert!(matches!(&context[2].content[0], CoreBlock::Image(_)));
+        let path = notice
+            .split("saved to workspace path ")
+            .nth(1)
+            .and_then(|rest| rest.split('<').next())
+            .map(|path| path.trim_end_matches('.'))
+            .expect("the notice names the saved path");
+        assert!(
+            agent
+                .filesystem()
+                .exists(&agentscope_core::agent::RuntimeContext::new(), path)
+                .await
+                .unwrap(),
+            "the offloaded image lands in the workspace at {path}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

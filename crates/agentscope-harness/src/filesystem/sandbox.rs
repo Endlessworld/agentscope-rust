@@ -163,6 +163,9 @@ impl Filesystem for SandboxBackedFilesystem {
     async fn write(&self, ctx: &RuntimeContext, path: &str, content: &str) -> Result<()> {
         self.inner.write(ctx, path, content).await
     }
+    async fn write_bytes(&self, ctx: &RuntimeContext, path: &str, content: &[u8]) -> Result<()> {
+        self.inner.write_bytes(ctx, path, content).await
+    }
     async fn edit(
         &self,
         ctx: &RuntimeContext,
@@ -922,6 +925,11 @@ impl Filesystem for PinnedSandboxFilesystem {
         self.inner.write(ctx, path, content).await
     }
 
+    async fn write_bytes(&self, ctx: &RuntimeContext, path: &str, content: &[u8]) -> Result<()> {
+        self.ensure_live()?;
+        self.inner.write_bytes(ctx, path, content).await
+    }
+
     async fn edit(
         &self,
         ctx: &RuntimeContext,
@@ -1042,6 +1050,10 @@ impl Filesystem for RoutedSandboxFilesystem {
 
     async fn write(&self, ctx: &RuntimeContext, path: &str, content: &str) -> Result<()> {
         self.composite.write(ctx, path, content).await
+    }
+
+    async fn write_bytes(&self, ctx: &RuntimeContext, path: &str, content: &[u8]) -> Result<()> {
+        self.composite.write_bytes(ctx, path, content).await
     }
 
     async fn edit(

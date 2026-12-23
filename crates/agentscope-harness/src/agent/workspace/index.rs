@@ -1,9 +1,15 @@
 //! Best-effort SQLite index for the local workspace, mirroring `WorkspaceIndex`.
 //!
+//! **Deprecated:** Harness no longer opens, consults or maintains this index; workspace
+//! content is resolved through the filesystem itself (Java `bd308edb1`). The type stays
+//! available for callers that manage it explicitly.
+//!
 //! Tracks files materialized locally under two path prefixes: `agents/*/sessions/**`
 //! and `memory/**`. The index is used to speed up `ls / glob / exists / grep` in
 //! remote-backed workspace mode by avoiding full-store key scans. File *content* is
 //! never stored — `grep` still fetches each candidate file authoritatively.
+
+#![allow(deprecated)]
 
 use std::path::Path;
 use std::sync::Arc;
@@ -57,6 +63,9 @@ fn like_prefix(prefix: &str) -> String {
 ///
 /// All methods are best-effort and never propagate errors to callers: a failed
 /// upsert/remove/read logs at debug/trace and degrades gracefully.
+#[deprecated(
+    note = "Harness no longer opens or maintains the workspace index; the type is kept for callers that manage it explicitly"
+)]
 pub struct WorkspaceIndex {
     // `rusqlite::Connection` is `Send` but not `Sync`, so guard it behind a `Mutex`
     // to make `WorkspaceIndex` shareable via `Arc`.

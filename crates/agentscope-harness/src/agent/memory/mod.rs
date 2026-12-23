@@ -8,6 +8,7 @@
 pub(crate) mod budget;
 pub mod compaction;
 pub mod consolidator;
+pub mod context_images;
 pub mod eviction;
 pub mod flush;
 pub mod session;

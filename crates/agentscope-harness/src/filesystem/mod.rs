@@ -168,6 +168,18 @@ pub trait Filesystem: Send + Sync + 'static {
         limit: usize,
     ) -> Result<FileData>;
     async fn write(&self, ctx: &RuntimeContext, path: &str, content: &str) -> Result<()>;
+
+    /// Writes raw bytes to `path`, replacing any existing content.
+    ///
+    /// Binary offloads (context-image snapshots) cannot travel through the UTF-8 `write`.
+    /// Backends that persist arbitrary bytes override this; the default reports that binary
+    /// writes are unsupported.
+    async fn write_bytes(&self, _ctx: &RuntimeContext, path: &str, _content: &[u8]) -> Result<()> {
+        Err(agentscope_core::Error::Tool(format!(
+            "Binary writes are not supported by this filesystem: {path}"
+        )))
+    }
+
     async fn edit(
         &self,
         ctx: &RuntimeContext,

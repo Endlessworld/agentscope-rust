@@ -88,9 +88,7 @@ fn stripe_of(rel: &str) -> usize {
 pub struct WorkspaceManager {
     workspace: PathBuf,
     filesystem: Option<Arc<dyn Filesystem>>,
-    index: Option<Arc<WorkspaceIndex>>,
     namespace_factory: Option<Arc<dyn NamespaceFactory>>,
-    owns_index: bool,
     path_locks: PathLocks,
     /// Root-level runtime-data copies already reported as un-namespaced leftovers.
     warned_legacy_root_copies: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -102,65 +100,40 @@ impl WorkspaceManager {
         Self::with_fs(workspace, None)
     }
 
-    /// Creates a manager with the given filesystem and an internally-owned index.
+    /// Creates a manager with the given filesystem.
     pub fn with_fs(workspace: impl Into<PathBuf>, filesystem: Option<Arc<dyn Filesystem>>) -> Self {
-        let workspace = workspace.into();
-        let index = WorkspaceIndex::open(&workspace);
-        Self {
-            workspace,
-            filesystem,
-            index,
-            namespace_factory: None,
-            owns_index: true,
-            path_locks: path_lock_table(),
-            warned_legacy_root_copies: Default::default(),
-        }
-    }
-
-    /// Creates a manager with an externally-supplied index (this manager does not own it).
-    pub fn with_index(
-        workspace: impl Into<PathBuf>,
-        filesystem: Option<Arc<dyn Filesystem>>,
-        index: Option<Arc<WorkspaceIndex>>,
-    ) -> Self {
         Self {
             workspace: workspace.into(),
             filesystem,
-            index,
             namespace_factory: None,
-            owns_index: false,
             path_locks: path_lock_table(),
             warned_legacy_root_copies: Default::default(),
         }
     }
 
-    /// Creates a manager with an externally-supplied index and namespace factory.
+    /// Compatibility constructor; the index is no longer attached or maintained by Harness.
+    #[deprecated(note = "Harness no longer opens or maintains a workspace index; use with_fs")]
+    pub fn with_index(
+        workspace: impl Into<PathBuf>,
+        filesystem: Option<Arc<dyn Filesystem>>,
+        _index: Option<Arc<WorkspaceIndex>>,
+    ) -> Self {
+        Self::with_fs(workspace, filesystem)
+    }
+
+    /// Creates a manager with a namespace factory.
     pub fn with_namespace(
         workspace: impl Into<PathBuf>,
         filesystem: Option<Arc<dyn Filesystem>>,
-        index: Option<Arc<WorkspaceIndex>>,
         namespace_factory: Option<Arc<dyn NamespaceFactory>>,
     ) -> Self {
         Self {
             workspace: workspace.into(),
             filesystem,
-            index,
             namespace_factory,
-            owns_index: false,
             path_locks: path_lock_table(),
             warned_legacy_root_copies: Default::default(),
         }
-    }
-
-    /// Releases the SQLite-backed index when this manager owns it.
-    pub fn close(&self) {
-        // rusqlite `Connection` is closed on drop; nothing to do here when externally owned.
-        let _ = self.owns_index;
-    }
-
-    /// Returns the best-effort workspace index (may be `None` when unavailable).
-    pub fn index(&self) -> Option<&WorkspaceIndex> {
-        self.index.as_deref()
     }
 
     /// Returns the configured filesystem layer, if any.
@@ -381,9 +354,6 @@ impl WorkspaceManager {
         match &self.filesystem {
             None => self.write_local_file(&normalized, content),
             Some(fs) => {
-                if let Some(index) = &self.index {
-                    index.upsert(&normalized, content.len() as i64, None);
-                }
                 if let Err(error) = write_through_fs(fs.as_ref(), ctx, &normalized, content).await {
                     tracing::warn!(
                         path = %normalized,
@@ -718,11 +688,7 @@ impl WorkspaceManager {
             .open(&local)
         {
             use std::io::Write;
-            if f.write_all(content.as_bytes()).is_ok() {
-                if let Some(index) = &self.index {
-                    index.upsert_from_local_file(relative_path, &local);
-                }
-            }
+            let _ = f.write_all(content.as_bytes());
         } else {
             tracing::warn!("Failed to append {}: {}", local.display(), relative_path);
         }
@@ -747,18 +713,11 @@ impl WorkspaceManager {
         let write_ok = std::fs::write(&temp, content.as_bytes());
         if write_ok.is_ok() {
             match std::fs::rename(&temp, &local) {
-                Ok(()) => {
-                    if let Some(index) = &self.index {
-                        index.upsert_from_local_file(relative_path, &local);
-                    }
-                }
+                Ok(()) => {}
                 Err(_) => {
                     // Fall back to plain copy when rename fails across devices.
                     let _ = std::fs::copy(&temp, &local);
                     let _ = std::fs::remove_file(&temp);
-                    if let Some(index) = &self.index {
-                        index.upsert_from_local_file(relative_path, &local);
-                    }
                 }
             }
         } else {
@@ -1024,7 +983,7 @@ mod tests {
         let root = temp_dir("ns");
         use super::super::namespace::UserSessionNamespace;
         let factory: Arc<dyn NamespaceFactory> = Arc::new(UserSessionNamespace);
-        let mgr = WorkspaceManager::with_namespace(root.clone(), None, None, Some(factory.clone()));
+        let mgr = WorkspaceManager::with_namespace(root.clone(), None, Some(factory.clone()));
         let ctx = RuntimeContext::new()
             .with_user_id("u1")
             .with_session_id("s1");
@@ -1044,7 +1003,7 @@ mod tests {
         let fs: Arc<dyn Filesystem> = Arc::new(crate::filesystem::LocalFilesystem::sandboxed(
             fs_root.clone(),
         ));
-        let mgr = WorkspaceManager::with_namespace(root.clone(), Some(fs), None, Some(factory));
+        let mgr = WorkspaceManager::with_namespace(root.clone(), Some(fs), Some(factory));
 
         let identified = RuntimeContext::new()
             .with_user_id("u1")
@@ -1067,7 +1026,7 @@ mod tests {
         let fs: Arc<dyn Filesystem> = Arc::new(crate::filesystem::LocalFilesystem::sandboxed(
             fs_root.clone(),
         ));
-        let mgr = WorkspaceManager::with_namespace(root.clone(), Some(fs), None, Some(factory));
+        let mgr = WorkspaceManager::with_namespace(root.clone(), Some(fs), Some(factory));
         let alice = RuntimeContext::new()
             .with_user_id("alice")
             .with_session_id("s1");

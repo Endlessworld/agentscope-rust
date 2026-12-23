@@ -76,6 +76,12 @@ impl Filesystem for BakedContextFilesystem {
         self.delegate.write(&self.baked_rc, path, content).await
     }
 
+    async fn write_bytes(&self, _ctx: &RuntimeContext, path: &str, content: &[u8]) -> Result<()> {
+        self.delegate
+            .write_bytes(&self.baked_rc, path, content)
+            .await
+    }
+
     async fn edit(
         &self,
         _ctx: &RuntimeContext,
