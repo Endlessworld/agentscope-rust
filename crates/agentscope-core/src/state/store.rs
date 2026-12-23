@@ -469,11 +469,25 @@ impl AgentStateStore for InMemoryAgentStateStore {
         // A single write lock covers the read-check-write so the caller never observes a
         // concurrent writer's version (Java #3236 / #3220).
         let mut g = self.inner.write().unwrap();
-        let session = g
-            .entry(normalize_user(user_id))
-            .or_default()
-            .entry(session_id.to_string())
-            .or_insert_with(SessionData::default);
+        // Only an unconditional write (`UNVERSIONED`) or a create-time expectation (`0`)
+        // may create the session. Any other expected version addresses a session that
+        // must already exist: a plain lookup keeps a deleted session deleted when a
+        // stale writer retries (Java #5091). Creating the bucket on the `0` path only makes
+        // the create-time check addressable; the version comparison below still decides.
+        let session = if expected_version == UNVERSIONED || expected_version == 0 {
+            g.entry(normalize_user(user_id))
+                .or_default()
+                .entry(session_id.to_string())
+                .or_insert_with(SessionData::default)
+        } else {
+            let Some(session) = g
+                .get_mut(&normalize_user(user_id))
+                .and_then(|bucket| bucket.get_mut(session_id))
+            else {
+                return UNVERSIONED;
+            };
+            session
+        };
         let current = session.versions.get(key).copied().unwrap_or(0);
         if expected_version != UNVERSIONED && current != expected_version {
             return UNVERSIONED;

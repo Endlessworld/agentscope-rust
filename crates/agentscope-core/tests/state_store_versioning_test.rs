@@ -72,6 +72,87 @@ async fn in_memory_plain_save_bumps_version() {
 }
 
 #[tokio::test]
+async fn in_memory_stale_write_does_not_recreate_a_deleted_session() {
+    // Java #5091: a stale CAS retry after the session was deleted must return
+    // `UNVERSIONED` without recreating an empty session.
+    let store = InMemoryAgentStateStore::new();
+    assert_eq!(
+        store
+            .save_if_version(Some("user"), "session", "k", json!("a"), 0)
+            .await,
+        1
+    );
+    store.delete(Some("user"), "session").await;
+    assert!(!store.exists(Some("user"), "session").await);
+
+    assert_eq!(
+        store
+            .save_if_version(Some("user"), "session", "k", json!("b"), 1)
+            .await,
+        UNVERSIONED
+    );
+    assert!(!store.exists(Some("user"), "session").await);
+    assert!(store.list_session_ids(Some("user")).await.is_empty());
+    assert_eq!(store.get_session_count(), 0);
+    assert_eq!(store.get(Some("user"), "session", "k").await, None);
+}
+
+#[tokio::test]
+async fn in_memory_create_style_writes_still_recreate_a_deleted_session() {
+    let store = InMemoryAgentStateStore::new();
+    assert_eq!(
+        store
+            .save_if_version(Some("user"), "session", "k", json!("a"), 0)
+            .await,
+        1
+    );
+    store.delete(Some("user"), "session").await;
+
+    // `expected_version = 0` may get-or-create.
+    assert_eq!(
+        store
+            .save_if_version(Some("user"), "session", "k", json!("b"), 0)
+            .await,
+        1
+    );
+    assert!(store.exists(Some("user"), "session").await);
+    store.delete(Some("user"), "session").await;
+
+    // An unconditional write (`UNVERSIONED`) may get-or-create too.
+    assert_eq!(
+        store
+            .save_if_version(Some("user"), "session", "k", json!("c"), UNVERSIONED)
+            .await,
+        1
+    );
+    assert!(store.exists(Some("user"), "session").await);
+    assert_eq!(
+        store.list_session_ids(Some("user")).await,
+        vec!["session".to_string()]
+    );
+
+    // A key never written on an existing session conflicts (current version 0)
+    // and must not create the key.
+    assert_eq!(
+        store
+            .save_if_version(Some("user"), "session", "never-written", json!("x"), 1)
+            .await,
+        UNVERSIONED
+    );
+    assert_eq!(
+        store.get(Some("user"), "session", "never-written").await,
+        None
+    );
+    assert_eq!(
+        store
+            .get_versioned(Some("user"), "session", "never-written")
+            .await
+            .version,
+        0
+    );
+}
+
+#[tokio::test]
 async fn json_file_store_degrades_to_unconditional_writes() {
     let dir = std::env::temp_dir().join(format!(
         "agentscope-state-store-test-{}",

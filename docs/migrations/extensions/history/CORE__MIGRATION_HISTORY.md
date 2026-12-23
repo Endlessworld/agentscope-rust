@@ -158,3 +158,12 @@
 
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+
+## 2026-12-23 第六批迁移（batch6）
+
+### CORE-49：陈旧版本写不再复活已删除 session（Java `912256526`）
+
+- **改动位置**：`crates/agentscope-core/src/state/store.rs` —— `InMemoryAgentStateStore::save_if_version` 仅在 `expected_version == UNVERSIONED` 或 `0` 时 get-or-create；携带陈旧版本的写不再重新创建已删除的 session。
+- **测试**：`crates/agentscope-core/tests/state_store_versioning_test.rs` 的 `in_memory_stale_write_does_not_recreate_a_deleted_session`、`in_memory_create_style_writes_still_recreate_a_deleted_session`（该测试目标 13 passed）。
+- **验证**：`cargo test -p agentscope-core --no-fail-fast -j 2` → EXIT=0。
+- **差异/简化**：无（与 Java 行为对齐）。
