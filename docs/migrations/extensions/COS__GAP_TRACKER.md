@@ -315,3 +315,10 @@
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/COS__MIGRATION_HISTORY.md`](./history/COS__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| COS-19 | `bd308edb1`（B3） | 已完成 | `crates/agentscope-extensions-cos/src/base_store.rs`：`normalizes_keys()` 返回 `true` | `normalizes_leading_slashes_in_keys` |
+| COS-20 | `9f5898b5c` | 已完成 | `base_store.rs` 抽 `list_data_keys` + `list_keys`（keys-only，不覆写 `supports_native_key_listing`，保持 false） | `list_keys_filters_prefix_without_reading_values`（修复：计数器基线取 put 之后，put 会读 version sidecar）、`list_keys_paginates_in_key_order_and_excludes_versions` |

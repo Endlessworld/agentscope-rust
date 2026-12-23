@@ -220,3 +220,12 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 规模口径（沿用既有实测，本轮未跑 cargo）：Java 5 个主类（882 非空行）+ 4 个测试类 62 个 `@Test`；Rust 13 个 `src/*.rs`（5241 非空行）+ **105** 内联 test（58 `#[test]` + 47 `#[tokio::test]`）+ 3 个 `no_run` doctest（只编译不执行）。
+
+## 2026-12-23 第六批迁移（batch6）
+
+- **范围**：Java `dba58d730..7078e2329`，本模块涉及 `bd308edb1`（B3）与 `9f5898b5c`。
+- **COS-19（已完成）**：`crates/agentscope-extensions-cos/src/base_store.rs` `normalizes_keys()` 返回 `true`，测试 `normalizes_leading_slashes_in_keys`。
+- **COS-20（已完成）**：`base_store.rs` 抽 `list_data_keys` + `list_keys`（keys-only，不覆写 `supports_native_key_listing`，保持 false）；测试 `list_keys_filters_prefix_without_reading_values`、`list_keys_paginates_in_key_order_and_excludes_versions`。
+- **修复记录**：`list_keys_filters_prefix_without_reading_values` 计数器基线取 put 之后（put 会读 version sidecar）。
+- **差异**：无。
+- **验证**：`cargo test -p agentscope-extensions-cos --no-fail-fast -j 2` 全绿；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。
