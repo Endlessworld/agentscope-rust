@@ -10,13 +10,17 @@
 mod dialect;
 
 pub use dialect::{
-    like_prefix_pattern, namespace_path, validate_key, H2StoreDialect, MysqlStoreDialect,
-    PostgresStoreDialect, SqliteStoreDialect, StoreDialect, NS_SEPARATOR,
+    like_prefix_pattern, list_keys_prefix_parameter, namespace_path, validate_key,
+    BatchSelectQuery, H2StoreDialect, ListKeysQuery, MysqlStoreDialect, PostgresStoreDialect,
+    SqlParam, SqliteStoreDialect, StoreDialect, NS_SEPARATOR,
 };
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
-use agentscope_harness::filesystem::remote::store::{BaseStore, StoreItem, StoreValue};
+use agentscope_harness::filesystem::remote::store::{
+    key_batches, BaseStore, StoreItem, StoreValue,
+};
 
 use crate::error::{MysqlError, MysqlResult};
 use crate::identifier::validate_identifier;
@@ -69,14 +73,32 @@ pub trait SqlBackend: Send + Sync {
     /// Fetches `(value_json, version)` for a single item.
     fn select(&self, sql: &str, ns_path: &str, key: &str) -> MysqlResult<Option<(String, i64)>>;
 
-    /// Prefix search returning `(item_key, value_json, version)` ordered by key.
+    /// Exact-namespace search returning `(item_key, value_json, version)` ordered by key.
     fn search(
         &self,
         sql: &str,
-        like_pattern: &str,
+        namespace_path: &str,
         limit: usize,
         offset: usize,
     ) -> MysqlResult<Vec<(String, String, i64)>>;
+
+    /// Runs a keys-only page query, returning the raw key cells in backend order.
+    ///
+    /// `params` are the query's address parameters; `limit` and `offset` are bound after them.
+    fn list_keys(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+        limit: usize,
+        offset: usize,
+    ) -> MysqlResult<Vec<Vec<u8>>>;
+
+    /// Runs a batch read, returning raw `(item_key, value_json, version)` cells.
+    fn batch_rows(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> MysqlResult<Vec<(Vec<u8>, Vec<u8>, i64)>>;
 
     /// Deletes a single item.
     fn delete(&self, sql: &str, ns_path: &str, key: &str) -> MysqlResult<()>;
@@ -99,6 +121,8 @@ pub struct MysqlStore {
     backend: Arc<dyn SqlBackend>,
     dialect: Arc<dyn StoreDialect>,
     table_name: String,
+    /// Cached result of the dialect's batch point-read probe (lazy).
+    point_reads_for_batch: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for MysqlStore {
@@ -151,9 +175,58 @@ impl MysqlStore {
             .render(self.dialect.cas_update_sql(), &self.table_name)
     }
 
-    fn search_sql(&self) -> String {
+    fn search_exact_sql(&self) -> String {
         self.dialect
-            .render(self.dialect.search_sql(), &self.table_name)
+            .render(self.dialect.search_exact_sql(), &self.table_name)
+    }
+
+    /// Lazily probes whether the dialect's batch read would lose point-read key semantics.
+    fn point_reads_for_batch(&self) -> bool {
+        *self.point_reads_for_batch.get_or_init(|| {
+            self.dialect
+                .requires_point_reads_for_batch(&self.table_name)
+        })
+    }
+
+    /// Reads one batch of keys and returns the found items in request order, keeping
+    /// duplicates and skipping keys absent from the batch result.
+    fn read_batch(&self, ns_path: &str, keys: &[String]) -> Vec<StoreItem> {
+        let query = self.dialect.batch_select(ns_path, keys);
+        let sql = self.dialect.render(&query.sql, &self.table_name);
+        let rows = match self.backend.batch_rows(&sql, &query.params) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    table = %self.table_name,
+                    key_count = keys.len(),
+                    "MysqlStore batch read failed; returning no items"
+                );
+                return Vec::new();
+            }
+        };
+        let mut found: HashMap<String, StoreItem> = HashMap::with_capacity(rows.len());
+        for (raw_key, raw_json, version) in rows {
+            let key = self.dialect.listed_key(&raw_key);
+            let json = self.dialect.batch_result_json(&raw_json);
+            match MysqlStore::deserialize(&json) {
+                Ok(value) => {
+                    found.insert(
+                        key.clone(),
+                        StoreItem::new(key, value, version.max(0) as u64),
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    key = %key,
+                    table = %self.table_name,
+                    "MysqlStore could not decode a stored value during batch read"
+                ),
+            }
+        }
+        keys.iter()
+            .filter_map(|key| found.get(key).cloned())
+            .collect()
     }
 
     fn delete_sql(&self) -> String {
@@ -210,13 +283,13 @@ impl BaseStore for MysqlStore {
         if limit == 0 {
             return Vec::new();
         }
-        let pattern = match like_prefix_pattern(namespace, self.dialect.like_escape_char()) {
-            Ok(p) => p,
+        let ns_path = match namespace_path(namespace) {
+            Ok(path) => path,
             Err(_) => return Vec::new(),
         };
         let rows = match self
             .backend
-            .search(&self.search_sql(), &pattern, limit, offset)
+            .search(&self.search_exact_sql(), &ns_path, limit, offset)
         {
             Ok(r) => r,
             Err(_) => return Vec::new(),
@@ -228,6 +301,71 @@ impl BaseStore for MysqlStore {
                     .map(|value| StoreItem::new(key, value, version.max(0) as u64))
             })
             .collect()
+    }
+
+    /// Keys-only listing runs a native dialect query on the exact namespace and literal
+    /// key prefix instead of materializing values.
+    fn supports_native_key_listing(&self) -> bool {
+        true
+    }
+
+    fn list_keys(
+        &self,
+        namespace: &[String],
+        prefix: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let ns_path = match namespace_path(namespace) {
+            Ok(path) => path,
+            Err(_) => return Vec::new(),
+        };
+        let query = self.dialect.list_keys_query(&ns_path, prefix.unwrap_or(""));
+        let sql = self.dialect.render(&query.sql, &self.table_name);
+        match self.backend.list_keys(&sql, &query.params, limit, offset) {
+            Ok(rows) => rows
+                .iter()
+                .map(|raw| self.dialect.listed_key(raw))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Reads the requested keys in batches, keeping request order and duplicates and
+    /// skipping missing keys. Rows are matched back by the delivered key spelling, so a
+    /// case-insensitive legacy column cannot resolve a differently-cased alias the way a
+    /// point read can.
+    fn get_many(&self, namespace: &[String], keys: &[String]) -> Vec<StoreItem> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // Same key validation as `get`: an invalid key never names a stored row.
+        let keys: Vec<String> = keys
+            .iter()
+            .filter(|key| validate_key(key.as_str()).is_ok())
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        if self.point_reads_for_batch() {
+            return keys
+                .iter()
+                .filter_map(|key| self.get(namespace, key))
+                .collect();
+        }
+        let ns_path = match namespace_path(namespace) {
+            Ok(path) => path,
+            Err(_) => return Vec::new(),
+        };
+        let mut result = Vec::with_capacity(keys.len());
+        for batch in key_batches(&keys) {
+            result.extend(self.read_batch(&ns_path, batch));
+        }
+        result
     }
 
     fn delete(&self, namespace: &[String], key: &str) {
@@ -366,6 +504,7 @@ impl MysqlStoreBuilder {
             backend,
             dialect,
             table_name,
+            point_reads_for_batch: OnceLock::new(),
         }
     }
 
@@ -388,6 +527,7 @@ impl MysqlStoreBuilder {
             backend,
             dialect,
             table_name,
+            point_reads_for_batch: OnceLock::new(),
         })
     }
 }
@@ -456,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_subnamespaces() {
+    fn search_is_exact_to_the_namespace() {
         let s = store();
         s.put(&ns(&["a"]), "k1", obj());
         s.put(&ns(&["a", "b"]), "k2", obj());
@@ -466,9 +606,7 @@ mod tests {
             .iter()
             .map(|i| i.key.clone())
             .collect();
-        assert!(keys.contains(&"k1".to_string()));
-        assert!(keys.contains(&"k2".to_string()));
-        assert!(!keys.contains(&"k3".to_string()));
+        assert_eq!(keys, vec!["k1".to_string()]);
     }
 
     #[test]
@@ -481,6 +619,158 @@ mod tests {
         let page = s.search(&n, 2, 2);
         assert_eq!(page.len(), 2);
         assert_eq!(page[0].key, "k2");
+    }
+
+    #[test]
+    fn list_keys_filters_by_literal_prefix_and_paginates() {
+        let s = store();
+        let n = ns(&["ws"]);
+        for key in [
+            "/notes/b",
+            "/notes/a",
+            "/notes/a_b",
+            "/notes/axb",
+            "/other/c",
+        ] {
+            s.put(&n, key, obj());
+        }
+        s.put(&ns(&["ws", "child"]), "/notes/z", obj());
+
+        assert!(s.supports_native_key_listing());
+        assert_eq!(
+            s.list_keys(&n, Some("/notes/"), 10, 0),
+            vec!["/notes/a", "/notes/a_b", "/notes/axb", "/notes/b"]
+        );
+        // `_` in a prefix is literal, not a LIKE wildcard.
+        assert_eq!(
+            s.list_keys(&n, Some("/notes/a_"), 10, 0),
+            vec!["/notes/a_b"]
+        );
+        assert_eq!(
+            s.list_keys(&n, None, 10, 0),
+            vec![
+                "/notes/a",
+                "/notes/a_b",
+                "/notes/axb",
+                "/notes/b",
+                "/other/c"
+            ]
+        );
+        assert_eq!(
+            s.list_keys(&n, Some(""), 10, 0),
+            s.list_keys(&n, None, 10, 0)
+        );
+        assert_eq!(
+            s.list_keys(&n, Some("/notes/"), 2, 1),
+            vec!["/notes/a_b", "/notes/axb"]
+        );
+        assert!(s.list_keys(&n, Some("/notes/"), 0, 0).is_empty());
+        assert!(s.list_keys(&n, Some("/notes/"), 10, 10).is_empty());
+        // Child namespaces are different containers.
+        assert_eq!(
+            s.list_keys(&ns(&["ws", "child"]), None, 10, 0),
+            vec!["/notes/z"]
+        );
+        let invalid = vec![format!("bad{}seg", NS_SEPARATOR)];
+        assert!(s.list_keys(&invalid, None, 10, 0).is_empty());
+    }
+
+    #[test]
+    fn get_many_keeps_request_order_duplicates_and_skips_missing() {
+        let s = store();
+        let n = ns(&["ws"]);
+        s.put(&n, "b", obj());
+        s.put(&n, "a", obj());
+        s.put(&ns(&["ws", "child"]), "missing", obj());
+
+        let keys = ns(&["b", "missing", "a", "b", ""]);
+        let items = s.get_many(&n, &keys);
+        let found: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(found, vec!["b", "a", "b"]);
+        assert!(s.get_many(&n, &[]).is_empty());
+        assert!(s.get_many(&n, &ns(&[""])).is_empty());
+    }
+
+    #[test]
+    fn get_many_splits_large_requests_across_statement_batches() {
+        let backend = Arc::new(InMemorySqlBackend::default());
+        let s = MysqlStore::builder(backend.clone())
+            .initialize_schema(true)
+            .build();
+        let n = ns(&["ws"]);
+        for key in ["a", "b", "c"] {
+            s.put(&n, key, obj());
+        }
+        let requested: Vec<String> = (0..501)
+            .map(|i| match i % 4 {
+                0 => "missing",
+                1 => "c",
+                2 => "a",
+                _ => "b",
+            })
+            .map(String::from)
+            .collect();
+
+        let items = s.get_many(&n, &requested);
+        let keys: Vec<String> = items.into_iter().map(|item| item.key).collect();
+        let expected: Vec<String> = requested
+            .iter()
+            .filter(|key| key.as_str() != "missing")
+            .cloned()
+            .collect();
+        assert_eq!(keys, expected);
+        assert_eq!(backend.batch_rows_calls(), 2);
+    }
+
+    #[derive(Debug)]
+    struct PointReadDialect;
+
+    impl StoreDialect for PointReadDialect {
+        fn name(&self) -> &str {
+            "point-reads"
+        }
+
+        fn create_table_sql(&self) -> &'static str {
+            MysqlStoreDialect.create_table_sql()
+        }
+
+        fn upsert_sql(&self) -> &'static str {
+            MysqlStoreDialect.upsert_sql()
+        }
+
+        fn insert_sql(&self) -> &'static str {
+            MysqlStoreDialect.insert_sql()
+        }
+
+        fn cas_update_sql(&self) -> &'static str {
+            MysqlStoreDialect.cas_update_sql()
+        }
+
+        fn requires_point_reads_for_batch(&self, _table: &str) -> bool {
+            true
+        }
+
+        fn batch_select(&self, _namespace: &str, _keys: &[String]) -> BatchSelectQuery {
+            panic!("batch read must not run when the dialect requires point reads");
+        }
+    }
+
+    #[test]
+    fn get_many_falls_back_to_point_reads_when_the_dialect_requires_it() {
+        let backend = Arc::new(InMemorySqlBackend::default());
+        let s = MysqlStore::builder(backend.clone())
+            .dialect(Arc::new(PointReadDialect))
+            .initialize_schema(true)
+            .build();
+        let n = ns(&["ws"]);
+        s.put(&n, "a", obj());
+        s.put(&n, "b", obj());
+
+        let keys = ns(&["b", "missing", "a", "b"]);
+        let items = s.get_many(&n, &keys);
+        let found: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(found, vec!["b", "a", "b"]);
+        assert_eq!(backend.batch_rows_calls(), 0);
     }
 
     #[test]

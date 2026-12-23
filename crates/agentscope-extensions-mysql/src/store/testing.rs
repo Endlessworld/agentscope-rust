@@ -4,10 +4,11 @@
 //! versioning so the CAS semantics of [`super::MysqlStore`] can be exercised without a
 //! live database. It is compiled only under `cfg(test)`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use super::SqlBackend;
+use super::{SqlBackend, SqlParam};
 use crate::error::{MysqlError, MysqlResult};
 
 #[derive(Debug, Default)]
@@ -21,6 +22,7 @@ struct Row {
 #[derive(Default)]
 pub struct InMemorySqlBackend {
     rows: Mutex<HashMap<(String, String), Row>>,
+    batch_rows_calls: AtomicUsize,
 }
 
 impl InMemorySqlBackend {
@@ -30,6 +32,11 @@ impl InMemorySqlBackend {
 
     fn row_count(&self) -> usize {
         self.rows.lock().unwrap().len()
+    }
+
+    /// Number of [`SqlBackend::batch_rows`] statements executed so far.
+    pub fn batch_rows_calls(&self) -> usize {
+        self.batch_rows_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -117,23 +124,78 @@ impl SqlBackend for InMemorySqlBackend {
     fn search(
         &self,
         _sql: &str,
-        like_pattern: &str,
+        namespace_path: &str,
         limit: usize,
         offset: usize,
     ) -> MysqlResult<Vec<(String, String, i64)>> {
-        // Translate the SQL LIKE pattern (using '!' as the escape char) into a plain
-        // prefix match on the decoded characters, mirroring the in-memory store's
-        // prefix semantics.
-        let prefix = decode_like_prefix(like_pattern, '!');
         let rows = self.rows.lock().unwrap();
         let mut matches: Vec<(String, String, i64)> = rows
             .iter()
-            .filter(|((ns_path, _), _)| ns_path.starts_with(&prefix) || prefix.is_empty())
-            .filter(|((ns_path, _), _)| ns_path.contains(&prefix) || ns_path.starts_with(&prefix))
+            .filter(|((ns_path, _), _)| ns_path == namespace_path)
             .map(|((_, key), row)| (key.clone(), row.value_json.clone(), row.version))
             .collect();
         matches.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(matches.into_iter().skip(offset).take(limit).collect())
+    }
+
+    fn list_keys(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+        limit: usize,
+        offset: usize,
+    ) -> MysqlResult<Vec<Vec<u8>>> {
+        let ns_path = param_text(params.first());
+        // Recognise the dialects' key prefix predicate: the bytes `instr` variants bind
+        // the literal prefix, the others bind a `LIKE` pattern (or, for PostgreSQL's
+        // C-collation range, the literal prefix directly).
+        let prefix = if sql.contains("instr(CAST(item_key AS BLOB)") {
+            param_text(params.get(1))
+        } else if sql.contains("INSTR(item_key, ?)") {
+            param_text(params.get(2))
+        } else if sql.contains("LIKE") {
+            decode_like_prefix(&param_text(params.get(1)), '!')
+        } else {
+            param_text(params.get(1))
+        };
+        let rows = self.rows.lock().unwrap();
+        let mut keys: Vec<String> = rows
+            .iter()
+            .filter(|((path, key), _)| *path == ns_path && key.starts_with(&prefix))
+            .map(|((_, key), _)| key.clone())
+            .collect();
+        keys.sort();
+        Ok(keys
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(String::into_bytes)
+            .collect())
+    }
+
+    fn batch_rows(
+        &self,
+        _sql: &str,
+        params: &[SqlParam],
+    ) -> MysqlResult<Vec<(Vec<u8>, Vec<u8>, i64)>> {
+        self.batch_rows_calls.fetch_add(1, Ordering::SeqCst);
+        let ns_path = param_text(params.first());
+        let rows = self.rows.lock().unwrap();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for key in params.iter().skip(1).map(|p| param_text(Some(p))) {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(row) = rows.get(&(ns_path.clone(), key.clone())) {
+                out.push((
+                    key.into_bytes(),
+                    row.value_json.clone().into_bytes(),
+                    row.version,
+                ));
+            }
+        }
+        Ok(out)
     }
 
     fn delete(&self, _sql: &str, ns_path: &str, key: &str) -> MysqlResult<()> {
@@ -142,6 +204,15 @@ impl SqlBackend for InMemorySqlBackend {
             .unwrap()
             .remove(&Self::row_key(ns_path, key));
         Ok(())
+    }
+}
+
+/// Decodes one bind parameter as text (UTF-8 for binary parameters).
+fn param_text(param: Option<&SqlParam>) -> String {
+    match param {
+        Some(SqlParam::Text(text)) => text.clone(),
+        Some(SqlParam::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+        None => String::new(),
     }
 }
 

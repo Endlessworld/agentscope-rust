@@ -31,7 +31,7 @@ use crate::guard::LockBackend;
 use crate::identifier::validate_identifier;
 use crate::snapshot::SnapshotBackend;
 use crate::state::{compose_slot_id, slot_id_prefix, CasOutcome, StateBackend};
-use crate::store::SqlBackend;
+use crate::store::{SqlBackend, SqlParam};
 
 /// A `mysql_async` pool plus the runtime that drives it, exposed through the crate's
 /// synchronous backend traits.
@@ -719,7 +719,7 @@ impl SqlBackend for MysqlAsyncBackend {
     fn search(
         &self,
         sql: &str,
-        like_pattern: &str,
+        namespace_path: &str,
         limit: usize,
         offset: usize,
     ) -> MysqlResult<Vec<(String, String, i64)>> {
@@ -727,9 +727,41 @@ impl SqlBackend for MysqlAsyncBackend {
         self.block_on(async {
             conn.exec::<(String, String, i64), _, _>(
                 sql,
-                (like_pattern.to_string(), limit as i64, offset as i64),
+                (namespace_path.to_string(), limit as i64, offset as i64),
             )
             .await
+        })
+        .map_err(driver_error)
+    }
+
+    fn list_keys(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+        limit: usize,
+        offset: usize,
+    ) -> MysqlResult<Vec<Vec<u8>>> {
+        let mut conn = self.conn()?;
+        let mut values = positional_values(params);
+        values.push(Value::from(limit as i64));
+        values.push(Value::from(offset as i64));
+        self.block_on(async {
+            conn.exec::<Vec<u8>, _, _>(sql, Params::Positional(values))
+                .await
+        })
+        .map_err(driver_error)
+    }
+
+    fn batch_rows(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> MysqlResult<Vec<(Vec<u8>, Vec<u8>, i64)>> {
+        let mut conn = self.conn()?;
+        let values = positional_values(params);
+        self.block_on(async {
+            conn.exec::<(Vec<u8>, Vec<u8>, i64), _, _>(sql, Params::Positional(values))
+                .await
         })
         .map_err(driver_error)
     }
@@ -742,6 +774,17 @@ impl SqlBackend for MysqlAsyncBackend {
         })
         .map_err(driver_error)
     }
+}
+
+/// Binds [`SqlParam`] values as positional `mysql_async` parameters.
+fn positional_values(params: &[SqlParam]) -> Vec<Value> {
+    params
+        .iter()
+        .map(|param| match param {
+            SqlParam::Text(text) => Value::from(text.clone()),
+            SqlParam::Bytes(bytes) => Value::Bytes(bytes.clone()),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------

@@ -456,3 +456,10 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 测试数只引用既有实测（2026-10-31 主智能体：默认构建 **108 passed / 0 failed**；`--features mysql_async` **109 + 5 集成 + 2 doc**）。本轮只做核对，未跑 `cargo`。
+
+## 2026-12-23 第六批迁移（batch6）
+
+- **范围**：Java `dba58d730..7078e2329`，本模块涉及 `9f5898b5c`（精确查询 / 前缀列举 / 批量读）。
+- **MYSQL-28（已完成）**：`crates/agentscope-extensions-mysql/src/store/{dialect.rs,mod.rs,testing.rs}` + `src/driver/real.rs`：`StoreDialect` 新增 `search_exact_sql`/`list_keys_query`/`listed_key`/`batch_select`/`requires_point_reads_for_batch`；`SqlBackend` 新增 `list_keys`/`batch_rows`（真实驱动 + 内存替身同步）；`MysqlStore` exact search、`supports_native_key_listing=true`、`list_keys`、`get_many`；4 方言（MySQL 字节级/PG 范围+LIKE/SQLite instr BLOB/H2）。
+- **差异**：索引 DDL 引导未移植。
+- **验证**：`cargo test -p agentscope-extensions-mysql --no-fail-fast -j 2` 全绿；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。

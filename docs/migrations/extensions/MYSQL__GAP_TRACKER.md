@@ -251,3 +251,9 @@ HAVING c > 1;
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/MYSQL__MIGRATION_HISTORY.md`](./history/MYSQL__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| MYSQL-28 | `9f5898b5c` | 已完成 | `crates/agentscope-extensions-mysql/src/store/{dialect.rs,mod.rs,testing.rs}` + `src/driver/real.rs`：`StoreDialect` 新增 `search_exact_sql`/`list_keys_query`/`listed_key`/`batch_select`/`requires_point_reads_for_batch`；`SqlBackend` 新增 `list_keys`/`batch_rows`（真实驱动 + 内存替身同步）；`MysqlStore` exact search、`supports_native_key_listing=true`、`list_keys`、`get_many`；4 方言（MySQL 字节级/PG 范围+LIKE/SQLite instr BLOB/H2）。**差异**：索引 DDL 引导未移植 | `cargo test -p agentscope-extensions-mysql --no-fail-fast -j 2` 全绿 |
