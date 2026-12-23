@@ -342,3 +342,11 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
+
+## 2026-12-23 第六批迁移（batch6）
+
+- **范围**：Java `dba58d730..7078e2329`，本模块涉及 `9f5898b5c`（精确查询 / 前缀列举 / 批量读）。
+- **PG-23（已完成）**：`crates/agentscope-extensions-postgresql/src/{store.rs,sql.rs,memory.rs}`：exact search、`supports_native_key_listing=true`、`list_keys`（范围/LIKE 回退）、`get_many`（`IN ($2..)` 500 分块，Rust 侧保序重排）。
+- **裁定/差异**：不移植并发建表/自动索引引导，仅落精确查询/前缀列举/批量读，索引迁移记为差异。
+- **修复记录**：`sql.rs` 测试 `like_key_pattern` 期望更正为 `a!!b!%c!_d%`（escaped 文本笔误）。
+- **验证**：`cargo test -p agentscope-extensions-postgresql --no-fail-fast -j 2` 全绿（lib 151 passed）；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。

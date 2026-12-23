@@ -248,3 +248,9 @@ SELECT count(*) FROM agentscope.agentscope_sessions WHERE version = 0;
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/POSTGRESQL__MIGRATION_HISTORY.md`](./history/POSTGRESQL__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| PG-23 | `9f5898b5c` | 已完成 | `crates/agentscope-extensions-postgresql/src/{store.rs,sql.rs,memory.rs}`：exact search、`supports_native_key_listing=true`、`list_keys`（范围/LIKE 回退）、`get_many`（`IN ($2..)` 500 分块，Rust 侧保序重排）。**裁定/差异**：不移植并发建表/自动索引引导，仅落精确查询/前缀列举/批量读，索引迁移记为差异 | `cargo test -p agentscope-extensions-postgresql --no-fail-fast -j 2` 全绿（lib 151 passed）；修复：`sql.rs` 测试 `like_key_pattern` 期望更正为 `a!!b!%c!_d%`（escaped 文本笔误） |

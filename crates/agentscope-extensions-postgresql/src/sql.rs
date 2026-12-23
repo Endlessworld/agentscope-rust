@@ -46,8 +46,9 @@ pub fn validate_identifier(value: &str, name: &str) -> PgResult<String> {
 /// Encodes namespace segments into a single stored `namespace_path`.
 ///
 /// Each segment is followed by the ASCII unit separator, so `[a, b]` becomes
-/// `"a\u{1F}b\u{1F}"`. A trailing separator lets `LIKE 'prefix%'` match both the exact
-/// namespace and any deeper sub-namespace. Segments containing the separator are rejected.
+/// `"a\u{1F}b\u{1F}"`. Namespaces are exact containers: queries address the encoded path
+/// by equality, so child namespaces never match. Segments containing the separator are
+/// rejected.
 pub fn namespace_path(namespace: &[String]) -> PgResult<String> {
     let mut sb = String::new();
     for segment in namespace {
@@ -62,19 +63,24 @@ pub fn namespace_path(namespace: &[String]) -> PgResult<String> {
     Ok(sb)
 }
 
-/// Builds a `LIKE` prefix pattern (without trailing `%`) from an encoded namespace path,
-/// escaping `LIKE` metacharacters with [`LIKE_ESCAPE`].
-pub fn like_prefix_pattern(namespace: &[String]) -> PgResult<String> {
-    let path = namespace_path(namespace)?;
-    let mut sb = String::new();
-    for ch in path.chars() {
+/// Builds a `LIKE` prefix pattern from a raw key prefix, escaping `LIKE` metacharacters
+/// with [`LIKE_ESCAPE`] and appending the `%` wildcard.
+pub fn like_key_pattern(prefix: &str) -> String {
+    let mut sb = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
         if ch == LIKE_ESCAPE || ch == '%' || ch == '_' {
             sb.push(LIKE_ESCAPE);
         }
         sb.push(ch);
     }
     sb.push('%');
-    Ok(sb)
+    sb
+}
+
+/// Builds a `LIKE` prefix pattern from an encoded namespace path, escaping `LIKE`
+/// metacharacters with [`LIKE_ESCAPE`].
+pub fn like_prefix_pattern(namespace: &[String]) -> PgResult<String> {
+    Ok(like_key_pattern(&namespace_path(namespace)?))
 }
 
 /// Fully qualified table name, quoting schema when present.
@@ -221,8 +227,15 @@ mod tests {
             p,
             format!("root{NS_SEPARATOR}child{NS_SEPARATOR}leaf{NS_SEPARATOR}")
         );
-        // Trailing separator => `LIKE 'root<US>%'` matches the namespace and descendants.
+        // Trailing separator terminates the path; namespaces are matched by equality.
         assert!(p.starts_with(&format!("root{NS_SEPARATOR}")));
+    }
+
+    #[test]
+    fn like_key_pattern_escapes_escape_percent_underscore_and_appends_wildcard() {
+        assert_eq!(like_key_pattern(""), "%");
+        let pat = like_key_pattern("a!b%c_d");
+        assert_eq!(pat, "a!!b!%c!_d%");
     }
 
     /// Java: `PostgresBaseStoreTest#searchEscapesLikeSpecialCharacters`

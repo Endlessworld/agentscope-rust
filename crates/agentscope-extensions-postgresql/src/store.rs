@@ -1,17 +1,20 @@
 //! PostgreSQL-backed [`BaseStore`] implementation.
 //!
 //! Mirrors the Java `PostgresBaseStore`: a namespace-based KV table with optimistic
-//! concurrency (`put_if_version`), `LIKE ... ESCAPE '!'` prefix search, and the
-//! ASCII unit-separator namespace encoding (see [`crate::sql`]).
+//! concurrency (`put_if_version`), exact-namespace search, native key-prefix listing,
+//! ordered batch reads, and the ASCII unit-separator namespace encoding (see
+//! [`crate::sql`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use agentscope_harness::filesystem::remote::store::{key_batches, prefix_upper_bound};
 use agentscope_harness::filesystem::{BaseStore, StoreItem, StoreValue};
 
 use crate::client::{Cell, PostgresClient, QueryOutcome, SqlValue};
 use crate::error::{PgResult, PostgresError};
 use crate::sql::{
-    like_prefix_pattern, namespace_path, qualified_table, store_ddl, validate_identifier,
+    like_key_pattern, namespace_path, qualified_table, store_ddl, validate_identifier,
 };
 
 /// Default table name, matching the Java `DEFAULT_TABLE_NAME`.
@@ -287,21 +290,27 @@ impl BaseStore for PostgresStore {
         true
     }
 
+    /// Keys-only listing scoped by namespace and key prefix (Java
+    /// `supportsNativeKeyListing`).
+    fn supports_native_key_listing(&self) -> bool {
+        true
+    }
+
     fn search(&self, namespace: &[String], limit: usize, offset: usize) -> Vec<StoreItem> {
         if limit == 0 {
             return Vec::new();
         }
-        let Ok(pattern) = like_prefix_pattern(namespace) else {
+        let Ok(ns_path) = namespace_path(namespace) else {
             return Vec::new();
         };
         let sql = format!(
             "SELECT item_key, value_json, version FROM {} \
-             WHERE namespace_path LIKE $1 ESCAPE '!' \
+             WHERE namespace_path = $1 \
              ORDER BY item_key LIMIT $2 OFFSET $3",
             self.full_table
         );
         let params = [
-            SqlValue::text(pattern),
+            SqlValue::text(ns_path),
             SqlValue::BigInt(limit as i64),
             SqlValue::BigInt(offset as i64),
         ];
@@ -336,6 +345,160 @@ impl BaseStore for PostgresStore {
                 Vec::new()
             }
         }
+    }
+
+    fn list_keys(
+        &self,
+        namespace: &[String],
+        prefix: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(ns_path) = namespace_path(namespace) else {
+            return Vec::new();
+        };
+        let prefix = prefix.unwrap_or("");
+        let (sql, params) = if prefix.is_empty() {
+            (
+                format!(
+                    "SELECT item_key FROM {} WHERE namespace_path = $1 \
+                     ORDER BY item_key LIMIT $2 OFFSET $3",
+                    self.full_table
+                ),
+                vec![
+                    SqlValue::text(ns_path),
+                    SqlValue::BigInt(limit as i64),
+                    SqlValue::BigInt(offset as i64),
+                ],
+            )
+        } else if let Some(upper) = prefix_upper_bound(prefix) {
+            // Bytewise prefix range under the C collation (PG-23 simplification: no
+            // server/client encoding probe; the shipped `item_key` column is VARCHAR).
+            // `ORDER BY item_key` keeps the column's own collation, matching Java's SQL;
+            // the in-memory `memory.rs` double sorts bytewise, so a database whose
+            // default collation is not C can order ties differently than the double.
+            (
+                format!(
+                    "SELECT item_key FROM {} WHERE namespace_path = $1 \
+                     AND item_key::text COLLATE pg_catalog.\"C\" >= $2 \
+                     AND item_key::text COLLATE pg_catalog.\"C\" < $3 \
+                     ORDER BY item_key LIMIT $4 OFFSET $5",
+                    self.full_table
+                ),
+                vec![
+                    SqlValue::text(ns_path),
+                    SqlValue::text(prefix),
+                    SqlValue::text(upper),
+                    SqlValue::BigInt(limit as i64),
+                    SqlValue::BigInt(offset as i64),
+                ],
+            )
+        } else {
+            // No bytewise successor for the prefix: fall back to LIKE, keeping the
+            // column's own ordering.
+            (
+                format!(
+                    "SELECT item_key FROM {} WHERE namespace_path = $1 \
+                     AND item_key LIKE $2 ESCAPE '!' \
+                     ORDER BY item_key LIMIT $3 OFFSET $4",
+                    self.full_table
+                ),
+                vec![
+                    SqlValue::text(ns_path),
+                    SqlValue::text(like_key_pattern(prefix)),
+                    SqlValue::BigInt(limit as i64),
+                    SqlValue::BigInt(offset as i64),
+                ],
+            )
+        };
+        match self.client.query(&sql, &params) {
+            Ok(QueryOutcome::Rows(rows)) => rows
+                .into_iter()
+                .filter_map(|row| row.first().and_then(Cell::as_str).map(str::to_string))
+                .collect(),
+            Ok(_) => {
+                tracing::warn!(table = %self.full_table, "PostgresStore list_keys returned no row set");
+                Vec::new()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, table = %self.full_table, "PostgresStore list_keys failed");
+                Vec::new()
+            }
+        }
+    }
+
+    fn get_many(&self, namespace: &[String], keys: &[String]) -> Vec<StoreItem> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // Keys failing the point-read validation are skipped (mirroring `get`, which has
+        // no error channel); the request order and duplicates are kept below.
+        let requested: Vec<String> = keys
+            .iter()
+            .filter(|key| Self::validate_key(key).is_ok())
+            .cloned()
+            .collect();
+        if requested.is_empty() {
+            return Vec::new();
+        }
+        let Ok(ns_path) = namespace_path(namespace) else {
+            return Vec::new();
+        };
+        let mut found: HashMap<String, StoreItem> = HashMap::new();
+        for batch in key_batches(&requested) {
+            let placeholders = (2..batch.len() + 2)
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT item_key, value_json, version FROM {} \
+                 WHERE namespace_path = $1 AND item_key IN ({placeholders})",
+                self.full_table
+            );
+            let mut params = Vec::with_capacity(batch.len() + 1);
+            params.push(SqlValue::text(ns_path.clone()));
+            params.extend(batch.iter().map(|key| SqlValue::text(key.clone())));
+            match self.client.query(&sql, &params) {
+                Ok(QueryOutcome::Rows(rows)) => {
+                    for row in rows {
+                        let Some(key) = row.first().and_then(Cell::as_str) else {
+                            continue;
+                        };
+                        let Some(json) = row.get(1).and_then(Cell::as_str) else {
+                            continue;
+                        };
+                        let version = row.get(2).and_then(Cell::as_i64).unwrap_or(0) as u64;
+                        match Self::deserialize(json) {
+                            Ok(value) => {
+                                found.insert(key.to_string(), StoreItem::new(key, value, version));
+                            }
+                            Err(e) => {
+                                // Skip the item but never silently (PG-08).
+                                tracing::warn!(
+                                    error = %e,
+                                    key = %key,
+                                    table = %self.full_table,
+                                    "PostgresStore get_many could not decode one item"
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!(table = %self.full_table, "PostgresStore get_many returned no row set");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, table = %self.full_table, "PostgresStore get_many failed");
+                }
+            }
+        }
+        requested
+            .iter()
+            .filter_map(|key| found.get(key).cloned())
+            .collect()
     }
 
     fn delete(&self, namespace: &[String], key: &str) {
@@ -380,8 +543,8 @@ fn is_duplicate_key(e: &PostgresError) -> bool {
 mod tests {
     //! Offline unit tests mirroring `PostgresBaseStoreTest` (JUnit5 + Mockito + H2 on the
     //! Java side). [`MemoryClient`] replaces H2 here: it understands the exact statement
-    //! shapes emitted above, including `ON CONFLICT` upserts, conditional CAS updates and
-    //! `LIKE ... ESCAPE '!'` prefix search.
+    //! shapes emitted above, including `ON CONFLICT` upserts, conditional CAS updates,
+    //! exact-namespace search, prefix key listing and batch reads.
     //!
     //! Java cases with **no** Rust equivalent by design (see tracker §4.3.1 PG-D01/PG-D05/PG-X05):
     //! `putIfVersionRejectsNegativeExpectedVersion` (`expected_version: u64` cannot be
@@ -394,7 +557,7 @@ mod tests {
 
     use super::*;
     use crate::memory::MemoryClient;
-    use crate::sql::NS_SEPARATOR;
+    use crate::sql::{like_prefix_pattern, NS_SEPARATOR};
     use serde_json::json;
 
     fn client() -> Arc<MemoryClient> {
@@ -627,10 +790,11 @@ mod tests {
         assert!(s.search(&n, 0, 0).is_empty());
     }
 
-    // Java: PostgresBaseStoreTest#searchEscapesLikeSpecialCharacters — plus the US(0x1F)
-    // namespace encoding (trailing separator lets `LIKE 'prefix%'` match sub-namespaces).
+    // Java: PostgresBaseStoreTest#searchEscapesLikeSpecialCharacters — namespaces are
+    // exact containers (9f5898b5c): a search on `root` sees only its own items, never the
+    // child namespace or the `root2` sibling.
     #[test]
-    fn search_prefix_uses_encoded_namespace_and_isolates_siblings() {
+    fn search_matches_the_exact_namespace_and_excludes_children() {
         let c = client();
         let s = store(&c);
         let root = ns(&["root"]);
@@ -645,17 +809,17 @@ mod tests {
         assert!(encoded.contains(NS_SEPARATOR));
         assert_eq!(encoded.matches(NS_SEPARATOR).count(), 2);
 
-        // A prefix search on `root` sees its own item and descendants, but not `root2`.
-        let hits = s.search(&root, 10, 0);
-        let keys: Vec<&str> = hits.iter().map(|i| i.key.as_str()).collect();
-        assert!(keys.contains(&"r"));
-        assert!(keys.contains(&"c"));
-        assert!(!keys.contains(&"x"));
+        // A search on `root` sees only its own item: the child namespace and the `root2`
+        // sibling are separate containers.
+        let keys: Vec<String> = s.search(&root, 10, 0).into_iter().map(|i| i.key).collect();
+        assert_eq!(keys, vec!["r".to_string()]);
+        let child_keys: Vec<String> = s.search(&child, 10, 0).into_iter().map(|i| i.key).collect();
+        assert_eq!(child_keys, vec!["c".to_string()]);
     }
 
     // Java: PostgresBaseStoreTest#searchEscapesLikeSpecialCharacters
     #[test]
-    fn like_pattern_escapes_metacharacters_in_segments() {
+    fn search_matches_namespace_segments_with_like_metacharacters_literally() {
         let c = client();
         let s = store(&c);
         let n = ns(&["a%b", "c_d"]);
@@ -663,7 +827,7 @@ mod tests {
         let hits = s.search(&n, 10, 0);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, "k");
-        // Escaped pattern round-trips through the LIKE matcher.
+        // The LIKE helper still escapes metacharacters for its callers.
         let pat = like_prefix_pattern(&n).unwrap();
         assert!(pat.contains("!%"));
         assert!(pat.contains("!_"));
@@ -679,6 +843,117 @@ mod tests {
         assert_eq!(c.store_row_count(), 0);
         assert!(s.get(&bad, "k").is_none());
         assert!(s.search(&bad, 10, 0).is_empty());
+        assert!(s.list_keys(&bad, None, 10, 0).is_empty());
+        assert!(s.get_many(&bad, &[String::from("k")]).is_empty());
+    }
+
+    // ---- list_keys ----------------------------------------------------------
+
+    #[test]
+    fn supports_native_key_listing_is_declared() {
+        let c = client();
+        let s = store(&c);
+        assert!(s.supports_native_key_listing());
+    }
+
+    #[test]
+    fn list_keys_returns_the_namespace_sorted_and_paginated() {
+        let c = client();
+        let s = store(&c);
+        let n = ns(&["filesystem"]);
+        s.put(&n, "c", val(json!({})));
+        s.put(&n, "a", val(json!({})));
+        s.put(&n, "b", val(json!({})));
+        // A child namespace is a different container.
+        s.put(&ns(&["filesystem", "sub"]), "child", val(json!({})));
+
+        assert_eq!(s.list_keys(&n, None, 10, 0), vec!["a", "b", "c"]);
+        assert_eq!(s.list_keys(&n, Some(""), 10, 0), vec!["a", "b", "c"]);
+        assert_eq!(s.list_keys(&n, None, 2, 1), vec!["b", "c"]);
+        assert!(s.list_keys(&n, None, 0, 0).is_empty());
+        assert!(s.list_keys(&n, None, 10, 10).is_empty());
+    }
+
+    #[test]
+    fn list_keys_uses_a_bytewise_range_for_a_prefix_with_a_successor() {
+        let c = client();
+        let s = store(&c);
+        let n = ns(&["filesystem"]);
+        s.put(&n, "alpha", val(json!({})));
+        s.put(&n, "alpine", val(json!({})));
+        s.put(&n, "beta", val(json!({})));
+        assert_eq!(s.list_keys(&n, Some("al"), 10, 0), vec!["alpha", "alpine"]);
+        assert_eq!(s.list_keys(&n, Some("al"), 1, 1), vec!["alpine"]);
+        assert_eq!(s.list_keys(&n, Some("z"), 10, 0), Vec::<String>::new());
+
+        // A non-ASCII prefix takes the same bytewise range path.
+        s.put(&n, "日本語", val(json!({})));
+        assert_eq!(s.list_keys(&n, Some("日本"), 10, 0), vec!["日本語"]);
+    }
+
+    #[test]
+    fn list_keys_falls_back_to_like_when_the_prefix_has_no_upper_bound() {
+        let c = client();
+        let s = store(&c);
+        let n = ns(&["filesystem"]);
+        let prefix = "\u{10FFFF}";
+        s.put(&n, &format!("{prefix}tail"), val(json!({})));
+        s.put(&n, "other", val(json!({})));
+        assert_eq!(
+            s.list_keys(&n, Some(prefix), 10, 0),
+            vec![format!("{prefix}tail")]
+        );
+    }
+
+    // ---- get_many -----------------------------------------------------------
+
+    #[test]
+    fn get_many_keeps_request_order_duplicates_and_skips_missing() {
+        let c = client();
+        let s = store(&c);
+        let n = ns(&["filesystem"]);
+        s.put(&n, "k1", val(json!({"v": 1})));
+        s.put(&n, "k2", val(json!({"v": 2})));
+        // Same key in a child namespace must not leak into the parent's batch read.
+        s.put(&ns(&["filesystem", "sub"]), "k1", val(json!({"v": 99})));
+
+        let keys = vec![
+            "k2".to_string(),
+            "missing".to_string(),
+            "k1".to_string(),
+            "k2".to_string(),
+        ];
+        let items = s.get_many(&n, &keys);
+        assert_eq!(
+            items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(),
+            vec!["k2", "k1", "k2"]
+        );
+        assert_eq!(items[0].value.get("v"), Some(&json!(2)));
+        assert_eq!(items[1].value.get("v"), Some(&json!(1)));
+        assert_eq!(items[2].value.get("v"), Some(&json!(2)));
+
+        assert!(s.get_many(&n, &[]).is_empty());
+        assert!(s.get_many(&n, &[String::from("missing")]).is_empty());
+        // Keys failing the point-read validation are skipped, like `get`.
+        assert!(s.get_many(&n, &[String::new()]).is_empty());
+    }
+
+    #[test]
+    fn get_many_splits_more_than_the_statement_limit_into_batches() {
+        let c = client();
+        let s = store(&c);
+        let n = ns(&["filesystem"]);
+        let keys: Vec<String> = (0..501).map(|i| format!("k{i:03}")).collect();
+        for key in &keys {
+            s.put(&n, key, val(json!({"k": key})));
+        }
+        let before = c.query_count();
+        let items = s.get_many(&n, &keys);
+        assert_eq!(items.len(), 501);
+        assert_eq!(items.first().map(|i| i.key.as_str()), Some("k000"));
+        assert_eq!(items.last().map(|i| i.key.as_str()), Some("k500"));
+        // 501 keys split into two statements (<= 500 keys each).
+        assert_eq!(c.query_count() - before, 2);
     }
 
     // ---- delete -------------------------------------------------------------
@@ -812,6 +1087,8 @@ mod tests {
         assert!(!s.put_if_version(&n, "k", val(json!({ "a": 2 })), 3));
         assert!(s.search(&n, 10, 0).is_empty());
         assert!(s.search(&n, 0, 0).is_empty());
+        assert!(s.list_keys(&n, None, 10, 0).is_empty());
+        assert!(s.get_many(&n, &[String::from("k")]).is_empty());
         s.delete(&n, "k");
         // Blank keys are rejected before any SQL runs (Java `null` checks).
         assert!(s.get(&n, "").is_none());

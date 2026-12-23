@@ -4,8 +4,9 @@
 //! database. It recognises the exact statement shapes emitted by [`crate::store`],
 //! [`crate::state`], and [`crate::snapshot`] (dispatched on a normalised form of the
 //! SQL text) and simulates table state in `HashMap`s, including `ON CONFLICT`
-//! upserts, conditional CAS updates, `LIKE ... ESCAPE '!'` prefix search, advisory locks
-//! and write transactions (`execute_in_transaction` rolls the tables back on failure).
+//! upserts, conditional CAS updates, exact-namespace search, prefix key listing, batch
+//! reads, advisory locks and write transactions (`execute_in_transaction` rolls the tables
+//! back on failure).
 //!
 //! Advisory locks are served **per session** ([`MemoryLockSession`]), never from the shared
 //! connection: PostgreSQL scopes such locks to the session that took them, so a fake that
@@ -524,15 +525,73 @@ impl PostgresClient for MemoryClient {
             });
         }
 
-        // ---- KV store: search (LIKE prefix) ----
+        // ---- KV store: list keys (keys only) ----
+        if n.starts_with("SELECT ITEM_KEY FROM")
+            && (n.contains("AGENTSCOPE_STORE") || n.contains("NAMESPACE_PATH"))
+        {
+            let ns = Self::text_of(params, 0);
+            let mut keys: Vec<String> = t
+                .store
+                .keys()
+                .filter(|(row_ns, _)| row_ns == &ns)
+                .map(|(_, key)| key.clone())
+                .collect();
+            keys.sort();
+            let (limit, offset) = if n.contains(" LIKE ") {
+                let pattern = Self::text_of(params, 1);
+                keys.retain(|key| Self::like_escape_match(key, &pattern));
+                (Self::i64_of(params, 2), Self::i64_of(params, 3))
+            } else if n.contains("COLLATE") {
+                // `COLLATE pg_catalog."C"` compares UTF-8 bytes, the same order Rust
+                // strings compare in.
+                let lower = Self::text_of(params, 1);
+                let upper = Self::text_of(params, 2);
+                keys.retain(|key| key.as_str() >= lower.as_str() && key.as_str() < upper.as_str());
+                (Self::i64_of(params, 3), Self::i64_of(params, 4))
+            } else {
+                (Self::i64_of(params, 1), Self::i64_of(params, 2))
+            };
+            let rows = keys
+                .into_iter()
+                .skip(offset.max(0) as usize)
+                .take(limit.max(0) as usize)
+                .map(|key| vec![Cell::Text(key)])
+                .collect();
+            return Ok(QueryOutcome::Rows(rows));
+        }
+
+        // ---- KV store: batch read (IN list) ----
+        if n.starts_with("SELECT ITEM_KEY, VALUE_JSON, VERSION FROM")
+            && n.contains(" IN (")
+            && (n.contains("AGENTSCOPE_STORE") || n.contains("NAMESPACE_PATH"))
+        {
+            let ns = Self::text_of(params, 0);
+            let mut rows = Vec::new();
+            for param in params.iter().skip(1) {
+                let key = match param {
+                    SqlValue::Text(s) => s.clone(),
+                    other => format!("{other:?}"),
+                };
+                if let Some(row) = t.store.get(&(ns.clone(), key.clone())) {
+                    rows.push(vec![
+                        Cell::Text(key),
+                        Cell::Text(row.value_json.clone()),
+                        Cell::BigInt(row.version),
+                    ]);
+                }
+            }
+            return Ok(QueryOutcome::Rows(rows));
+        }
+
+        // ---- KV store: search (exact namespace) ----
         if n.starts_with("SELECT ITEM_KEY, VALUE_JSON, VERSION FROM") {
-            let pattern = Self::text_of(params, 0);
+            let ns = Self::text_of(params, 0);
             let limit = Self::i64_of(params, 1).max(0) as usize;
             let offset = Self::i64_of(params, 2).max(0) as usize;
             let mut hits: Vec<(String, String, i64)> = t
                 .store
                 .iter()
-                .filter(|((ns, _), _)| Self::like_escape_match(ns, &pattern))
+                .filter(|((row_ns, _), _)| row_ns == &ns)
                 .map(|((_, k), row)| (k.clone(), row.value_json.clone(), row.version))
                 .collect();
             hits.sort_by(|a, b| a.0.cmp(&b.0));
