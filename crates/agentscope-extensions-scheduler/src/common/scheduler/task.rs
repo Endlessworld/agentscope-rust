@@ -148,16 +148,10 @@ impl BaseScheduleAgentTask {
             )));
         }
         // Validate before creating an agent, mirroring Java `createAgent`:
-        // name/sysPrompt first, then the model (`Model cannot be null.`).
-        if self.agent_config.name().trim().is_empty()
-            || self
-                .agent_config
-                .sys_prompt()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-        {
-            return Err(Error::Agent(AgentConfigError::MissingSysPrompt.to_string()));
+        // only the name is required (`sysPrompt` may be absent/empty), then the
+        // model (`Model cannot be null.`).
+        if self.agent_config.name().trim().is_empty() {
+            return Err(Error::Agent(AgentConfigError::EmptyName.to_string()));
         }
         // Java `createAgent` builds the model from the config (`createModel()`)
         // before validating; the Rust equivalent is a host-side lookup, so the
@@ -299,7 +293,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_sys_prompt_fails_without_calling_factory() {
+    async fn a_missing_system_prompt_still_runs() {
+        // Java #4759: a scheduled agent without a system prompt still runs.
         let factory = Arc::new(CountingFactory {
             calls: AtomicUsize::new(0),
             fail: false,
@@ -307,11 +302,60 @@ mod tests {
         let cfg = RuntimeAgentConfig::builder()
             .name("A")
             .model_name("m")
+            .model(crate::test_support::stub_model("ok"))
             .build()
             .unwrap();
+        assert_eq!(cfg.sys_prompt(), None);
         let task =
             BaseScheduleAgentTask::new(Arc::new(cfg), ScheduleConfig::none(), factory.clone());
-        assert!(task.run_empty().await.is_err());
+        let reply = task.run(vec![Msg::user("hi")]).await.unwrap();
+        assert_eq!(reply.text_content(), "echo:1");
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(task.execution_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_or_blank_system_prompt_still_runs() {
+        for prompt in ["", "   "] {
+            let factory = Arc::new(CountingFactory {
+                calls: AtomicUsize::new(0),
+                fail: false,
+            });
+            let cfg = RuntimeAgentConfig::builder()
+                .name("A")
+                .model_name("m")
+                .sys_prompt(prompt)
+                .model(crate::test_support::stub_model("ok"))
+                .build()
+                .unwrap();
+            let task =
+                BaseScheduleAgentTask::new(Arc::new(cfg), ScheduleConfig::none(), factory.clone());
+            let reply = task.run(vec![Msg::user("hi")]).await.unwrap();
+            assert_eq!(reply.text_content(), "echo:1", "prompt: {prompt:?}");
+            assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(task.execution_count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_name_fails_with_the_java_message() {
+        let factory = Arc::new(CountingFactory {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        // The builder rejects a blank name, so deserialize a persisted config.
+        let cfg: AgentConfig =
+            serde_json::from_value(serde_json::json!({"name": "  ", "modelConfig": "m"})).unwrap();
+        let task = BaseScheduleAgentTask::new(
+            Arc::new(RuntimeAgentConfig::from(cfg)),
+            ScheduleConfig::none(),
+            factory.clone(),
+        );
+        let err = task.run_empty().await.unwrap_err();
+        match err {
+            Error::Agent(message) => assert_eq!(message, "Agent name must not be null or empty"),
+            other => panic!("expected an agent error, got {other:?}"),
+        }
         assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
         assert_eq!(task.execution_count(), 0);
     }

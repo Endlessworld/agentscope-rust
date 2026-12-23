@@ -194,9 +194,6 @@ pub enum AgentConfigError {
     /// (`throw new IllegalArgumentException("Model cannot be null.")`).
     #[error("Model cannot be null.")]
     MissingModel,
-    /// System prompt must not be empty when creating an agent.
-    #[error("Parameter configuration error: name or sysPrompt cannot be empty.")]
-    MissingSysPrompt,
 }
 
 /// Runtime agent configuration: serializable metadata plus non-serializable

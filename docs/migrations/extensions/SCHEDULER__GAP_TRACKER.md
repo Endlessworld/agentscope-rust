@@ -34,7 +34,7 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 |---|---|---|---|
 | `scheduler.AgentScheduler`（interface） | 调度器核心契约：schedule/cancel/getScheduledAgent/getAllScheduleAgentTasks/shutdown/getSchedulerType | `common::scheduler::AgentScheduler`（async_trait） | 直接映射；Rust 侧 `schedule(AgentConfig, ScheduleConfig)` 与 `schedule_with_input(...)` **两个方法并列**（Java 是 `schedule` 重载），另有后端专有 `schedule_runtime(Arc<RuntimeAgentConfig>, ...)`。**勘误：不存在 `Arc<dyn AgentConfig>`**——`AgentConfig` 是具体 struct，按值传入 |
 | `scheduler.ScheduleAgentTask<T>`（interface） | 任务句柄：getId/getName/run/cancel | `common::task::ScheduleAgentTask`（async_trait） | `Mono<T>` → `async fn run(Vec<Msg>) -> Result<Msg>`；泛型 T 收敛为 `Msg`；额外 `as_any()` 下转型钩子 + `run_empty()` 默认方法 |
-| `scheduler.BaseScheduleAgentTask` | 默认实现：UUID id、cancelled/executionCount 原子量、每次执行新建 agent、createAgent 校验 | `common::task::BaseScheduleAgentTask` | 每次执行经注入的 `AgentFactory` 运行（**不直接 new `ReActAgent`**，与 Java 内建 `ReActAgent.builder()` 不同）；`AtomicBool`/`AtomicU64` 对齐。**校验缺口**：只查 name/sysPrompt，不查 model |
+| `scheduler.BaseScheduleAgentTask` | 默认实现：UUID id、cancelled/executionCount 原子量、每次执行新建 agent、createAgent 校验 | `common::task::BaseScheduleAgentTask` | 每次执行经注入的 `AgentFactory` 运行（**不直接 new `ReActAgent`**，与 Java 内建 `ReActAgent.builder()` 不同）；`AtomicBool`/`AtomicU64` 对齐。**校验缺口**：只查 name/sysPrompt，不查 model（**2026-12-23 SCHED-28**：已删除 sysPrompt 校验，现仅校验 name 与 model） |
 | `config.AgentConfig` | 可序列化元数据（name/sysPrompt/modelConfig），builder + 校验 | `common::config::AgentConfig` | serde 往返；name/modelConfig 必填（校验对齐）。Rust 用 `model_name: String` 取代 `ModelConfig` 对象；**2026-11-01 起字段名为 Java 的 camelCase（`sysPrompt`/`modelConfig`），`model_name` 以 `{"modelName":…}` 对象形式承载且保留 snake_case `alias`** → Java 侧 JSON 可直接反序列化（SCHED-10） |
 | `config.RuntimeAgentConfig` | 追加运行时对象（model/toolkit/hooks） | `common::config::RuntimeAgentConfig` | Rust 侧用 `Arc<dyn Model>` + `Toolkit` + `Vec<Arc<dyn Middleware>>`（Rust 无 hooks，走 middleware）；**继承改为内嵌**（Rust 无类继承）。**可变性缺口已补（2026-10-31）**：Java `getHooks()` 可变 → Rust 新增复制构造 `with_middleware(Arc<dyn Middleware>)` / `with_model(Arc<dyn Model>)`（`src/common/config/spec.rs`），xxl-job 用它追加日志中间件（见 history/SCHEDULER__MIGRATION_HISTORY.md） |
 | `config.ModelConfig`（interface） | getModelName + createModel | `common::config::ModelConfig`（trait） | `create_model() -> Arc<dyn Model>`（Java `Model` → core `Model` trait） |
@@ -57,7 +57,7 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 | java.util.UUID | 任务 id | `uuid`（workspace v1） | 勘误：`uuid = { workspace = true }` **已在** `Cargo.toml:19` 声明，无需再补 |
 | java.time / TimeZone | zoneId | `chrono`（已声明） | **已修复（2026-10-26，见 history/SCHEDULER__MIGRATION_HISTORY.md）**：新增 `common/config/zone.rs`（`resolve_zone` → `chrono::FixedOffset`）+ `ScheduleConfig::zone_offset()`，`quartz::job::CronPlan::matches_at` 按配置时区求值。**限制**：未引入 `chrono-tz`，只支持 UTC 别名 / 固定偏移 / 免 DST 的 IANA 白名单；`Europe/London` 等 DST 区报明确错误 |
 | agentscope-core (Model/Toolkit/Hook/ReActAgent/Msg) | 核心类型 | `agentscope-core`（已声明） | `Model`/`Toolkit`/`Msg`/`ReActAgent` 直接复用 |
-| agentscope-extensions-model-dashscope | DashScopeChatModel | **无对应**（MODEL 模块未迁移该 provider） | 依赖注入 `Arc<dyn Model>`，见 §4.2；`RuntimeAgentConfig::model` 为 `Option`，缺失时 `BaseScheduleAgentTask::run_with` **先校验 name/sysPrompt、再校验 model**（2026-10-31 已对齐 Java `createAgent`，错误文案逐字 `Model cannot be null.`，§3.1）。注意：`schedule(AgentConfig)` 这一**可序列化入口**无法构造 model（本 crate 无 provider 注册表），→ 执行期报该错；需要可执行请用 `schedule_runtime` + `StaticModelConfig` |
+| agentscope-extensions-model-dashscope | DashScopeChatModel | **无对应**（MODEL 模块未迁移该 provider） | 依赖注入 `Arc<dyn Model>`，见 §4.2；`RuntimeAgentConfig::model` 为 `Option`，缺失时 `BaseScheduleAgentTask::run_with` **先校验 name/sysPrompt、再校验 model**（**2026-12-23 SCHED-28**：不再校验 sysPrompt，仅校验 name → model；2026-10-31 已对齐 Java `createAgent`，错误文案逐字 `Model cannot be null.`，§3.1）。注意：`schedule(AgentConfig)` 这一**可序列化入口**无法构造 model（本 crate 无 provider 注册表），→ 执行期报该错；需要可执行请用 `schedule_runtime` + `StaticModelConfig` |
 
 ### 2.2 Java 类清单逐项核对（3 个子模块，14 个主代码类型）
 
@@ -66,7 +66,7 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 |---|---|---|
 | `AgentScheduler` | ✅ trait | 6 个方法齐全；Java 的 `schedule(a,b,Msg)` 默认抛 Unsupported → Rust `schedule_with_input` 默认同语义 |
 | `ScheduleAgentTask<T>` | ✅ trait | run/cancel/getId/getName 齐全；Java 无 `as_any`/`run_empty` |
-| `BaseScheduleAgentTask` | ✅ struct | 见 §2.0 表格；**校验缺口已关闭（2026-10-31）**：`run_with` 在 name/sysPrompt 之后校验 model，错误文案 `Model cannot be null.` 与 Java 逐字一致 |
+| `BaseScheduleAgentTask` | ✅ struct | 见 §2.0 表格；**校验缺口已关闭（2026-10-31）**：`run_with` 在 name/sysPrompt 之后校验 model，错误文案 `Model cannot be null.` 与 Java 逐字一致（**2026-12-23 SCHED-28**：已删除 sysPrompt 校验，仅校验 name → model） |
 | `config.AgentConfig` | ✅ struct | 字段少 `ModelConfig` 对象（降级为 `model_name` 字符串）；**2026-11-01 起 serde 字段名与 Java 对齐**（`sysPrompt`/`modelConfig`，SCHED-10） |
 | `config.RuntimeAgentConfig` | ✅ struct | toolkit/middleware/model 齐全；**Java 的 `hooks` 为可变 `CopyOnWriteArrayList`（xxl-job 依赖此可变性追加日志 Hook）**，Rust 为不可变 `Vec` → 2026-10-31 以复制构造 `with_middleware` / `with_model` 代替（`XxlJobLogMiddleware` 即走此路径） |
 | `config.ModelConfig` | ✅ trait | `model_name` + `create_model` 对齐 |
@@ -96,7 +96,7 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 | ScheduleMode / ScheduleConfig | 同名 | 已完成 | serde + builder + 按 mode 校验；5 个 Rust 单测（非「6 个 Java 测试对应」，Java ScheduleConfigTest 实为 19 个 `@Test`） |
 | AgentConfig / RuntimeAgentConfig / ModelConfig | 同名 | 已完成 | RuntimeAgentConfig 内嵌 AgentConfig；注意 **AgentConfig 无 `description`/`agentFactory` 字段**（Java 已无 description，doc 注释残留），`model_name: String` 取代 `ModelConfig` 对象 |
 | AgentScheduler / ScheduleAgentTask trait | 同名 | 已完成 | async_trait；泛型 T→Msg；额外提供 `run_empty()` 便捷方法与 `as_any()` 下转型钩子 |
-| BaseScheduleAgentTask | 同名 | 已完成 | 每次执行新建 agent（经 `AgentFactory`）+ 计数 + cancel；**2026-10-31 关闭 model 校验缺口**：`run_with` 在 name/sysPrompt 之后校验 `agent_config.model()`，缺失返回 `Error::Agent("Model cannot be null.")`（Java `createAgent` 文案逐字，`spec.rs` 的 `AgentConfigError::MissingModel` 同步补句点）。测试：`common::scheduler::task::tests::missing_model_fails_with_the_java_message`、`failed_execution_still_counts` |
+| BaseScheduleAgentTask | 同名 | 已完成 | 每次执行新建 agent（经 `AgentFactory`）+ 计数 + cancel；**2026-10-31 关闭 model 校验缺口**：`run_with` 在 name/sysPrompt 之后校验 `agent_config.model()`（**2026-12-23 SCHED-28**：已删除 sysPrompt 校验，仅校验 name → model），缺失返回 `Error::Agent("Model cannot be null.")`（Java `createAgent` 文案逐字，`spec.rs` 的 `AgentConfigError::MissingModel` 同步补句点）。测试：`common::scheduler::task::tests::missing_model_fails_with_the_java_message`、`failed_execution_still_counts` |
 
 ### 3.2 quartz 后端（P1）
 | 缺口项 | Java 参考 | 执行状态 | 交接信息/说明 |
@@ -140,6 +140,7 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 
 | SCHED-26 | P2 | Java `7ded86364`（#4756）：XXL-Job 日志 hook 必须任务本地化（不得原地改调用方 hooks） | `XxlJobAgentScheduler#schedule` | 已等价：`xxljob/mod.rs` `schedule_runtime` 用 `runtime.with_middleware(XxlJobLogMiddleware::shared())` 生成任务私有副本（调用方配置不可变、失败注册路径在其之前返回）；补回归测试 `reusing_runtime_config_across_schedulers_keeps_logging_task_local`、`a_reused_config_logs_each_reasoning_step_once_per_task` | 已完成（2026-12-21） |
 | SCHED-27 | P1 | Java `3820cb9f0`（#4747）：调度 agent 支持 skill repositories（`RuntimeAgentConfig.skillRepositories` builder + 调度任务装配 `DynamicSkillMiddleware.toolOnly` + 校验） | `BaseScheduleAgentTask`、`RuntimeAgentConfig`、`DynamicSkillMiddleware` | 未迁移：Rust scheduler 仅依赖 core、无 agent 构建（委托 `AgentFactory`），`SkillRepository` 在 harness、`AgentSkillRepository` 在 extensions-skills；`HarnessSkillMiddleware` 无 tool-only（不物化）模式；core helper 已落地（见 CORE-32）；需独立立项 | 待办 |
+| SCHED-28 | P2 | Java `640783d6b`：删除 sys_prompt 校验（仅保留 name `EmptyName` + model 校验） | `BaseScheduleAgentTask`、`AgentConfig` | 已完成（2026-12-23）：`src/common/scheduler/task.rs` 删除 sys_prompt 校验，`src/common/config/spec.rs` 删除 `MissingSysPrompt`；测试 `a_missing_system_prompt_still_runs`、`empty_or_blank_system_prompt_still_runs`、`blank_name_fails_with_the_java_message`；scheduler 全部测试通过（lib 608 passed） | 已完成 |
 
 ### 3.5.2 本轮复核确认已对齐（抽样，不求穷举）
 
@@ -263,3 +264,9 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/SCHEDULER__MIGRATION_HISTORY.md`](./history/SCHEDULER__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 提交 | 结论 | Rust 位置 / 说明 | 测试 |
+|---|---|---|---|
+| `640783d6b`（SCHED-28）删除 sys_prompt 校验 | **已完成** | `crates/agentscope-extensions-scheduler/src/common/scheduler/task.rs` 删除 sys_prompt 校验（`run_with` 仅保留 name `EmptyName` + model 校验）；`src/common/config/spec.rs` 删除 `MissingSysPrompt`。**2026-12-23 起** `run_with` 实际校验为「name → model」，不再校验 sysPrompt（§2.0 / §2.2 / §3.1 中原「先校验 name/sysPrompt」的旧描述已就地补注） | `a_missing_system_prompt_still_runs`、`empty_or_blank_system_prompt_still_runs`、`blank_name_fails_with_the_java_message`；scheduler 全部测试通过（lib 608 passed） |

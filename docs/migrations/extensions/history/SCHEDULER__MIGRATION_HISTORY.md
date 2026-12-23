@@ -504,3 +504,12 @@ cargo build -p agentscope-extensions-scheduler
 > 一致性判定：`scheduler-common` 为本 crate 内共享层（§2.0），非独立 crate；quartz / xxl-job 两侧均为「语义模拟」而非真依赖（Java 依赖 quartz-scheduler、xxl-job-core，Rust 用 tokio 循环 + 手写 cron + 进程内 handler 表），等价性证据见 §4.3.2 `SCHED-X01`/`SCHED-X02` 与 §3.5.2 `SCHED-12`–`SCHED-19`。
 
 > 2026-11-01 Round 4（SCHED-07/08/10）：无新增阻塞，无跨模块需求（三处改动均在本 crate 内完成）。
+
+## 2026-12-23 第六批迁移（batch6）
+
+### SCHED-28：删除 sys_prompt 校验（Java `640783d6b`）
+
+- **改动位置**：`crates/agentscope-extensions-scheduler/src/common/scheduler/task.rs`（删除 sys_prompt 校验，仅保留 name `EmptyName` 与 model 校验）；`crates/agentscope-extensions-scheduler/src/common/config/spec.rs`（删除 `MissingSysPrompt`）。
+- **测试**：`a_missing_system_prompt_still_runs`、`empty_or_blank_system_prompt_still_runs`、`blank_name_fails_with_the_java_message`。
+- **验证**：scheduler 全部测试通过（lib 608 passed）。
+- **差异/简化**：无；tracker 内「run_with 先校验 name/sysPrompt」的旧描述已就地补注（§2.0 / §2.2 / §3.1）。
