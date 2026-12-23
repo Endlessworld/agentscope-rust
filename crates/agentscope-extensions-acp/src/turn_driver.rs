@@ -50,7 +50,6 @@ pub struct PromptCaps {
 #[derive(Clone)]
 pub struct DriverInput {
     pub message: Option<Msg>,
-    pub wakeup: bool,
     /// The shared generation a cancel advances.
     pub cancel_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Its value when this turn was admitted; a cancel that advances the generation stops only

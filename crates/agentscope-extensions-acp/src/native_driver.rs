@@ -550,7 +550,6 @@ mod tests {
             .run(
                 DriverInput {
                     message: Some(Msg::user("hello")),
-                    wakeup: false,
                     cancel_epoch: Arc::new(AtomicU64::new(0)),
                     admitted_epoch: 0,
                     closed: Arc::new(AtomicBool::new(false)),
@@ -581,7 +580,6 @@ mod tests {
             .run(
                 DriverInput {
                     message: None,
-                    wakeup: true,
                     cancel_epoch: Arc::new(AtomicU64::new(0)),
                     admitted_epoch: 0,
                     closed: Arc::new(AtomicBool::new(false)),

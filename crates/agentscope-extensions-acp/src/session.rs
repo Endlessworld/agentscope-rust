@@ -1385,7 +1385,6 @@ struct DrivePlan {
     admitted_epoch: u64,
     closed: Arc<std::sync::atomic::AtomicBool>,
     cancellation: Option<agent_client_protocol::RequestCancellation>,
-    wakeup: bool,
     caps: PromptCaps,
     pause_requested: Arc<std::sync::atomic::AtomicBool>,
     warnings: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -1601,7 +1600,6 @@ impl DurableDriver {
         sink: EventSink,
     ) -> std::result::Result<TurnOutcome, DriverError> {
         let message = input.message;
-        let wakeup_turn = input.wakeup;
         let cancel_epoch = Arc::clone(&input.cancel_epoch);
         let my_epoch = input.admitted_epoch;
         let closed = Arc::clone(&input.closed);
@@ -1729,7 +1727,6 @@ impl DurableDriver {
             admitted_epoch: my_epoch,
             closed,
             cancellation,
-            wakeup: wakeup_turn,
             caps,
             pause_requested,
             warnings,
@@ -1753,7 +1750,6 @@ impl DurableDriver {
             admitted_epoch: my_epoch,
             closed,
             cancellation,
-            wakeup: wakeup_turn,
             caps,
             pause_requested,
             warnings,
@@ -1836,10 +1832,6 @@ impl DurableDriver {
         // provider) keeps renewing, so an unbounded wait turns `session/close` into exactly the
         // hang it is supposed to end. Nobody is left to observe a half-finished close there.
         const CLOSED_TURN_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
-        // A wakeup turn has no prompt of its own waiting on it. Background results usually land
-        // within minutes; a wakeup that keeps polling for longer is blocking a real user prompt,
-        // so it is suspended and that prompt is allowed to run.
-        const WAKEUP_TURN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15 * 60);
         // A run stopped by something other than this client's cancel is resumed in place.
         // Bounded so a permanently interrupted environment is reported instead of retried
         // forever; an interruption is not a failure and must not discard the user's prompt.
@@ -1852,7 +1844,6 @@ impl DurableDriver {
             // The tick loop is the only writer: this attempt starts it, renders what it
             // publishes, and hands the thread back when it leaves.
             let driver = TickLoop::spawn(Arc::clone(&runtime.session), turn_id.clone());
-            let attempt_started = std::time::Instant::now();
             // Whether this attempt already streamed incremental text. Reset per attempt: a
             // resumed run may complete without emitting deltas (the answer already exists in
             // the restored state), and it must still reach the client. Keeping the flag from
@@ -1891,17 +1882,6 @@ impl DurableDriver {
                     _ = ticker.tick() => {
                         if cancel_epoch.load(Ordering::SeqCst) != my_epoch {
                             cancelled = true;
-                            break;
-                        }
-                        if wakeup_turn
-                            && settled_task.is_none()
-                            && attempt_started.elapsed() >= WAKEUP_TURN_BUDGET
-                        {
-                            stall = Some(format!(
-                                "the background wakeup turn ran for {}s without finishing; \
-                                 it was cancelled so a queued prompt can run",
-                                WAKEUP_TURN_BUDGET.as_secs()
-                            ));
                             break;
                         }
                         if settled_task.is_none() {
@@ -4131,7 +4111,6 @@ impl AcpAgentSession {
             admitted_epoch: self.turn.cancel_epoch.load(Ordering::SeqCst),
             closed: Arc::clone(&self.turn.closed),
             cancellation: None,
-            wakeup: false,
             caps: PromptCaps {
                 supports_notices: self.support.supports_notices(),
                 supports_plan_operations: self.support.supports_plan_operations(),
@@ -5824,9 +5803,6 @@ impl AcpAgentSession {
         self.turn
             .pause_requested
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        // A wakeup exists only to deliver background results; it must never monopolize the
-        // session while a real user prompt waits behind it.
-        let wakeup_turn = matches!(&input, TurnInput::Wakeup);
 
         // Bind the confirm handler to the current client connection so tool
         // calls that need approval push an ACP request_permission this turn.
@@ -5902,7 +5878,6 @@ impl AcpAgentSession {
             admitted_epoch: my_epoch,
             closed: Arc::clone(&closed),
             cancellation: None,
-            wakeup: false,
             caps: caps.clone(),
             pause_requested: Arc::clone(&self.turn.pause_requested),
             warnings: Arc::clone(&self.turn.warnings),
@@ -5918,7 +5893,6 @@ impl AcpAgentSession {
             .run(
                 DriverInput {
                     message,
-                    wakeup: wakeup_turn,
                     cancel_epoch: Arc::clone(&cancel_epoch),
                     admitted_epoch: my_epoch,
                     closed,
