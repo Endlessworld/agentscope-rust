@@ -35,6 +35,7 @@
 //! | `durable` | [`durable`] | `agentscope-durable` |
 //! | `durable-sqlite` | [`durable_sqlite`] | `agentscope-durable-sqlite` |
 //! | `durable-adapter-agentscope` | [`durable_adapter_agentscope`] | `agentscope-durable-adapter-agentscope` |
+//! | `durable-adapter-acp` | [`durable_adapter_acp`] | `agentscope-durable-adapter-acp` |
 //! | `durable-worker` | [`durable_worker`] | `agentscope-durable-worker` |
 //! | `jdbc` | [`jdbc`] | `agentscope-extensions-jdbc` |
 //! | `mysql` | [`mysql`] | `agentscope-extensions-mysql` |
@@ -101,6 +102,8 @@ pub use agentscope_extensions_script as script;
 
 #[cfg(feature = "durable")]
 pub use agentscope_durable as durable;
+#[cfg(feature = "durable-adapter-acp")]
+pub use agentscope_durable_adapter_acp as durable_adapter_acp;
 #[cfg(feature = "durable-adapter-agentscope")]
 pub use agentscope_durable_adapter_agentscope as durable_adapter_agentscope;
 #[cfg(feature = "durable-sqlite")]

@@ -1,0 +1,42 @@
+[package]
+name = "agentscope-durable-adapter-acp"
+description = "AgentScope Rust - durable harness adapter and executor for ACP (Agent Client Protocol) agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["stdio"]
+# stdio 传输：用 `agent-client-protocol` 的进程传输把第三方 ACP CLI 作为子进程驱动。
+stdio = ["dep:agent-client-protocol"]
+
+[dependencies]
+agentscope-durable = { workspace = true }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# 与 `agentscope-extensions-acp` 同版本/同 features（该 crate 不在 workspace.dependencies，就地声明）。
+agent-client-protocol = { version = "5.9.0", optional = true, features = [
+    "stdio",
+    "process",
+    "unstable_llm_providers",
+    "unstable_end_turn_token_usage",
+    "unstable_mcp_over_acp",
+    "unstable_session_status",
+    "unstable_session_archive",
+    "unstable_session_options",
+    "unstable_session_fork",
+    "unstable_session_cursors",
+    "unstable_session_rewind",
+    "unstable_quota",
+] }
+
+[dev-dependencies]
+tokio.workspace = true

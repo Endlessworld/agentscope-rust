@@ -435,6 +435,7 @@ const PUBLISH_ORDER: &[&str] = &[
     "agentscope-durable-rocketmq",
     "agentscope-durable-sandbox",
     "agentscope-durable-adapter-agentscope",
+    "agentscope-durable-adapter-acp",
     "agentscope-extensions-a2a-client",
     "agentscope-extensions-chat-completions-web",
     "agentscope-extensions-mem",

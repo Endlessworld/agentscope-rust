@@ -155,6 +155,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentscope-durable-adapter-acp"
+version = "0.4.0"
+dependencies = [
+ "agent-client-protocol",
+ "agentscope-durable",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "agentscope-durable-adapter-agentscope"
 version = "0.4.0"
 dependencies = [
@@ -816,6 +829,7 @@ version = "0.4.0"
 dependencies = [
  "agentscope-core",
  "agentscope-durable",
+ "agentscope-durable-adapter-acp",
  "agentscope-durable-adapter-agentscope",
  "agentscope-durable-sqlite",
  "agentscope-durable-worker",

@@ -47,6 +47,7 @@ agentscope-extensions-script = { version = "0.4.0", path = "../agentscope-extens
 agentscope-durable = { workspace = true, optional = true }
 agentscope-durable-sqlite = { workspace = true, optional = true }
 agentscope-durable-adapter-agentscope = { workspace = true, optional = true }
+agentscope-durable-adapter-acp = { workspace = true, optional = true }
 agentscope-durable-worker = { workspace = true, optional = true }
 
 [features]
@@ -85,11 +86,12 @@ judge = ["harness", "dep:agentscope-extensions-judge"]
 script = ["core", "dep:agentscope-extensions-script"]
 script-js = ["script", "agentscope-extensions-script/js"]
 
-# Durable execution. `durable` is the semantic core; the other three are the store, the
-# AgentScope harness adapter and the resident worker that drive it.
+# Durable execution. `durable` is the semantic core; the others are the store, the
+# harness adapters (AgentScope, ACP) and the resident worker that drive it.
 durable = ["harness", "dep:agentscope-durable"]
 durable-sqlite = ["durable", "dep:agentscope-durable-sqlite"]
 durable-adapter-agentscope = ["durable", "dep:agentscope-durable-adapter-agentscope"]
+durable-adapter-acp = ["durable", "dep:agentscope-durable-adapter-acp"]
 durable-worker = ["durable", "dep:agentscope-durable-worker"]
 
 # Storage backends.
@@ -126,6 +128,7 @@ full = [
     "durable",
     "durable-sqlite",
     "durable-adapter-agentscope",
+    "durable-adapter-acp",
     "durable-worker",
     "jdbc",
     "mysql",
