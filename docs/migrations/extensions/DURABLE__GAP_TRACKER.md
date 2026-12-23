@@ -67,6 +67,7 @@
 | DURABLE-12 | `RedisLiveEvents` | 不适用 | 现行 live 通道只有 `session_push.rs` 的 `CommittedLog`（log moved），不推 delta，避免第二套事件真相源 |
 | DURABLE-13 | Durable → AG-UI 事件适配器（Java `durable-adapter-agui`：有状态映射，把 `SessionStreamEvent::{Committed, PreviewStarted, EventDelta}` 映射为 `AguiEvent`，并按 message/tool 去重把 preview 与 committed 对齐；另有流 sink） | 待裁定 | Java：`durable-adapters/durable-adapter-agui/src/main/java/io/agentscope/durable/agui/{DurableAguiEventAdapter,DurableAguiEventStreamSink}.java`（267 + 41 行，测试 179 行）。Rust：`rg -n 'durable|Durable' crates/agentscope-extensions-agui/src -g '*.rs'` **零命中**；但数据源齐备——`crates/agentscope-durable/src/types/commit.rs:65 PublicEvent`、`:87 LiveEvent`、`src/preview.rs:19 Preview`。缺的是映射层（`AguiEvent` 变体在 `crates/agentscope-extensions-agui/src/event.rs:321`）。下一步：先确认 AG-UI 宿主是否从 durable 事件流取数——若是，在 `agentscope-durable`（或新 adapter crate）补 `PublicEvent/Preview → AguiEvent` 有状态映射 + 单测；若否，记「设计决定（不迁移）」并写明宿主自建 |
 | DURABLE-14 | 协议对齐向量与公共交互契约文档（Java `agentscope-durable/protocol/`：`schema.json`、`vectors.json`、`projection-vector.json`、`user-workflows.json`、`public-interaction-contract.md` / `.en.md` / `README.md`） | 待裁定 | Rust 只有 `docs/schema/*.json`（**2026-12-04 第二轮复核实测 15 个**：`commit`/`event`/`turn-data`/`frame`/`page`/`receipt` 等 + `index.json`；另有 crate 内 `crates/agentscope-durable/schema/durable.v1.json`）+ `verify.ps1`；`rg -n 'projection-vector|user-workflows|public-interaction-contract' . -g '!target/**'` **全仓零命中**，也无 `vectors.json` 等价夹具（现有 schema 只用 `verify.ps1` 自检样例）。下一步：若需 Java/Rust 跨语言契约互验，补 `vectors.json` 等价夹具 + projection/user-workflow 契约；若仅要求记录格式一致，则 `docs/schema/` 已足够 → 记「设计决定（不迁移）」并在 §3.2 登记证据 |
+| DURABLE-20 | `DurableWorkspaceStore` 的 `getMany` / `listKeys` / `requiresLegacyFilesystemReplay` 与 legacy replay 路径（Java `bd308edb1` B2/C2） | 设计决定（不迁移）/ 无落点 | Rust 无 Durable workspace store，无对应类型与路径；待将来 Durable workspace store 迁移时再评估（详见 history） |
 
 ## 4. 项目状态与下一步
 
@@ -85,3 +86,9 @@
 
 ## 6. 执行记录
 - [`history/DURABLE__MIGRATION_HISTORY.md`](history/DURABLE__MIGRATION_HISTORY.md)
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | 提交 | 结论 | 说明 |
+|---|---|---|---|
+| DURABLE-20 | `bd308edb1`（B2/C2） | **设计决定（不迁移）/ 无落点** | `DurableWorkspaceStore` 的 `getMany` / `listKeys` / `requiresLegacyFilesystemReplay` 与 legacy replay 路径在 Rust 无对应（Rust 无 Durable workspace store）；待将来 Durable workspace store 迁移时再评估。已在 §3.3 登记 |

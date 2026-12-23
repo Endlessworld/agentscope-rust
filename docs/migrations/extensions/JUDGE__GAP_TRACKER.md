@@ -247,3 +247,7 @@
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/JUDGE__MIGRATION_HISTORY.md`](./history/JUDGE__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+> **无新增编号**：Java `e14d32c9d` 的改动全部位于 `jev/browser` 子包（Playwright 驱动 + `browser-snapshot.js`），Rust judge 无 `browser` 子包，维持 `JUDGE-D01`（设计决定，不迁移）不变；涉及视觉判定的 DTO 已由 `JUDGE-13` 落地。本轮仅登记，不立项、不新增编号。

@@ -368,3 +368,12 @@
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 复核口径（`Get-ChildItem -Recurse -Filter *.java` + `@Test` 计数）：Java `jev` **68** 类（去 `browser` 4 + `example` 4 后 60 类）；`openai-decisions` **13** 类（9 主类 + `example` 4 类，**非** §1 记的 8/9 类）；测试 **17** 文件 / **166** 个 `@Test`。
 > **openai-decisions 结论（本轮首要核对项）**：`src/openai_decisions/**` 已覆盖该子模块**全部 13 类**（含 `example/` 的 `DecisionSupport` + 三个 `OpenAIDecisions*Middleware`——它们是 `MiddlewareBase` 运行时能力，非示例代码），见 `JUDGE-05`。**未迁的是 `jev/example/`（另一子模块）**，见 `JUDGE-01`。
+
+## 2026-12-23 第六批迁移（batch6）
+
+### Java `e14d32c9d`：`jev/browser` 子包改动（无新增编号）
+
+- **改动位置**：无（Rust judge 无 `browser` 子包）。
+- **说明**：Java 改动全部位于 `jev/browser` 子包（Playwright 驱动 + `browser-snapshot.js`）；Rust judge 无 browser 子包，维持 `JUDGE-D01` 设计决定（不迁移）；视觉判定 DTO 已由 `JUDGE-13` 落地。
+- **测试/验证**：无代码改动，无需执行。
+- **差异/简化**：延续既有 `JUDGE-D01` 判定，不新增编号。

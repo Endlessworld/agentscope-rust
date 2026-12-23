@@ -225,3 +225,13 @@
 | P3-4 Redis live | 不适用 | 需跨进程 token 级增量 | `SessionEventPush` 的 Redis 实现，只传 log-moved |
 
 **总体建议**：P3 四项都停在「文档化触发条件」；真要动，先动 P2-4（多宿主外发确认后），因为它是 P3-3 的前置。
+
+## 2026-12-23 第六批迁移（batch6）
+
+### DURABLE-20：`DurableWorkspaceStore`（Java `bd308edb1` B2/C2，无落点）
+
+- **改动位置**：无（Rust 无 Durable workspace store）。
+- **说明**：Java `bd308edb1` 的 `DurableWorkspaceStore::getMany` / `listKeys` / `requiresLegacyFilesystemReplay` 与 legacy replay 路径在 Rust 无对应类型与路径。
+- **状态**：设计决定（不迁移）/ 无落点（待将来 Durable workspace store 迁移时再评估）；已在 tracker §3.3 登记 DURABLE-20。
+- **测试/验证**：无代码改动，无需执行。
+- **差异/简化**：Rust 现行架构无 Durable workspace store，暂不立项。
