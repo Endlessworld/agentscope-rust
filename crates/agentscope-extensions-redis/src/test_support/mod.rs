@@ -57,6 +57,9 @@ pub(crate) struct MemoryRedisData {
     pub hashes: HashMap<String, HashMap<String, String>>,
     /// Namespace index (the Redis sorted set `idx:<ns>`), insertion-ordered.
     pub indexes: HashMap<String, Vec<String>>,
+    /// Raw (possibly non-UTF-8) namespace index members seeded by tests to simulate a
+    /// corrupt index; returned by `zrangebylex_range` after the regular members.
+    pub raw_index_members: HashMap<String, Vec<Vec<u8>>>,
     pub expirations: HashMap<String, i64>,
     // --- error injection ---------------------------------------------------
     pub fail_all: bool,
@@ -88,6 +91,8 @@ pub(crate) struct MemoryRedisData {
     pub adapter_set_size_calls: usize,
     pub raw_eval_calls: usize,
     pub store_eval_calls: usize,
+    /// `hgetall_many` (pipelined batch read) invocations.
+    pub store_hgetall_many_calls: usize,
     pub set_nx_calls: usize,
     pub set_bytes_calls: usize,
     /// `SET ... EX` writes (the snapshot TTL path).
@@ -746,6 +751,11 @@ impl MemoryStoreCommands {
         self.guard().store_eval_calls
     }
 
+    /// Number of batched `HGETALL` (pipeline) invocations.
+    pub fn hgetall_many_calls(&self) -> usize {
+        self.guard().store_hgetall_many_calls
+    }
+
     /// Raw stored hash for an item key (`value`/`version` fields).
     pub fn hash_of(&self, key: &str) -> HashMap<String, String> {
         self.guard().hashes.get(key).cloned().unwrap_or_default()
@@ -779,6 +789,15 @@ impl MemoryStoreCommands {
         );
     }
 
+    /// Seeds a raw index member that need not be valid UTF-8 (corrupt-index simulation).
+    pub fn seed_index_raw(&self, index_key: &str, member: &[u8]) {
+        self.guard()
+            .raw_index_members
+            .entry(index_key.to_string())
+            .or_default()
+            .push(member.to_vec());
+    }
+
     /// Simulates an externally written item (bypassing the store API).
     pub fn seed_item(&self, key: &str, json: &str, version: u64) {
         let mut data = self.guard();
@@ -793,6 +812,16 @@ impl StoreCommands for MemoryStoreCommands {
     fn hgetall(&self, key: &str) -> Result<HashMap<String, String>> {
         self.check()?;
         Ok(self.guard().hashes.get(key).cloned().unwrap_or_default())
+    }
+
+    fn hgetall_many(&self, keys: &[String]) -> Result<Vec<Option<HashMap<String, String>>>> {
+        self.check()?;
+        let mut data = self.guard();
+        data.store_hgetall_many_calls += 1;
+        Ok(keys
+            .iter()
+            .map(|key| data.hashes.get(key).cloned())
+            .collect())
     }
 
     fn eval_two_keys(
@@ -838,10 +867,33 @@ impl StoreCommands for MemoryStoreCommands {
         ))
     }
 
-    fn zrangebylex(&self, key: &str, offset: usize, limit: usize) -> Result<Vec<String>> {
+    fn zrangebylex_range(
+        &self,
+        key: &str,
+        min: &str,
+        max: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
         self.check()?;
-        let members = self.guard().indexes.get(key).cloned().unwrap_or_default();
-        Ok(members.into_iter().skip(offset).take(limit).collect())
+        let data = self.guard();
+        let mut members: Vec<Vec<u8>> = data
+            .indexes
+            .get(key)
+            .map(|members| members.iter().map(|m| m.as_bytes().to_vec()).collect())
+            .unwrap_or_default();
+        if let Some(raw) = data.raw_index_members.get(key) {
+            members.extend(raw.iter().cloned());
+        }
+        drop(data);
+        // The double keeps insertion order (as the old whole-index read did); the real
+        // sorted set returns lexicographic order. Bounds still prune byte-wise.
+        Ok(members
+            .into_iter()
+            .filter(|member| lex_in_range(member, min, max))
+            .skip(offset)
+            .take(limit)
+            .collect())
     }
 
     fn ping(&self) -> Result<()> {
@@ -853,4 +905,29 @@ impl StoreCommands for MemoryStoreCommands {
         self.check()?;
         Ok(0)
     }
+}
+
+/// Byte-wise `ZRANGEBYLEX` bound check (`-`/`+`, `[inclusive`, `(exclusive`).
+fn lex_in_range(member: &[u8], min: &str, max: &str) -> bool {
+    let min_bytes = min.as_bytes();
+    let max_bytes = max.as_bytes();
+    let above_min = if min_bytes == b"-" {
+        true
+    } else if let Some(bound) = min_bytes.strip_prefix(b"[") {
+        member >= bound
+    } else if let Some(bound) = min_bytes.strip_prefix(b"(") {
+        member > bound
+    } else {
+        true
+    };
+    let below_max = if max_bytes == b"+" {
+        true
+    } else if let Some(bound) = max_bytes.strip_prefix(b"[") {
+        member <= bound
+    } else if let Some(bound) = max_bytes.strip_prefix(b"(") {
+        member < bound
+    } else {
+        true
+    };
+    above_min && below_max
 }

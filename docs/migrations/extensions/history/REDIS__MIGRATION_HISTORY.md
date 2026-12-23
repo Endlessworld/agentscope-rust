@@ -384,3 +384,11 @@ AGENTSCOPE_TEST_REDIS_CLUSTER_URL=redis://127.0.0.1:7000 cargo test -p agentscop
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 本轮**只做核对与文档**：未改任何 Rust 代码，未跑 `cargo build` / `cargo test`；测试数量仅引用 tracker 既有实测（161 lib + 2 集群 + 2 doc-tests），不新增运行结论。
 > 逐类映射速览：14 个 Java 类 → 12 个 Rust 模块（`state/{mod,adapter,connection,key_layout,version_support,redirect}`、`store`、`snapshot`、`sandbox`、`raw_client`、`distributed_store`、`lib`）：**已迁移 10**、**合并迁移 2**（三适配器 → `RedisConnection`）、**设计决定不迁移 2**（两个 `@Deprecated` store）。
+
+## 2026-12-23 第六批迁移（batch6）
+
+- **范围**：Java `dba58d730..7078e2329`，本模块涉及 `9f5898b5c`（精确查询 / 前缀列举 / 批量读）。
+- **REDIS-26（已完成）**：`crates/agentscope-extensions-redis/src/store.rs`：`StoreCommands` 新增 `hgetall_many`（pipeline）与 `zrangebylex_range`（移除旧 `zrangebylex`）；`RedisStore` `supports_native_key_listing=true`、`list_keys`（`[prefix` 到 `(upper`，空前缀 `-`/`+`）、`get_many`（保序/重复/跳 stale）、`search` 委托 `list_keys`；`src/test_support/mod.rs` 测试替身同步（`raw_index_members`、`store_hgetall_many_calls`、`lex_in_range`）。
+- **简化/差异**：坏索引成员 `tracing::warn!` 跳过不 panic；未做 namespace 段 NUL 校验；非法 key 跳过。
+- **新增测试**：`list_keys_filters_by_prefix_and_paginates`、`list_keys_handles_a_prefix_without_an_upper_bound`、`list_keys_skips_corrupt_index_members_without_panicking`、`get_many_keeps_request_order_and_duplicates`、`get_many_skips_missing_hashes_and_invalid_keys`、`search_delegates_to_prefix_listing`。
+- **验证**：`cargo test -p agentscope-extensions-redis --no-fail-fast -j 2` 全绿；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。

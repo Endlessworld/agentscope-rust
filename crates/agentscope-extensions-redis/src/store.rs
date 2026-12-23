@@ -37,7 +37,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agentscope_core::error::{Error, Result};
-use agentscope_harness::filesystem::remote::store::{BaseStore, StoreItem, StoreValue};
+use agentscope_harness::filesystem::remote::store::{
+    prefix_upper_bound, BaseStore, StoreItem, StoreValue,
+};
 
 /// Default Redis key prefix.
 pub const DEFAULT_KEY_PREFIX: &str = "agentscope:store:";
@@ -80,8 +82,20 @@ pub(crate) trait StoreCommands: Send + Sync + std::fmt::Debug {
         args: &[String],
     ) -> Result<redis::Value>;
 
-    /// `ZRANGEBYLEX key - + LIMIT offset limit`.
-    fn zrangebylex(&self, key: &str, offset: usize, limit: usize) -> Result<Vec<String>>;
+    /// `HGETALL` for several keys in one pipelined round trip, one reply per key in
+    /// request order (duplicates included).
+    fn hgetall_many(&self, keys: &[String]) -> Result<Vec<Option<HashMap<String, String>>>>;
+
+    /// `ZRANGEBYLEX key min max LIMIT offset limit`, returning raw member bytes so the
+    /// caller can reject corrupt index entries instead of relying on a lossy decode.
+    fn zrangebylex_range(
+        &self,
+        key: &str,
+        min: &str,
+        max: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>>;
 
     /// `PING` — validates a freshly opened connection.
     fn ping(&self) -> Result<()>;
@@ -255,12 +269,39 @@ impl StoreCommands for BlockingRedisCommands {
         })
     }
 
-    fn zrangebylex(&self, key: &str, offset: usize, limit: usize) -> Result<Vec<String>> {
+    fn hgetall_many(&self, keys: &[String]) -> Result<Vec<Option<HashMap<String, String>>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn("HGETALL", |conn| {
+            let mut pipe = redis::pipe();
+            for key in keys {
+                pipe.cmd("HGETALL").arg(key);
+            }
+            let values: Vec<redis::Value> = pipe.query(conn)?;
+            Ok(values
+                .into_iter()
+                .map(|value| match value {
+                    redis::Value::Nil => None,
+                    other => redis::from_redis_value::<HashMap<String, String>>(other).ok(),
+                })
+                .collect())
+        })
+    }
+
+    fn zrangebylex_range(
+        &self,
+        key: &str,
+        min: &str,
+        max: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
         self.with_conn("ZRANGEBYLEX", |conn| {
             redis::cmd("ZRANGEBYLEX")
                 .arg(key)
-                .arg("-")
-                .arg("+")
+                .arg(min)
+                .arg(max)
                 .arg("LIMIT")
                 .arg(offset as i64)
                 .arg(limit as i64)
@@ -433,6 +474,16 @@ fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Decodes a raw index member into an item key, rejecting empty, NUL-bearing or
+/// non-UTF-8 entries (a corrupt index must not surface as a fabricated key).
+fn decode_index_member(member: Vec<u8>) -> Option<String> {
+    let key = String::from_utf8(member).ok()?;
+    if key.is_empty() || key.contains('\0') {
+        return None;
+    }
+    Some(key)
+}
+
 /// Coerces a Redis `EVAL` reply into the returned version string.
 fn eval_reply_to_version(reply: redis::Value) -> Option<String> {
     use redis::Value;
@@ -510,15 +561,101 @@ impl BaseStore for RedisStore {
         true
     }
 
-    fn search(&self, namespace: &[String], limit: usize, offset: usize) -> Vec<StoreItem> {
+    /// The namespace index is a lexicographic sorted set, so keys are listed straight from
+    /// it without reading any item value (`ZRANGEBYLEX` prefix range).
+    fn supports_native_key_listing(&self) -> bool {
+        true
+    }
+
+    fn list_keys(
+        &self,
+        namespace: &[String],
+        prefix: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<String> {
         if limit == 0 {
             return Vec::new();
         }
+        let prefix = prefix.unwrap_or("");
         let idx_key = self.index_key(namespace);
-        let keys = match self.commands.zrangebylex(&idx_key, offset, limit) {
-            Ok(k) => k,
-            Err(_) => return Vec::new(),
+        // `[prefix` is inclusive; `(upper` excludes everything at or after the successor
+        // code point. An empty prefix spans the whole index (`-` .. `+`), and a prefix
+        // with no successor (only `char::MAX`) has no upper bound.
+        let min = if prefix.is_empty() {
+            "-".to_string()
+        } else {
+            format!("[{prefix}")
         };
+        let max = match prefix_upper_bound(prefix) {
+            Some(upper) => format!("({upper}"),
+            None => "+".to_string(),
+        };
+        let members = match self
+            .commands
+            .zrangebylex_range(&idx_key, &min, &max, offset, limit)
+        {
+            Ok(members) => members,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    index = %idx_key,
+                    "Redis store list_keys range query failed; returning no keys"
+                );
+                return Vec::new();
+            }
+        };
+        let mut keys = Vec::with_capacity(members.len());
+        for member in members {
+            match decode_index_member(member) {
+                Some(key) => keys.push(key),
+                None => tracing::warn!(
+                    index = %idx_key,
+                    "skipping invalid key in Redis store index"
+                ),
+            }
+        }
+        keys
+    }
+
+    fn get_many(&self, namespace: &[String], keys: &[String]) -> Vec<StoreItem> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut request_keys: Vec<&str> = Vec::new();
+        let mut item_keys: Vec<String> = Vec::new();
+        for key in keys {
+            if validate_key(key).is_ok() {
+                request_keys.push(key.as_str());
+                item_keys.push(self.item_key(namespace, key));
+            }
+        }
+        if item_keys.is_empty() {
+            return Vec::new();
+        }
+        let hashes = match self.commands.hgetall_many(&item_keys) {
+            Ok(hashes) => hashes,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    key_count = item_keys.len(),
+                    "Redis store get_many pipeline failed; returning no items"
+                );
+                return Vec::new();
+            }
+        };
+        let mut items = Vec::with_capacity(request_keys.len());
+        for (key, hash) in request_keys.into_iter().zip(hashes) {
+            match hash {
+                Some(hash) if !hash.is_empty() => items.push(Self::to_item(key, &hash)),
+                _ => continue, // stale index entry or missing hash — skipped
+            }
+        }
+        items
+    }
+
+    fn search(&self, namespace: &[String], limit: usize, offset: usize) -> Vec<StoreItem> {
+        let keys = self.list_keys(namespace, None, limit, offset);
         let mut items = Vec::with_capacity(keys.len());
         for k in keys {
             let item_key = self.item_key(namespace, &k);
@@ -780,6 +917,115 @@ mod tests {
     }
 
     #[test]
+    fn search_delegates_to_prefix_listing() {
+        let (store, commands) = store();
+        let ns = ns(&["ns"]);
+        store.put(&ns, "a", value("n", 1));
+        commands.seed_index("{t:}idx:ns", "ghost");
+        let keys: Vec<String> = store
+            .search(&ns, 10, 0)
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        assert_eq!(keys, vec!["a"]);
+        assert!(
+            store.search(&ns, 0, 0).is_empty(),
+            "limit 0 performs no listing"
+        );
+    }
+
+    #[test]
+    fn list_keys_filters_by_prefix_and_paginates() {
+        let (store, _commands) = store();
+        let namespace = ns(&["files"]);
+        for k in ["a.txt", "ab.txt", "b.txt", "c.txt"] {
+            store.put(&namespace, k, value("n", 1));
+        }
+        assert_eq!(
+            store.list_keys(&namespace, Some("a"), 10, 0),
+            vec!["a.txt", "ab.txt"]
+        );
+        assert_eq!(store.list_keys(&namespace, Some("a"), 1, 1), vec!["ab.txt"]);
+        assert_eq!(
+            store.list_keys(&namespace, None, 10, 0),
+            vec!["a.txt", "ab.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(
+            store.list_keys(&namespace, Some("a"), 10, 5),
+            Vec::<String>::new()
+        );
+        assert!(
+            store.list_keys(&namespace, Some("a"), 0, 0).is_empty(),
+            "limit 0 performs no query"
+        );
+        assert!(store.list_keys(&ns(&["other"]), None, 10, 0).is_empty());
+    }
+
+    #[test]
+    fn list_keys_handles_a_prefix_without_an_upper_bound() {
+        let (store, _commands) = store();
+        let ns = ns(&["files"]);
+        let max_prefix = "\u{10ffff}";
+        store.put(&ns, &format!("{max_prefix}x"), value("n", 1));
+        store.put(&ns, "a", value("n", 1));
+        assert_eq!(
+            store.list_keys(&ns, Some(max_prefix), 10, 0),
+            vec![format!("{max_prefix}x")]
+        );
+    }
+
+    #[test]
+    fn list_keys_skips_corrupt_index_members_without_panicking() {
+        let (store, commands) = store();
+        let ns = ns(&["files"]);
+        store.put(&ns, "ok", value("n", 1));
+        commands.seed_index("{t:}idx:files", "");
+        commands.seed_index("{t:}idx:files", "bad\0key");
+        commands.seed_index_raw("{t:}idx:files", &[0xff, 0xfe]);
+        assert_eq!(store.list_keys(&ns, None, 10, 0), vec!["ok"]);
+    }
+
+    #[test]
+    fn get_many_keeps_request_order_and_duplicates() {
+        let (store, commands) = store();
+        let ns = ns(&["files"]);
+        store.put(&ns, "a", value("n", 1));
+        store.put(&ns, "b", value("n", 2));
+        let keys: Vec<String> = ["b", "a", "b", "missing"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let items = store.get_many(&ns, &keys);
+        let found: Vec<String> = items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(found, vec!["b", "a", "b"]);
+        assert_eq!(items[0].value.get("n"), Some(&json!(2)));
+        assert_eq!(
+            commands.hgetall_many_calls(),
+            1,
+            "all keys are read in one pipelined round trip"
+        );
+    }
+
+    #[test]
+    fn get_many_skips_missing_hashes_and_invalid_keys() {
+        let (store, commands) = store();
+        let ns = ns(&["files"]);
+        store.put(&ns, "a", value("n", 1));
+        let keys: Vec<String> = ["", "a\0b", "a", "ghost"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let found: Vec<String> = store
+            .get_many(&ns, &keys)
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        assert_eq!(found, vec!["a"]);
+        assert!(store.get_many(&ns, &[]).is_empty());
+        assert_eq!(commands.hgetall_many_calls(), 1);
+    }
+
+    #[test]
     fn delete_removes_item_and_index_membership() {
         let (store, commands) = store();
         let ns = ns(&["ns"]);
@@ -811,6 +1057,8 @@ mod tests {
         let ns = ns(&["ns"]);
         assert!(store.get(&ns, "k").is_none());
         assert!(store.search(&ns, 10, 0).is_empty());
+        assert!(store.list_keys(&ns, None, 10, 0).is_empty());
+        assert!(store.get_many(&ns, &["k".to_string()]).is_empty());
         assert!(!store.put_if_version(&ns, "k", value("n", 1), 0));
     }
 
