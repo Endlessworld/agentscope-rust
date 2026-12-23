@@ -432,6 +432,14 @@ pub(crate) fn find_filter_to_document(filter: &FindFilter) -> Document {
     for (field, value) in &filter.lte {
         insert_operator(&mut doc, field, "$lte", json_to_bson(value));
     }
+    for (field, values) in &filter.in_ {
+        insert_operator(
+            &mut doc,
+            field,
+            "$in",
+            Bson::Array(values.iter().map(json_to_bson).collect()),
+        );
+    }
     for field in &filter.not_exists {
         insert_operator(&mut doc, field, "$exists", Bson::Boolean(false));
     }

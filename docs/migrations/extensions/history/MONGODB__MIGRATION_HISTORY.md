@@ -115,3 +115,10 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 > 结论摘要（2026-11-01 Round 4 更新）：**P0 = 0，P1 = 0（MONGO-01..MONGO-04 全关闭），P2 = 0（MONGO-05 / 07 / 08 / 09 / 10 全关闭），待裁定 = 0**；Java 9 类（2235 行）已全部有 Rust 对应物，本模块缺口清零。
 
 > **2026-10-31 收口**：本节原列 3 条（无阻塞 / 已解决 / 剩余缺口）已全部收敛，**现行状态见文末「### 4.2 收口（2026-10-31）」**。历史执行记录（2026-10-26 / 2026-10-28）保留在下方以免丢失上下文；其中「`_cache` 占位保留」「真实 `mongodb` 驱动待接入」两条已作废（前者已删除，后者改判为设计决定并给出接入配方）。
+
+## 2026-12-23 第六批迁移（batch6）
+
+- **范围**：Java `dba58d730..7078e2329`，本模块涉及 `9f5898b5c`（精确查询 / 前缀列举 / 批量读）。
+- **MONGO-24（已完成）**：`crates/agentscope-extensions-mongodb/src/{store.rs,client.rs,client_mongodb.rs}`、`tests/mongodb_live.rs`：`namespace_path` 特例 `[]`→`\u{1F}`、`[""]`→`""`；精确 namespace `search`；`list_keys`（`_id` 范围 + namespace 条件）；`get_many`（去重 `$in` 分块）；`FindFilter::in_`（fake + 真驱动）。新增 7 条测试（如 `search_matches_the_exact_namespace_and_excludes_children`、`get_many_splits_more_than_the_statement_limit_into_batches` 等）。
+- **MONGO-25（暂缓 / 设计决定）**：simple collation 全语义 + 辅助索引 `store_simple_id_namespace` + `$indexOfBytes` 子 namespace 排除，本轮不落（需扩展 `MongoClient` seam、波及真实驱动/内存 fake/多测试），记录差异，建议独立分期。
+- **验证**：`cargo test -p agentscope-extensions-mongodb --no-fail-fast -j 2` 全绿；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。

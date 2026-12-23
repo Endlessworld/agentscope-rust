@@ -160,6 +160,8 @@ pub struct FindFilter {
     pub not_exists: Vec<String>,
     /// Field paths that must be `<= value` (`$lte`), used for expired-lock reclaim.
     pub lte: Vec<(String, Value)>,
+    /// Membership constraints on a field path (`$in`).
+    pub in_: Vec<(String, Vec<Value>)>,
 }
 
 impl FindFilter {
@@ -176,6 +178,7 @@ impl FindFilter {
         self.lt.extend(other.lt);
         self.not_exists.extend(other.not_exists);
         self.lte.extend(other.lte);
+        self.in_.extend(other.in_);
         self
     }
 
@@ -196,6 +199,12 @@ impl FindFilter {
 
     pub fn not_exists(mut self, field: impl Into<String>) -> Self {
         self.not_exists.push(field.into());
+        self
+    }
+
+    /// Requires `field` to equal one of `values` (`$in`).
+    pub fn in_(mut self, field: impl Into<String>, values: Vec<Value>) -> Self {
+        self.in_.push((field.into(), values));
         self
     }
 
@@ -220,6 +229,12 @@ impl FindFilter {
         for (field, bound) in &self.lte {
             match resolve_field(doc, field) {
                 Some(v) if cmp_json(v, bound) != std::cmp::Ordering::Greater => {}
+                _ => return false,
+            }
+        }
+        for (field, values) in &self.in_ {
+            match resolve_field(doc, field) {
+                Some(v) if values.iter().any(|expected| expected == v) => {}
                 _ => return false,
             }
         }
@@ -602,6 +617,8 @@ pub struct InMemoryMongoClient {
     default_database: Option<String>,
     /// Test hook: projection of the most recent projected read.
     last_projection: Mutex<Option<Vec<String>>>,
+    /// Test hook: number of [`MongoClient::find_many`] calls answered so far.
+    find_many_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl InMemoryMongoClient {
@@ -633,6 +650,13 @@ impl InMemoryMongoClient {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         *slot = projection.cloned();
+    }
+
+    /// Test hook: how many [`MongoClient::find_many`] calls have been answered so far.
+    /// Lets a test assert that a batch read was split into several statements.
+    pub fn find_many_calls(&self) -> usize {
+        self.find_many_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Test hook: forces the next `n` [`MongoClient::create_index`] calls to fail with
@@ -716,6 +740,8 @@ impl MongoClient for InMemoryMongoClient {
         filter: &FindFilter,
         options: &FindOptions,
     ) -> MongoResult<Vec<Map<String, Value>>> {
+        self.find_many_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.record_projection(options.projection.as_ref());
         self.with_collection(collection, |state| {
             let mut matches: Vec<Map<String, Value>> = state

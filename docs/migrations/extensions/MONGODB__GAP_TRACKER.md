@@ -388,3 +388,10 @@
 
 - 执行记录 / 静态复核 / 勘误 / 反向验证明细：[`history/MONGODB__MIGRATION_HISTORY.md`](./history/MONGODB__MIGRATION_HISTORY.md)
 - 本文件只保留现行状态（§0–§5）；历史条目一律写进上述归档文件，不再回填本文。
+
+### 2026-12-23 第六批迁移（batch6，Java dba58d730..7078e2329）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| MONGO-24 | `9f5898b5c` | 已完成 | `crates/agentscope-extensions-mongodb/src/{store.rs,client.rs,client_mongodb.rs}`、`tests/mongodb_live.rs`：`namespace_path` 特例 `[]`→`\u{1F}`、`[""]`→`""`；精确 namespace `search`；`list_keys`（`_id` 范围 + namespace 条件）；`get_many`（去重 `$in` 分块）；`FindFilter::in_`（fake + 真驱动） | 7 条新测试（`search_matches_the_exact_namespace_and_excludes_children`、`get_many_splits_more_than_the_statement_limit_into_batches` 等）；`cargo test -p agentscope-extensions-mongodb --no-fail-fast -j 2` 全绿 |
+| MONGO-25 | `9f5898b5c` | 暂缓 / 设计决定 | simple collation 全语义 + 辅助索引 `store_simple_id_namespace` + `$indexOfBytes` 子 namespace 排除：本轮不落（需扩展 `MongoClient` seam、波及真实驱动/内存 fake/多测试），记录差异，建议独立分期 | — |

@@ -237,8 +237,8 @@ async fn base_store_roundtrip_through_blocking_api() {
 
         // A sibling namespace (not a prefix of this one) sees nothing.
         assert!(base.search(&["other".to_string()], 10, 0).is_empty());
-        // Parent namespaces see nested items: `search` is prefix-scoped (directory-like).
-        assert_eq!(base.search(&["files".to_string()], 10, 0).len(), 2);
+        // Namespaces are exact containers: a parent namespace does not see nested items.
+        assert!(base.search(&["files".to_string()], 10, 0).is_empty());
 
         base.delete(&namespace, "a.txt");
         assert!(base.get(&namespace, "a.txt").is_none());

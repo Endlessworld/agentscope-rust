@@ -3,15 +3,18 @@
 //!
 //! Each item is a separate document. Namespace paths and keys are encoded into a
 //! compound `_id` using `\u001F` (ASCII Unit Separator) as the segment delimiter.
-//! The `namespace` field stores the full namespace path with a trailing separator,
-//! enabling prefix-matching via range queries (`$gte`/`$lt`) on the compound index.
+//! Namespaces are exact containers: `search` and the scope of `list_keys` match the
+//! `namespace` field by equality, and key-prefix listings add an `_id` range.
 //!
 //! Optimistic concurrency is supported via a `version` field; `version` starts at 1
 //! and increments on every successful write.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use agentscope_harness::filesystem::remote::store::{BaseStore, StoreItem, StoreValue};
+use agentscope_harness::filesystem::remote::store::{
+    key_batches, prefix_upper_bound, BaseStore, StoreItem, StoreValue,
+};
 use serde_json::{json, Value};
 
 use crate::client::{
@@ -30,8 +33,6 @@ const FIELD_VERSION: &str = "version";
 
 /// Namespace segment delimiter (ASCII Unit Separator).
 pub const NS_SEPARATOR: char = '\u{1F}';
-/// Upper bound appended to a namespace prefix for the exclusive `$lt` range end.
-pub const NS_UPPER_BOUND: char = '\u{FFFF}';
 
 /// MongoDB-backed [`BaseStore`] implementation.
 #[derive(Clone)]
@@ -87,19 +88,25 @@ impl MongodbStore {
     }
 
     fn namespace_path(namespace: &[String]) -> Result<String, MongoError> {
+        if namespace.is_empty() {
+            // Historically the root namespace shared its address with one empty segment;
+            // keep it so existing documents remain readable.
+            return Ok(NS_SEPARATOR.to_string());
+        }
+        if namespace.len() == 1 && namespace[0].is_empty() {
+            // The singleton empty segment uses an address no historical namespace produced.
+            return Ok(String::new());
+        }
         let mut sb = String::new();
-        for (i, segment) in namespace.iter().enumerate() {
+        for segment in namespace {
             if segment.contains(NS_SEPARATOR) {
                 return Err(MongoError::InvalidArgument(
                     "namespace segment must not contain the unit separator (0x1F)".into(),
                 ));
             }
-            if i > 0 {
-                sb.push(NS_SEPARATOR);
-            }
             sb.push_str(segment);
+            sb.push(NS_SEPARATOR);
         }
-        sb.push(NS_SEPARATOR);
         Ok(sb)
     }
 
@@ -297,15 +304,12 @@ impl BaseStore for MongodbStore {
         if limit == 0 {
             return Vec::new();
         }
-        let Ok(ns_prefix) = Self::namespace_path(namespace) else {
+        let Ok(ns_key) = Self::namespace_path(namespace) else {
             return Vec::new();
         };
-        let filter = FindFilter::default()
-            .gte(FIELD_NAMESPACE, json!(ns_prefix))
-            .lt(
-                FIELD_NAMESPACE,
-                json!(format!("{ns_prefix}{NS_UPPER_BOUND}")),
-            );
+        // Namespaces are exact containers: a child namespace is a different container
+        // and never leaks into the result.
+        let filter = FindFilter::eq(FIELD_NAMESPACE, json!(ns_key));
         let options = FindOptions {
             sort_ascending_by: Some(FIELD_KEY.to_string()),
             skip: Some(offset),
@@ -330,6 +334,123 @@ impl BaseStore for MongodbStore {
                 let version = doc.get(FIELD_VERSION).and_then(|v| v.as_u64()).unwrap_or(0);
                 Some(StoreItem::new(key, value, version))
             })
+            .collect()
+    }
+
+    /// Keys-only listing scoped by namespace and key prefix (Java `supportsNativeKeyListing`).
+    fn supports_native_key_listing(&self) -> bool {
+        true
+    }
+
+    fn list_keys(
+        &self,
+        namespace: &[String],
+        prefix: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(ns_key) = Self::namespace_path(namespace) else {
+            return Vec::new();
+        };
+        let prefix = prefix.unwrap_or("");
+        // Same-namespace keys are exactly the `_id` texts after `ns_key`, so a key prefix
+        // is a single bytewise `_id` range. The `namespace` equality keeps child
+        // namespaces out even when a child segment starts with `prefix`.
+        let mut filter = FindFilter::eq(FIELD_NAMESPACE, json!(ns_key))
+            .gte(FIELD_ID, json!(format!("{ns_key}{prefix}")));
+        if let Some(upper) = prefix_upper_bound(prefix) {
+            filter = filter.lt(FIELD_ID, json!(format!("{ns_key}{upper}")));
+        }
+        let options = FindOptions {
+            sort_ascending_by: Some(FIELD_ID.to_string()),
+            skip: Some(offset),
+            limit: Some(limit),
+            projection: Some(vec![FIELD_ID.to_string()]),
+        };
+        let docs = match futures::executor::block_on(self.client.find_many(
+            &self.collection,
+            &filter,
+            &options,
+        )) {
+            Ok(docs) => docs,
+            Err(e) => {
+                tracing::warn!(error = %e, "[mongo-store] list_keys failed");
+                return Vec::new();
+            }
+        };
+        docs.iter()
+            .filter_map(|doc| doc.get(FIELD_ID).and_then(Value::as_str))
+            .filter_map(|id| id.strip_prefix(&ns_key))
+            // The `$gte`/`$lt` filter already pins the id to this exact namespace and
+            // `validate_key` rejects separators, so both predicates should always hold;
+            // they stay as a cheap guard on the decoded key.
+            .filter(|key| key.starts_with(prefix) && !key.contains(NS_SEPARATOR))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn get_many(&self, namespace: &[String], keys: &[String]) -> Vec<StoreItem> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let Ok(ns_key) = Self::namespace_path(namespace) else {
+            return Vec::new();
+        };
+        // Validate and dedupe the requested keys; keys failing the point-read validation
+        // are skipped (mirroring `get`, which has no error channel).
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut distinct: Vec<String> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if Self::validate_key(key).is_ok() && seen.insert(key.clone()) {
+                distinct.push(key.clone());
+            }
+        }
+        let mut found: HashMap<String, StoreItem> = HashMap::new();
+        for batch in key_batches(&distinct) {
+            let ids: Vec<Value> = batch
+                .iter()
+                .map(|key| json!(format!("{ns_key}{key}")))
+                .collect();
+            let filter = FindFilter::default().in_(FIELD_ID, ids);
+            let options = FindOptions {
+                sort_ascending_by: None,
+                skip: None,
+                limit: None,
+                projection: Some(vec![
+                    FIELD_ID.to_string(),
+                    FIELD_VALUE.to_string(),
+                    FIELD_VERSION.to_string(),
+                ]),
+            };
+            let docs = match futures::executor::block_on(self.client.find_many(
+                &self.collection,
+                &filter,
+                &options,
+            )) {
+                Ok(docs) => docs,
+                Err(e) => {
+                    tracing::warn!(error = %e, "[mongo-store] get_many failed");
+                    continue;
+                }
+            };
+            for doc in docs {
+                let Some(key) = doc
+                    .get(FIELD_ID)
+                    .and_then(Value::as_str)
+                    .and_then(|id| id.strip_prefix(&ns_key))
+                else {
+                    continue;
+                };
+                let value = Self::parse_value(doc.get(FIELD_VALUE).unwrap_or(&Value::Null));
+                let version = doc.get(FIELD_VERSION).and_then(|v| v.as_u64()).unwrap_or(0);
+                found.insert(key.to_string(), StoreItem::new(key, value, version));
+            }
+        }
+        keys.iter()
+            .filter_map(|key| found.get(key).cloned())
             .collect()
     }
 
@@ -441,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn search_includes_child_namespaces() {
+    fn search_matches_the_exact_namespace_and_excludes_children() {
         let s = store();
         s.put(&ns(), "root.txt", value("root"));
         let child = vec![
@@ -452,7 +573,152 @@ mod tests {
         ];
         s.put(&child, "child.txt", value("child"));
         let found = s.search(&ns(), 10, 0);
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, "root.txt");
+        assert_eq!(s.search(&child, 10, 0).len(), 1);
+    }
+
+    #[test]
+    fn namespace_path_keeps_the_root_address_and_distinguishes_an_empty_segment() {
+        // Root keeps its historical address; the singleton empty segment is distinct.
+        assert_eq!(
+            MongodbStore::namespace_path(&[]).unwrap(),
+            NS_SEPARATOR.to_string()
+        );
+        assert_eq!(MongodbStore::namespace_path(&["".to_string()]).unwrap(), "");
+        // Existing addresses are unchanged: each segment is followed by the separator.
+        assert_eq!(
+            MongodbStore::namespace_path(&["a".to_string()]).unwrap(),
+            format!("a{NS_SEPARATOR}")
+        );
+        assert_eq!(
+            MongodbStore::namespace_path(&["a".to_string(), "b".to_string()]).unwrap(),
+            format!("a{NS_SEPARATOR}b{NS_SEPARATOR}")
+        );
+        assert_eq!(
+            MongodbStore::namespace_path(&["".to_string(), "b".to_string()]).unwrap(),
+            format!("{NS_SEPARATOR}b{NS_SEPARATOR}")
+        );
+    }
+
+    #[test]
+    fn root_and_single_empty_segment_namespaces_are_independent_containers() {
+        let s = store();
+        let root: Vec<String> = Vec::new();
+        let empty = vec!["".to_string()];
+        s.put(&root, "k", value("root"));
+        s.put(&empty, "k", value("empty"));
+
+        assert_eq!(
+            s.get(&root, "k").unwrap().value.get("content"),
+            Some(&json!("root"))
+        );
+        assert_eq!(
+            s.get(&empty, "k").unwrap().value.get("content"),
+            Some(&json!("empty"))
+        );
+        let root_hits = s.search(&root, 10, 0);
+        assert_eq!(root_hits.len(), 1);
+        assert_eq!(root_hits[0].key, "k");
+        let empty_hits = s.search(&empty, 10, 0);
+        assert_eq!(empty_hits.len(), 1);
+        assert_eq!(empty_hits[0].key, "k");
+        assert_eq!(s.list_keys(&root, None, 10, 0), vec!["k"]);
+        assert_eq!(s.list_keys(&empty, None, 10, 0), vec!["k"]);
+    }
+
+    #[test]
+    fn supports_native_key_listing_is_declared() {
+        let s = store();
+        assert!(s.supports_native_key_listing());
+    }
+
+    #[test]
+    fn list_keys_filters_by_prefix_and_paginates() {
+        let s = store();
+        s.put(&ns(), "c.txt", value("c"));
+        s.put(&ns(), "a.txt", value("a"));
+        s.put(&ns(), "b.txt", value("b"));
+        // A child namespace is a different container.
+        let child = vec![
+            "sessions".to_string(),
+            "s1".to_string(),
+            "filesystem".to_string(),
+            "b".to_string(),
+        ];
+        s.put(&child, "b-child.txt", value("child"));
+
+        assert_eq!(
+            s.list_keys(&ns(), None, 10, 0),
+            vec!["a.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(
+            s.list_keys(&ns(), Some(""), 10, 0),
+            vec!["a.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(s.list_keys(&ns(), Some("b"), 10, 0), vec!["b.txt"]);
+        assert_eq!(s.list_keys(&ns(), None, 2, 1), vec!["b.txt", "c.txt"]);
+        assert!(s.list_keys(&ns(), None, 0, 0).is_empty());
+        assert!(s.list_keys(&ns(), None, 10, 10).is_empty());
+        // A prefix matching a child namespace segment must not surface child keys.
+        let parent = vec!["p".to_string()];
+        let child_of_p = vec!["p".to_string(), "b".to_string()];
+        s.put(&parent, "b1", value("b1"));
+        s.put(&child_of_p, "x", value("x"));
+        assert_eq!(s.list_keys(&parent, Some("b"), 10, 0), vec!["b1"]);
+    }
+
+    #[test]
+    fn get_many_keeps_request_order_duplicates_and_skips_missing() {
+        let s = store();
+        s.put(&ns(), "k1", value("one"));
+        s.put(&ns(), "k2", value("two"));
+        // Same key in a child namespace must not leak into the parent's batch read.
+        let child = vec![
+            "sessions".to_string(),
+            "s1".to_string(),
+            "filesystem".to_string(),
+            "sub".to_string(),
+        ];
+        s.put(&child, "k1", value("child"));
+
+        let keys = vec![
+            "k2".to_string(),
+            "missing".to_string(),
+            "k1".to_string(),
+            "k2".to_string(),
+        ];
+        let items = s.get_many(&ns(), &keys);
+        assert_eq!(
+            items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(),
+            vec!["k2", "k1", "k2"]
+        );
+        assert_eq!(items[0].value.get("content"), Some(&json!("two")));
+        assert_eq!(items[1].value.get("content"), Some(&json!("one")));
+        assert!(s.get_many(&ns(), &[]).is_empty());
+        assert!(s.get_many(&ns(), &[String::from("missing")]).is_empty());
+        // Keys failing the point-read validation are skipped, like `get`.
+        assert!(s.get_many(&ns(), &[String::new()]).is_empty());
+        assert!(s.get_many(&ns(), &[format!("a{NS_SEPARATOR}b")]).is_empty());
+    }
+
+    #[test]
+    fn get_many_splits_more_than_the_statement_limit_into_batches() {
+        use crate::client::InMemoryMongoClient;
+
+        let client = Arc::new(InMemoryMongoClient::new());
+        let s = MongodbStore::with_defaults(client.clone());
+        let keys: Vec<String> = (0..501).map(|i| format!("k{i:03}")).collect();
+        for key in &keys {
+            s.put(&ns(), key, value(key));
+        }
+        // Duplicates collapse before the "at most 500 ids per statement" split.
+        let before = client.find_many_calls();
+        let items = s.get_many(&ns(), &keys);
+        assert_eq!(items.len(), 501);
+        assert_eq!(items.first().map(|i| i.key.as_str()), Some("k000"));
+        assert_eq!(items.last().map(|i| i.key.as_str()), Some("k500"));
+        assert_eq!(client.find_many_calls() - before, 2);
     }
 
     #[test]
