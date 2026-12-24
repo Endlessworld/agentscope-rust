@@ -552,6 +552,8 @@ pub enum MatchKind {
     Canonical,
     Normalized,
     PrefixConsensus,
+    /// Same id from several providers: the largest agreeing window, else the largest window.
+    BareConsensus,
     Default,
 }
 

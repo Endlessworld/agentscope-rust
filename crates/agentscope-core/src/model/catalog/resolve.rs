@@ -41,7 +41,35 @@ pub fn resolve(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>) -> Reso
     if raw.is_empty() {
         return Resolution::default_resolution();
     }
+    let resolution = resolve_steps(snapshot, request);
+    if resolution.descriptor.is_some() {
+        return resolution;
+    }
 
+    // 6) Unknown gateway namespace: `workbuddy/deepseek-v4.1-flash` names a provider the catalog
+    //    does not know, so `strip_namespace` left it on the id and every step above missed. Drop
+    //    the unknown leading segment and retry on the tail; only when nothing matches there
+    //    either does the caller get the 256k default. A catalog provider prefix is never dropped.
+    let mut tail = raw;
+    while let Some((prefix, rest)) = tail.split_once('/') {
+        if rest.is_empty() || snapshot.has_provider(prefix) {
+            break;
+        }
+        tail = rest;
+        let relaxed = ResolveRequest {
+            model_id: tail,
+            ..*request
+        };
+        let result = resolve_steps(snapshot, &relaxed);
+        if result.descriptor.is_some() {
+            return result;
+        }
+    }
+    resolution
+}
+
+fn resolve_steps(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>) -> Resolution {
+    let raw = request.model_id.trim();
     let provider_candidates = provider_candidates(snapshot, request);
     let bare = strip_namespace(raw, request.provider_key, snapshot);
     let bare_lower = bare.to_ascii_lowercase();
@@ -66,6 +94,9 @@ pub fn resolve(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>) -> Reso
     }
     if let Some(descriptor) = pick_provider(&bare_candidates, &provider_candidates) {
         return found(descriptor, MatchKind::ExactProvider, 0.95, None);
+    }
+    if let Some(descriptor) = consensus_window(&bare_candidates) {
+        return found(&descriptor, MatchKind::BareConsensus, 0.7, None);
     }
 
     // 3) canonical id (only after exact matches).
@@ -122,6 +153,40 @@ fn found(
         confidence,
         provider: provider.map(ToString::to_string),
     }
+}
+
+/// Picks one window when several providers publish the same model id: the largest agreeing
+/// subset (same `context_window` and `max_output`) wins; when no window has a unique majority,
+/// the widest context window (then the largest output cap) wins.
+fn consensus_window(candidates: &[Arc<ModelDescriptor>]) -> Option<Arc<ModelDescriptor>> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<((usize, usize), usize)> = Vec::new();
+    for candidate in candidates {
+        let window = (candidate.context_window, candidate.max_output);
+        match groups.iter_mut().find(|(seen, _)| *seen == window) {
+            Some((_, count)) => *count += 1,
+            None => groups.push((window, 1)),
+        }
+    }
+    let max_count = groups.iter().map(|(_, count)| *count).max().unwrap_or(0);
+    let leaders: Vec<(usize, usize)> = groups
+        .iter()
+        .filter(|(_, count)| *count == max_count)
+        .map(|(window, _)| *window)
+        .collect();
+    if max_count > 1 && leaders.len() == 1 {
+        let window = leaders[0];
+        return candidates
+            .iter()
+            .find(|candidate| (candidate.context_window, candidate.max_output) == window)
+            .cloned();
+    }
+    candidates
+        .iter()
+        .max_by_key(|candidate| (candidate.context_window, candidate.max_output))
+        .cloned()
 }
 
 fn unique_or_provider<'a>(
@@ -272,8 +337,8 @@ fn strip_provider_prefix<'a>(model_id: &'a str, provider_key: Option<&str>) -> &
 ///
 /// A gateway namespaces the models it resells (`opencode-go/gemini-4-argon`), and that segment is
 /// not the local provider key, so the id kept its namespace and never matched an entry. Only a
-/// segment the catalog actually knows is stripped: a private namespace (`workbuddy/kimi-k3`)
-/// stays part of the id rather than being guessed away.
+/// segment the catalog actually knows is stripped here: a private namespace (`workbuddy/kimi-k3`)
+/// is retried as a tail by `resolve` only after the full-id pass misses.
 fn strip_namespace<'a>(
     model_id: &'a str,
     provider_key: Option<&str>,
@@ -284,7 +349,7 @@ fn strip_namespace<'a>(
         return stripped;
     }
     match stripped.split_once('/') {
-        Some((prefix, rest)) if !rest.is_empty() && snapshot.by_provider.contains_key(prefix) => {
+        Some((prefix, rest)) if !rest.is_empty() && snapshot.has_provider(prefix) => {
             rest
         }
         _ => stripped,
@@ -498,13 +563,104 @@ mod tests {
         assert!(descriptor.input_modalities.contains("image"));
     }
 
+    /// An index-backed (lazy) snapshot keeps `by_provider` empty: the namespace check must ask
+    /// the snapshot, or a gateway-namespaced id reaches the provider-exact step double-prefixed
+    /// and silently falls back to the 256k default.
     #[test]
-    fn a_private_namespace_is_not_guessed_away() {
-        // `workbuddy` is not a catalog provider: stripping it would invent a match.
+    fn a_lazy_index_snapshot_resolves_a_gateway_namespace() {
+        let snapshot = snapshot_from(
+            r#"{"opencode-go/gemini-4-argon": {"limit": {"context": 1048576}}}"#,
+            None,
+        );
+        let bytes = crate::model::catalog::index::CatalogIndex::build(&snapshot).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "agentscope-resolve-index-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let index = crate::model::catalog::index::CatalogIndex::open(&path).expect("index opens");
+        std::fs::remove_file(&path).ok();
+        let lazy = CatalogSnapshot::from_index(index);
+        let request = ResolveRequest {
+            provider_key: Some("Gateway"),
+            model_id: "opencode-go/gemini-4-argon",
+            base_url: Some("http://127.0.0.1:3425/v1"),
+            local_models: &[],
+        };
+        let result = resolve(&lazy, &request);
+        assert_eq!(result.kind, MatchKind::ExactProvider);
+        let descriptor = result.descriptor.expect("namespace prefix resolved");
+        assert_eq!(descriptor.key, "opencode-go/gemini-4-argon");
+        assert_eq!(descriptor.context_window, 1_048_576);
+    }
+
+    #[test]
+    fn an_unknown_namespace_falls_back_to_the_tail_id() {
+        // `workbuddy` is not a catalog provider: the full-id pass misses, then the tail id is
+        // tried before giving up with the 256k default.
         let snapshot = snapshot_from(r#"{"p/kimi-k3": {"limit": {"context": 1000}}}"#, None);
         let request = ResolveRequest {
             provider_key: Some("Gateway"),
             model_id: "workbuddy/kimi-k3",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        assert_eq!(result.kind, MatchKind::ExactBare);
+        assert_eq!(result.descriptor.expect("tail resolved").key, "p/kimi-k3");
+    }
+
+    #[test]
+    fn same_id_candidates_agree_on_the_majority_window() {
+        let snapshot = snapshot_from(
+            r#"{
+                "p/x-model": {"limit": {"context": 1000000, "output": 384000}},
+                "q/x-model": {"limit": {"context": 1000000, "output": 384000}},
+                "r/x-model": {"limit": {"context": 200000, "output": 32000}}
+            }"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("Gateway"),
+            model_id: "workbuddy/x-model",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        assert_eq!(result.kind, MatchKind::BareConsensus);
+        let descriptor = result.descriptor.expect("majority window");
+        assert_eq!(descriptor.context_window, 1_000_000);
+        assert_eq!(descriptor.max_output, 384_000);
+    }
+
+    #[test]
+    fn same_id_candidates_without_consensus_take_the_largest_window() {
+        let snapshot = snapshot_from(
+            r#"{
+                "p/x-model": {"limit": {"context": 1000000, "output": 64000}},
+                "q/x-model": {"limit": {"context": 200000, "output": 32000}}
+            }"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("Gateway"),
+            model_id: "workbuddy/x-model",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        assert_eq!(result.kind, MatchKind::BareConsensus);
+        let descriptor = result.descriptor.expect("largest window");
+        assert_eq!(descriptor.context_window, 1_000_000);
+        assert_eq!(descriptor.provider, "p");
+    }
+
+    #[test]
+    fn an_unknown_namespace_without_any_candidate_falls_back_to_default() {
+        let snapshot = snapshot_from(r#"{"p/other": {"limit": {"context": 1000}}}"#, None);
+        let request = ResolveRequest {
+            provider_key: Some("Gateway"),
+            model_id: "workbuddy/never-heard-of-it",
             base_url: None,
             local_models: &[],
         };
