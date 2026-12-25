@@ -378,3 +378,12 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 - **OSS-22（已完成）**：`base_store.rs` 抽 `list_data_keys(prefix, wanted, matches)` 有界流式列举（恢复 `LIST_OVERSCAN=2`，按剩余所需键数请求 `list_page`，收集到 offset+limit 个匹配项即停，越界 key 报 Backend 错误）+ `list_keys`；保留分页效率（修复重写后 `pagination` 测试失败）。
 - **差异**：无。
 - **验证**：`cargo test -p agentscope-extensions-oss --no-fail-fast -j 2` 全绿（`base_store` 19、`pagination` 16 passed）；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。
+## 2026-12-26 第七批迁移（batch7）
+
+- **范围**：Java `7078e2329..bec0b4977`，本模块涉及 `f197c8b46`（OSS/COS 命名空间隔离 opt-in V1 布局）。
+- **OSS-23（已完成）**：`crates/agentscope-extensions-oss/src/{base_store.rs,error.rs}`（`lib.rs` 导出 `KeyLayoutVersion`）——`base_store::KeyLayoutVersion{V0,V1}`（默认 V0）、`OssStoreBuilder::key_layout`、构造期专用前缀校验（新错误变体 `OssError::InvalidConfig("V1 requires a dedicated, non-overlapping keyPrefix")`）、`encode_v1`/`decode_v1`/`namespace_prefix_v1`、V1 `data_object_key`/`version_object_key`、V1 `list_keys_v1`/`list_object_keys`（`OssClient::list_page` 分页、满页即停、不 sort、前导 `/` 前缀返回空且不发请求；`search_strict` 保留 `OssResult` 错误传播）、V1 `search = get_many(list_keys)`、`supports_native_key_listing() = (key_layout == V1)`。
+- **测试**：`base_store::tests::v1_requires_dedicated_prefix`、`base_store::tests::v1_keeps_namespaces_and_v0_objects_separate`（测试内 `CountingOssClient` 计数 list_page/get：证明满页即停、前导 `/` 不发请求、list_keys 不读 value）。
+- **差异**：V1 `list_keys` 前导 `/` 前缀返回空且不发请求（严格对齐 Java），V0 保持 Rust 既有 `strip_leading_slashes` 归一；`supports_atomic_session_storage` 保持按 client 能力返回（`client.supports_conditional_writes()`），未照抄 Java 测试的 `assertFalse(supportsAtomicJournalStorage)`；`OssDistributedStore::oss_base_store` 固定 `{prefix}store/` 与 V1 校验冲突，本批不改（Java 亦未改）。
+- **不变项**：`normalizes_keys()` 仍 `true`；V1 不读、不迁 V0 对象；条件写原子性不变。
+- **验证**：本子智能体未运行 cargo（主线程统一验证）。
+- **审查修复（2026-12-26）**：`search_strict` V1 分支改 `get_strict(...)?` 传播读/解码错误；测试 `v1_search_strict_propagates_a_corrupt_item`（`base_store` 4→5 条）。

@@ -95,7 +95,7 @@ pub mod s3;
 pub mod snapshot;
 pub mod state_store;
 
-pub use base_store::{OssStore, OssStoreBuilder};
+pub use base_store::{KeyLayoutVersion, OssStore, OssStoreBuilder};
 pub use client::{
     etag_version_token, InMemoryOssClient, OssClient, OssListPage, OssObjectSummary,
     OssObjectVersion, PutCondition, PutOutcome,

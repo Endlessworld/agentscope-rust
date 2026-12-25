@@ -1,12 +1,35 @@
 //! Alibaba Cloud OSS backed [`BaseStore`], mirroring
 //! `io.agentscope.extensions.oss.OssBaseStore`.
 //!
-//! Object key layout (all under `{keyPrefix}{namespace[0]}/{namespace[1]}/.../`):
+//! The default V0 object key layout (all under
+//! `{keyPrefix}{namespace[0]}/{namespace[1]}/.../`):
 //!
 //! ```text
 //! {key}.json     — item data (JSON object)
 //! {key}.version  — version counter (decimal text)
 //! ```
+//!
+//! # V1 layout
+//!
+//! V0 flattens namespaces: namespace `["a"]` with key `b/k` and namespace
+//! `["a", "b"]` with key `k` address the same object. [`KeyLayoutVersion::V1`]
+//! (selected with [`OssStoreBuilder::key_layout`]) requires a dedicated,
+//! non-overlapping key prefix and encodes namespace components and keys
+//! separately:
+//!
+//! ```text
+//! {prefix}ns-{hex(ns0)}.{hex(ns1)}.../data/k{hex(key)}  — item data
+//! {prefix}ns-{hex(ns0)}.{hex(ns1)}.../vers/k{hex(key)}  — version counter
+//! ```
+//!
+//! V1 never falls back to V0: it does not read or migrate V0 objects. The
+//! hexadecimal UTF-8 encoding expands object names, which must still fit the
+//! provider's key length limit. Conditional writes are not atomic across writers
+//! in either layout. In V1, `list_keys` lists the exact namespace by encoded key
+//! prefix and stops once the requested page is full (no full listing, no sort),
+//! so it declares native key listing; a prefix starting with `/` matches the
+//! stored spelling literally and therefore lists nothing (V0 strips leading
+//! slashes from the prefix instead).
 //!
 //! Version semantics follow the harness definition
 //! (`agentscope_harness::filesystem::remote::store`): version starts at 1 and
@@ -58,12 +81,83 @@ const LIST_OVERSCAN: usize = 2;
 /// Upper bound of a single listing request (S3/OSS page limit).
 const MAX_KEYS_PER_LIST: usize = 1000;
 
+/// Marks the V1 namespace component prefix: `{keyPrefix}ns-{hex}.{hex}./`.
+const V1_NAMESPACE_MARKER: &str = "ns-";
+
+/// V1 data object prefix inside a namespace.
+const V1_DATA_PREFIX: &str = "data/k";
+
+/// V1 version object prefix inside a namespace.
+const V1_VERSION_PREFIX: &str = "vers/k";
+
+/// Physical object layout in the bucket (mirrors Java `KeyLayoutVersion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyLayoutVersion {
+    /// Default layout: namespace components and key are joined with `/`, which
+    /// flattens namespaces (`["a"] + "b/k"` and `["a", "b"] + "k"` share one object).
+    #[default]
+    V0,
+    /// Opt-in layout: namespace components and keys are hex-encoded separately
+    /// under a dedicated, non-overlapping prefix, so each namespace and key has
+    /// its own address.
+    V1,
+}
+
+/// Hex-encodes a V1 namespace component or key (lowercase, no separator).
+fn encode_v1(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Decodes a V1 hex segment, rejecting spellings that would not round-trip to the
+/// same address (uppercase hex, odd length, invalid UTF-8, leading `/`).
+fn decode_v1(encoded: &str) -> Option<String> {
+    if encoded.len() % 2 != 0
+        || !encoded
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        bytes.push((hi * 16 + lo) as u8);
+    }
+    let key = String::from_utf8(bytes).ok()?;
+    // Reject foreign objects whose spelling would not round-trip to the same address.
+    if key.starts_with('/') || encode_v1(&key) != encoded {
+        return None;
+    }
+    Some(key)
+}
+
+/// Builds `{prefix}ns-{hex}.{hex}./` for the V1 base-store namespace layout.
+///
+/// An empty namespace yields `{prefix}ns-/` and `[""]` yields `{prefix}ns-./`,
+/// which are distinct addresses.
+fn namespace_prefix_v1(key_prefix: &str, namespace: &[String]) -> String {
+    let mut sb = String::from(key_prefix);
+    sb.push_str(V1_NAMESPACE_MARKER);
+    for component in namespace {
+        sb.push_str(&encode_v1(component));
+        sb.push('.');
+    }
+    sb.push('/');
+    sb
+}
+
 /// OSS-backed namespace key-value store for the harness remote filesystem.
 #[derive(Debug, Clone)]
 pub struct OssStore {
     client: Arc<dyn OssClient>,
     bucket_name: String,
     key_prefix: String,
+    key_layout: KeyLayoutVersion,
 }
 
 // `BaseStore` is not `async_trait`; the trait is synchronous, so blocking OSS
@@ -136,6 +230,15 @@ impl BaseStore for OssStore {
         if limit == 0 {
             return Vec::new();
         }
+        if self.key_layout == KeyLayoutVersion::V1 {
+            return match self.list_keys_v1(namespace, prefix.unwrap_or(""), limit, offset) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to list keys");
+                    Vec::new()
+                }
+            };
+        }
         // Object keys strip leading slashes from the item key (see `strip_leading_slashes`
         // at the write sites), so the prefix must be stripped too or `/notes/` never
         // matches object `notes/…`.
@@ -167,6 +270,12 @@ impl BaseStore for OssStore {
             .skip(offset)
             .take(limit)
             .collect()
+    }
+
+    /// Only V1 lists an exact namespace by encoded key prefix; V0 lists by physical
+    /// `{namespace}{prefix}` spelling and stays `false`.
+    fn supports_native_key_listing(&self) -> bool {
+        self.key_layout == KeyLayoutVersion::V1
     }
 
     fn delete(&self, namespace: &[String], key: &str) {
@@ -384,6 +493,19 @@ impl OssStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        if self.key_layout == KeyLayoutVersion::V1 {
+            let keys = self.list_keys_v1(namespace, "", limit, offset)?;
+            // Read each listed key through the strict path so a corrupt or
+            // unreadable item surfaces as an error (the `get_many` default would
+            // swallow it through the infallible `get`, unlike the V0 path below).
+            let mut items = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(item) = self.get_strict(namespace, &key)? {
+                    items.push(item);
+                }
+            }
+            return Ok(items);
+        }
         let prefix = self.namespace_prefix(namespace);
         let data_keys = self.list_data_keys(&prefix, offset.saturating_add(limit), |_| true)?;
 
@@ -429,7 +551,78 @@ impl OssStore {
 
     // ---- internal helpers ----
 
+    /// V1 key listing: exact namespace, encoded key prefix, paging that stops once
+    /// the requested page is full (no full listing, no sort).
+    fn list_keys_v1(
+        &self,
+        namespace: &[String],
+        prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> OssResult<Vec<String>> {
+        // Point operations strip leading slashes, but listing matches stored spelling.
+        if prefix.starts_with('/') {
+            return Ok(Vec::new());
+        }
+        let data_prefix = format!("{}{}", self.namespace_prefix(namespace), V1_DATA_PREFIX);
+        let object_prefix = format!("{data_prefix}{}", encode_v1(prefix));
+        self.list_object_keys(&object_prefix, &data_prefix, offset, limit)
+    }
+
+    /// Walks `object_prefix` page by page, decoding keys under `data_prefix`, and
+    /// stops as soon as `limit` keys are collected (Java `listObjectKeys`).
+    ///
+    /// `skip` counts only selected keys; foreign objects that do not decode are
+    /// skipped without counting. Encoded names are ASCII, so the provider's stable
+    /// order is the decoded byte order; no full listing and no sort.
+    fn list_object_keys(
+        &self,
+        object_prefix: &str,
+        data_prefix: &str,
+        skip: usize,
+        limit: usize,
+    ) -> OssResult<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut skip = skip;
+        let mut token: Option<String> = None;
+        loop {
+            let page = self
+                .client
+                .list_page(object_prefix, MAX_KEYS_PER_LIST, token.as_deref())?;
+            let next_token = if page.truncated {
+                page.next_token
+            } else {
+                None
+            };
+            for object in page.objects {
+                let Some(selected) = object
+                    .key
+                    .strip_prefix(object_prefix)
+                    .and_then(|_| object.key.get(data_prefix.len()..))
+                    .and_then(decode_v1)
+                else {
+                    continue;
+                };
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                keys.push(selected);
+                if keys.len() == limit {
+                    return Ok(keys);
+                }
+            }
+            match next_token {
+                Some(next) if !next.is_empty() => token = Some(next),
+                _ => return Ok(keys),
+            }
+        }
+    }
+
     fn namespace_prefix(&self, namespace: &[String]) -> String {
+        if self.key_layout == KeyLayoutVersion::V1 {
+            return namespace_prefix_v1(&self.key_prefix, namespace);
+        }
         let mut sb = String::from(&self.key_prefix);
         for component in namespace {
             sb.push_str(component);
@@ -439,21 +632,39 @@ impl OssStore {
     }
 
     fn data_object_key(&self, namespace: &[String], key: &str) -> String {
-        format!(
-            "{}{}{}",
-            self.namespace_prefix(namespace),
-            strip_leading_slashes(key),
-            JSON_SUFFIX
-        )
+        let normalized = strip_leading_slashes(key);
+        match self.key_layout {
+            KeyLayoutVersion::V0 => format!(
+                "{}{}{}",
+                self.namespace_prefix(namespace),
+                normalized,
+                JSON_SUFFIX
+            ),
+            KeyLayoutVersion::V1 => format!(
+                "{}{}{}",
+                self.namespace_prefix(namespace),
+                V1_DATA_PREFIX,
+                encode_v1(&normalized)
+            ),
+        }
     }
 
     fn version_object_key(&self, namespace: &[String], key: &str) -> String {
-        format!(
-            "{}{}{}",
-            self.namespace_prefix(namespace),
-            strip_leading_slashes(key),
-            VERSION_SUFFIX
-        )
+        let normalized = strip_leading_slashes(key);
+        match self.key_layout {
+            KeyLayoutVersion::V0 => format!(
+                "{}{}{}",
+                self.namespace_prefix(namespace),
+                normalized,
+                VERSION_SUFFIX
+            ),
+            KeyLayoutVersion::V1 => format!(
+                "{}{}{}",
+                self.namespace_prefix(namespace),
+                V1_VERSION_PREFIX,
+                encode_v1(&normalized)
+            ),
+        }
     }
 
     /// Reads the `.version` sidecar, treating a malformed value as a backend inconsistency
@@ -496,6 +707,7 @@ pub struct OssStoreBuilder {
     client: Option<Arc<dyn OssClient>>,
     bucket_name: Option<String>,
     key_prefix: Option<String>,
+    key_layout: KeyLayoutVersion,
 }
 
 impl OssStoreBuilder {
@@ -517,6 +729,12 @@ impl OssStoreBuilder {
         self
     }
 
+    /// Selects the layout. V1 requires a dedicated prefix not used by any V0 store.
+    pub fn key_layout(mut self, key_layout: KeyLayoutVersion) -> Self {
+        self.key_layout = key_layout;
+        self
+    }
+
     /// Builds the store, validating required fields.
     pub fn build(self) -> OssResult<OssStore> {
         let client = self.client.ok_or(OssError::MissingClient)?;
@@ -525,10 +743,19 @@ impl OssStoreBuilder {
             return Err(OssError::BlankBucket);
         }
         let key_prefix = normalize_prefix(self.key_prefix.as_deref(), DEFAULT_KEY_PREFIX);
+        if self.key_layout == KeyLayoutVersion::V1
+            && (key_prefix.starts_with(DEFAULT_KEY_PREFIX)
+                || DEFAULT_KEY_PREFIX.starts_with(key_prefix.as_str()))
+        {
+            return Err(OssError::InvalidConfig(
+                "V1 requires a dedicated, non-overlapping keyPrefix".to_string(),
+            ));
+        }
         Ok(OssStore {
             client,
             bucket_name,
             key_prefix,
+            key_layout: self.key_layout,
         })
     }
 }
@@ -536,7 +763,75 @@ impl OssStoreBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::InMemoryOssClient;
+    use crate::client::{InMemoryOssClient, OssListPage, OssObjectVersion};
+
+    fn value(content: &str) -> StoreValue {
+        let mut m = StoreValue::new();
+        m.insert("content".to_string(), serde_json::json!(content));
+        m
+    }
+
+    fn content(item: &StoreItem) -> &str {
+        item.value
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    }
+
+    /// Counts listing and read calls so a test can prove a listing is keys-only and
+    /// that a leading-slash prefix issues no request at all.
+    #[derive(Debug)]
+    struct CountingOssClient {
+        inner: InMemoryOssClient,
+        lists: std::sync::atomic::AtomicUsize,
+        gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OssClient for CountingOssClient {
+        fn put(&self, object_key: &str, content: &[u8]) -> OssResult<()> {
+            self.inner.put(object_key, content)
+        }
+
+        fn get(&self, object_key: &str) -> OssResult<Option<Vec<u8>>> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(object_key)
+        }
+
+        fn exists(&self, object_key: &str) -> OssResult<bool> {
+            self.inner.exists(object_key)
+        }
+
+        fn delete(&self, object_key: &str) -> OssResult<()> {
+            self.inner.delete(object_key)
+        }
+
+        fn list_page(
+            &self,
+            prefix: &str,
+            max_keys: usize,
+            continuation_token: Option<&str>,
+        ) -> OssResult<OssListPage> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list_page(prefix, max_keys, continuation_token)
+        }
+
+        fn supports_conditional_writes(&self) -> bool {
+            self.inner.supports_conditional_writes()
+        }
+
+        fn get_with_etag(&self, object_key: &str) -> OssResult<Option<OssObjectVersion>> {
+            self.inner.get_with_etag(object_key)
+        }
+
+        fn put_conditional(
+            &self,
+            object_key: &str,
+            content: &[u8],
+            condition: &PutCondition,
+        ) -> OssResult<PutOutcome> {
+            self.inner.put_conditional(object_key, content, condition)
+        }
+    }
 
     #[test]
     fn normalizes_leading_slashes_in_keys() {
@@ -570,5 +865,181 @@ mod tests {
         );
         assert_eq!(s.list_keys(&ns, Some("/other"), 10, 0), vec!["other.md"]);
         assert!(s.list_keys(&ns, Some("/absent/"), 10, 0).is_empty());
+    }
+
+    /// V1 `search_strict` propagates a corrupt stored item instead of silently
+    /// dropping it through the infallible `BaseStore::get`.
+    #[test]
+    fn v1_search_strict_propagates_a_corrupt_item() {
+        let client = Arc::new(InMemoryOssClient::new());
+        let store = OssStore::builder()
+            .client(client.clone())
+            .bucket_name("test-bucket")
+            .key_prefix("test/store-v1/")
+            .key_layout(KeyLayoutVersion::V1)
+            .build()
+            .unwrap();
+        let ns = vec!["sessions".to_string()];
+        store.put(&ns, "broken", value("ok"));
+        assert!(store.search_strict(&ns, 10, 0).is_ok());
+
+        let data_key = format!(
+            "{}{}{}",
+            namespace_prefix_v1("test/store-v1/", &ns),
+            V1_DATA_PREFIX,
+            encode_v1("broken")
+        );
+        client.put(&data_key, b"not json").unwrap();
+
+        assert!(
+            store.search_strict(&ns, 10, 0).is_err(),
+            "V1 search_strict must report a corrupt item like the V0 path"
+        );
+        assert!(store.search(&ns, 10, 0).is_empty());
+    }
+
+    /// V1 requires a prefix that does not overlap the default base-store prefix.
+    #[test]
+    fn v1_requires_dedicated_prefix() {
+        let client = || -> Arc<dyn OssClient> { Arc::new(InMemoryOssClient::new()) };
+        for prefix in [None, Some("agentscope/store/"), Some("agentscope/")] {
+            let mut builder = OssStore::builder()
+                .client(client())
+                .bucket_name("test-bucket")
+                .key_layout(KeyLayoutVersion::V1);
+            if let Some(prefix) = prefix {
+                builder = builder.key_prefix(prefix);
+            }
+            let err = builder.build().unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    OssError::InvalidConfig(message)
+                        if message.contains("V1 requires a dedicated, non-overlapping keyPrefix")
+                ),
+                "prefix {prefix:?} should be rejected, got {err}"
+            );
+        }
+        assert!(OssStore::builder()
+            .client(client())
+            .bucket_name("test-bucket")
+            .key_prefix("test/store-v1/")
+            .key_layout(KeyLayoutVersion::V1)
+            .build()
+            .is_ok());
+    }
+
+    /// V1 encodes namespace components and keys separately under a dedicated prefix,
+    /// so it neither reads nor collides with V0 objects.
+    #[test]
+    fn v1_keeps_namespaces_and_v0_objects_separate() {
+        let backend = Arc::new(CountingOssClient {
+            inner: InMemoryOssClient::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let legacy_client: Arc<dyn OssClient> = backend.clone();
+        let exact_client: Arc<dyn OssClient> = backend.clone();
+        let store = OssStore::builder()
+            .client(legacy_client)
+            .bucket_name("test-bucket")
+            .build()
+            .unwrap();
+        let exact = OssStore::builder()
+            .client(exact_client)
+            .bucket_name("test-bucket")
+            .key_prefix("test/store-v1/")
+            .key_layout(KeyLayoutVersion::V1)
+            .build()
+            .unwrap();
+
+        let parent = vec!["a".to_string()];
+        let child = vec!["a".to_string(), "b".to_string()];
+        let slash_component = vec!["a/b".to_string()];
+        store.put(&child, "/k", value("legacy"));
+        assert_eq!(content(&store.get(&parent, "b/k").unwrap()), "legacy");
+        assert!(exact.get(&child, "k").is_none());
+        assert!(!store.supports_native_key_listing());
+        assert!(exact.supports_native_key_listing());
+
+        exact.put(&parent, "//b/k", value("parent"));
+        exact.put(&parent, "b/k-extra", value("extra"));
+        exact.put(&child, "k", value("child"));
+        exact.put(&slash_component, "k", value("slash"));
+        assert_eq!(
+            backend
+                .inner
+                .list_all("test/store-v1/ns-61./data/k622f")
+                .unwrap(),
+            vec![
+                "test/store-v1/ns-61./data/k622f6b".to_string(),
+                "test/store-v1/ns-61./data/k622f6b2d6578747261".to_string(),
+            ]
+        );
+
+        let lists_before = backend.lists.load(std::sync::atomic::Ordering::SeqCst);
+        let gets_before = backend.gets.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            exact.list_keys(&parent, Some("b/"), 1, 1),
+            vec!["b/k-extra"]
+        );
+        assert_eq!(
+            exact.list_keys(&parent, None, 10, 0),
+            vec!["b/k", "b/k-extra"]
+        );
+        assert_eq!(
+            backend.lists.load(std::sync::atomic::Ordering::SeqCst),
+            lists_before + 2,
+            "each V1 list_keys call walks one page"
+        );
+        assert_eq!(
+            backend.gets.load(std::sync::atomic::Ordering::SeqCst),
+            gets_before,
+            "list_keys must not read item values"
+        );
+
+        assert_eq!(content(&exact.get(&parent, "b/k").unwrap()), "parent");
+        assert_eq!(content(&exact.search(&child, 10, 0)[0]), "child");
+        assert_eq!(content(&exact.get(&slash_component, "k").unwrap()), "slash");
+        assert!(exact.put_if_version(&parent, "/b/k", value("updated"), 1));
+        exact.delete(&child, "/k");
+        assert!(exact.get(&child, "k").is_none());
+        assert_eq!(exact.get(&parent, "b/k").unwrap().version, 2);
+        assert_eq!(content(&store.get(&child, "/k").unwrap()), "legacy");
+
+        // A full page stops the listing; the provider order is not re-sorted.
+        let lists_before = backend.lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(exact.list_keys(&parent, Some("b/"), 1, 0), vec!["b/k"]);
+        assert_eq!(
+            backend.lists.load(std::sync::atomic::Ordering::SeqCst),
+            lists_before + 1,
+            "V1 listing stops once the requested page is full"
+        );
+
+        // Listing matches the stored spelling, so a leading-slash prefix lists nothing
+        // and issues no listing request.
+        let lists_before = backend.lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(exact.list_keys(&parent, Some("/"), 10, 0).is_empty());
+        assert!(exact.list_keys(&parent, Some("/b/"), 10, 0).is_empty());
+        assert_eq!(
+            backend.lists.load(std::sync::atomic::Ordering::SeqCst),
+            lists_before
+        );
+
+        // The empty namespace and the empty component are distinct addresses.
+        let unicode_key = "\u{8d44}\u{6599}/\u{1f9ea}.json";
+        let unicode_prefix = "\u{8d44}\u{6599}/";
+        let empty_component = vec![String::new()];
+        exact.put(&[], unicode_key, value("root"));
+        exact.put(&empty_component, unicode_key, value("empty component"));
+        assert_eq!(
+            exact.list_keys(&[], Some(unicode_prefix), 1, 0),
+            vec![unicode_key]
+        );
+        assert_eq!(content(&exact.get(&[], unicode_key).unwrap()), "root");
+        assert_eq!(
+            content(&exact.get(&empty_component, unicode_key).unwrap()),
+            "empty component"
+        );
     }
 }

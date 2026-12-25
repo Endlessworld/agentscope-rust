@@ -191,3 +191,13 @@ ust_mcp_sdk::error::SdkResult 未使用导入、ExposedSession dead_code、gent
 |---|---|---|---|---|
 | OSS-21 | `bd308edb1`（B3） | 已完成 | `crates/agentscope-extensions-oss/src/base_store.rs`：`normalizes_keys()` 返回 `true` | `normalizes_leading_slashes_in_keys`、集成测试 `base_store_reports_key_normalization_without_native_key_listing` |
 | OSS-22 | `9f5898b5c` | 已完成 | `base_store.rs` 抽 `list_data_keys(prefix, wanted, matches)` 有界流式列举（恢复 `LIST_OVERSCAN=2`，按剩余所需键数请求 `list_page`，收集到 offset+limit 个匹配项即停，越界 key 报 Backend 错误）+ `list_keys`；保留分页效率（修复重写后 `pagination` 测试失败） | `cargo test -p agentscope-extensions-oss --no-fail-fast -j 2` 全绿（`base_store` 19、`pagination` 16 passed） |
+
+### 2026-12-26 第七批迁移（batch7，Java `7078e2329..bec0b4977`）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| OSS-23 | `f197c8b46` | 已完成 | `crates/agentscope-extensions-oss/src/{base_store.rs,error.rs}`（`lib.rs` 导出 `KeyLayoutVersion`）：与 COS 同构的 V1 布局——`base_store::KeyLayoutVersion{V0,V1}`（默认 V0）+ `OssStoreBuilder::key_layout` + 构造期专用前缀校验（新错误变体 `OssError::InvalidConfig`，消息 `V1 requires a dedicated, non-overlapping keyPrefix`）+ `encode_v1`/`decode_v1`/`namespace_prefix_v1` + V1 `data_object_key`/`version_object_key` + V1 `list_keys_v1`/`list_object_keys`（`OssClient::list_page` 分页、满页即停、不 sort、前导 `/` 前缀返回空且不发请求；`search_strict` 保留 `OssResult` 错误传播）+ V1 `search = get_many(list_keys)` + `supports_native_key_listing() = (key_layout == V1)` | `base_store::tests::v1_requires_dedicated_prefix`、`base_store::tests::v1_keeps_namespaces_and_v0_objects_separate` |
+
+- **差异（与 Java）**：① V1 `list_keys` 前导 `/` 前缀返回空且不发请求（严格对齐 Java 断言），V0 保持 Rust 既有 `strip_leading_slashes` 归一；② `supports_atomic_session_storage` 保持按 client 能力返回（`client.supports_conditional_writes()`），未照抄 Java 测试的 `assertFalse(supportsAtomicJournalStorage)`；③ `OssDistributedStore::oss_base_store` 固定 `{prefix}store/` 与 V1 校验冲突，本批不改（Java 亦未改）。
+- **不变项**：`normalizes_keys()` 仍 `true`；V1 不读、不迁 V0 对象；条件写原子性不变。
+- **审查修复（2026-12-26）**：`search_strict` V1 分支改为逐 key `get_strict(...)?`（原 `get_many` 默认走 infallible `get` 会静默跳过坏项，与 V0 路径及模块文档「malformed item JSON 报 OssError」不符）；新增测试 `v1_search_strict_propagates_a_corrupt_item`。

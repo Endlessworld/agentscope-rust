@@ -21,6 +21,11 @@ pub enum OssError {
     #[error("{0} must not be blank")]
     BlankIdentifier(&'static str),
 
+    /// A configuration value was invalid (e.g. a V1 key layout without a dedicated,
+    /// non-overlapping key prefix).
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+
     /// A snapshot id contained unsafe characters.
     #[error("snapshot id contains unsafe characters: {0}")]
     UnsafeSnapshotId(String),
