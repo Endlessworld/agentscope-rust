@@ -102,6 +102,50 @@ pub const STRUCTURED_OUTPUT_TOOL_NAME: &str = "generate_response";
 /// `soForceToolChoiceCount`).
 pub const MAX_STRUCTURED_OUTPUT_FORCE_RETRIES: u32 = 3;
 
+/// Runtime-context key carrying the per-call incomplete-task continuation suppression latch.
+///
+/// The latch is installed for every call when the bounded incomplete-task continuation guard
+/// is enabled (see [`ReActAgentBuilder::max_incomplete_task_continuations`]) and removed
+/// otherwise, so a derived or child context never inherits a parent's suppression.
+pub const CONTINUATION_SUPPRESSION_CONTEXT_KEY: &str =
+    "agentscope.incomplete_task_continuation_suppression";
+
+/// Metadata key marking a provider safety refusal response (`openai.refusal`).
+const METADATA_OPENAI_REFUSAL: &str = "openai.refusal";
+
+/// Monotonic suppression latch for the bounded incomplete-task continuation guard.
+///
+/// Mirrors Java `ReActAgent.ContinuationSuppression`: once set through
+/// [`suppress_incomplete_task_continuation`], the guard stays off for the rest of the call.
+/// The latch lives in the call's [`crate::agent::RuntimeContext`] extensions, so every
+/// derived context shares the same flag.
+#[derive(Default)]
+struct ContinuationSuppression(AtomicBool);
+
+impl ContinuationSuppression {
+    fn suppress(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Suppresses the bounded incomplete-task continuation guard for the current call.
+///
+/// Mirrors Java `ReActAgent.suppressIncompleteTaskContinuation(RuntimeContext)`: once called
+/// (from `on_agent` / `on_reasoning` / `on_model_call` / `on_acting`), the guard stays off
+/// until the call ends. The latch is per call and installed only while the guard is enabled,
+/// so calling this outside such a call is a no-op.
+pub fn suppress_incomplete_task_continuation(ctx: &crate::agent::RuntimeContext) {
+    if let Some(suppression) =
+        ctx.extension::<ContinuationSuppression>(CONTINUATION_SUPPRESSION_CONTEXT_KEY)
+    {
+        suppression.suppress();
+    }
+}
+
 /// Immutable core of a [`ReActAgent`], shared across clones and calls.
 struct AgentCore {
     /// The model bound to this agent. Guarded by a mutex so a session can swap
@@ -129,6 +173,9 @@ struct AgentCore {
     toolkit: Toolkit,
     sys_prompt: String,
     max_iters: i32,
+    /// Maximum bounded incomplete-task continuation nudges per call (default `0` = off).
+    /// Mirrors Java `ReActAgent.maxIncompleteTaskContinuations`.
+    max_incomplete_task_continuations: i32,
     /// Whether a permission rejection of any tool call ends the turn instead of being fed
     /// back to the model. Mirrors Java `ReactConfig.stopOnReject` (default `false`).
     stop_on_reject: bool,
@@ -501,6 +548,20 @@ impl ReActAgent {
     /// Returns the maximum number of reasoning→acting iterations per call.
     pub fn max_iters(&self) -> i32 {
         self.core.max_iters
+    }
+
+    /// Maximum bounded incomplete-task continuation nudges per call (default `0` = off).
+    /// Mirrors Java `ReActAgent.getMaxIncompleteTaskContinuations()`.
+    pub fn max_incomplete_task_continuations(&self) -> i32 {
+        self.core.max_incomplete_task_continuations
+    }
+
+    /// Suppresses the bounded incomplete-task continuation guard for the current call.
+    ///
+    /// Mirrors Java `ReActAgent.suppressIncompleteTaskContinuation(RuntimeContext)`; see
+    /// [`suppress_incomplete_task_continuation`].
+    pub fn suppress_incomplete_task_continuation(ctx: &crate::agent::RuntimeContext) {
+        suppress_incomplete_task_continuation(ctx);
     }
 
     /// Whether a permission rejection of any tool call ends the turn (mirrors Java
@@ -1168,6 +1229,18 @@ impl ReActAgent {
         // in so callers can render incrementally (边生成边打印).
         let (delta_tx, delta_rx) = futures::channel::mpsc::unbounded::<Result<AgentEvent>>();
         ctx.delta_tx = Some(delta_tx);
+        // The incomplete-task continuation latch is per call: install a fresh one when the
+        // guard is enabled and drop any inherited latch when it is not (Java's `effective`
+        // call copy), so a derived or child context never carries a parent's suppression.
+        if is_incomplete_task_continuation_enabled(&self.core) {
+            ctx.extensions.insert_arc(
+                CONTINUATION_SUPPRESSION_CONTEXT_KEY,
+                Arc::new(ContinuationSuppression::default()),
+            );
+        } else {
+            ctx.extensions
+                .remove::<ContinuationSuppression>(CONTINUATION_SUPPRESSION_CONTEXT_KEY);
+        }
         let core = Arc::clone(&self.core);
         let ctx_core = ctx.clone();
         let slot_core = Arc::clone(&slot);
@@ -1880,6 +1953,7 @@ pub struct ReActAgentBuilder {
     toolkit: Option<Toolkit>,
     sys_prompt: String,
     max_iters: i32,
+    max_incomplete_task_continuations: i32,
     stop_on_reject: bool,
     task_requirements_enabled: bool,
     middleware_chain: Option<MiddlewareChain>,
@@ -1912,6 +1986,7 @@ impl Default for ReActAgentBuilder {
             toolkit: None,
             sys_prompt: String::new(),
             max_iters: 0,
+            max_incomplete_task_continuations: 0,
             stop_on_reject: false,
             task_requirements_enabled: false,
             middleware_chain: None,
@@ -2035,6 +2110,24 @@ impl ReActAgentBuilder {
     /// Sets the maximum reasoning→acting iterations (default 10).
     pub fn max_iters(mut self, max_iters: i32) -> Self {
         self.max_iters = max_iters;
+        self
+    }
+
+    /// Sets the maximum number of bounded incomplete-task continuation nudges per call
+    /// (default `0` = disabled). Mirrors Java
+    /// `ReActAgent.Builder.maxIncompleteTaskContinuations(int)`.
+    ///
+    /// When positive and the task list is tracked (`todo_write` is registered), a plain-text
+    /// stop that leaves `pending` work behind while the call already executed a tool is
+    /// answered with a tail reminder and the loop re-enters reasoning (bounded by this total
+    /// and a fixed consecutive cap of 1). A negative value is rejected with a panic, matching
+    /// Java's `IllegalArgumentException`.
+    pub fn max_incomplete_task_continuations(mut self, max: i32) -> Self {
+        assert!(
+            max >= 0,
+            "maxIncompleteTaskContinuations must be >= 0, got: {max}"
+        );
+        self.max_incomplete_task_continuations = max;
         self
     }
     /// Ends the turn when a tool call is rejected by the permission engine, instead of
@@ -2208,6 +2301,7 @@ impl ReActAgentBuilder {
             toolkit,
             sys_prompt: self.sys_prompt,
             max_iters,
+            max_incomplete_task_continuations: self.max_incomplete_task_continuations,
             stop_on_reject: self.stop_on_reject,
             task_requirements_enabled: self.task_requirements_enabled,
             state: Arc::new(Mutex::new(initial_state)),
@@ -2591,6 +2685,15 @@ async fn execute_iteration(
     // Whether certified delivery is on for this call (some middleware participates at
     // `OnFinalAnswer`); it does not change during the call, so read it once.
     let gate_active = gate.active();
+    // Bounded incomplete-task continuation guard (Java `CallExecution` counters): how many
+    // reminders this call emitted, how many in a row without a real tool execution (the
+    // consecutive cap is fixed at 1), whether any tool actually ran in this call, and
+    // whether the last round allowed tools (written by the reasoning phase from the request
+    // the middleware chain finally produced).
+    let mut incomplete_task_continuations: u32 = 0;
+    let mut consecutive_incomplete_task_continuations: u32 = 0;
+    let mut acted_in_call = false;
+    let tools_allowed_in_round = Arc::new(AtomicBool::new(false));
     loop {
         // A resumed invocation enters in the acting phase (Java `resumeAgent`): the last
         // assistant message already carries the calls the previous turn never ran, and the
@@ -2611,6 +2714,7 @@ async fn execute_iteration(
                 system_msg,
                 retry_ignores_max_iters,
                 gate_active,
+                &tools_allowed_in_round,
             )
             .await
             {
@@ -2660,6 +2764,55 @@ async fn execute_iteration(
                     iter += 1;
                     outcome
                 } else {
+                    // Bounded incomplete-task continuation guard (Java
+                    // `incompleteTaskContinuationTarget`): the model stopped with plain text
+                    // while tracked work is still unfinished. The reply is already in the
+                    // context; append a tail reminder and reason again instead of accepting
+                    // it as the final answer.
+                    let summary = incomplete_task_summary(state);
+                    let can_continue = is_incomplete_task_continuation_enabled(core)
+                        && ctx.response_format.is_none()
+                        && !is_interrupted(core, ctx)
+                        && tools_allowed_in_round.load(Ordering::SeqCst)
+                        && !continuation_suppressed(ctx)
+                        && acted_in_call
+                        && iter + 1 < core.max_iters
+                        && consecutive_incomplete_task_continuations < 1
+                        && incomplete_task_continuations
+                            < core.max_incomplete_task_continuations as u32
+                        && !is_refusal(&msg)
+                        && summary.has_unfinished_work();
+                    if can_continue {
+                        let nudge = incomplete_task_continuations + 1;
+                        let model_name = effective_model(core, ctx)
+                            .map(|model| model.model_name().to_string())
+                            .unwrap_or_default();
+                        tracing::warn!(
+                            model = %model_name,
+                            iter,
+                            nudge,
+                            max = core.max_incomplete_task_continuations,
+                            in_progress = summary.in_progress,
+                            pending = summary.pending,
+                            "incomplete task continuation reminder"
+                        );
+                        // Append-only at the tail: the already-sent prefix stays
+                        // byte-identical (project KV cache invariant).
+                        state.context = Arc::new(crate::middleware::append_state_reminder(
+                            state.context().to_vec(),
+                            "incomplete_task_continuation",
+                            incomplete_task_continuation_reminder(
+                                &summary,
+                                nudge,
+                                core.max_incomplete_task_continuations,
+                            ),
+                        ));
+                        publish_context(core, state);
+                        incomplete_task_continuations = nudge;
+                        consecutive_incomplete_task_continuations += 1;
+                        iter += 1;
+                        continue;
+                    }
                     match settle_final_answer(
                         core,
                         ctx,
@@ -2708,6 +2861,13 @@ async fn execute_iteration(
                 }
             }
         };
+        // A real tool execution happened in this call: the continuation guard may now nudge,
+        // and the consecutive cap resets (Java `actedInCall`). A denied call or a
+        // not-found / permission-denied failure does not count, so it never resets the cap.
+        if outcome.results.iter().any(is_executed_tool_result) {
+            acted_in_call = true;
+            consecutive_incomplete_task_continuations = 0;
+        }
         if let Some(stopped) = outcome.stopped {
             // The stop message is the turn's result; the acting phase already persisted the
             // results that ran before the stop, so the context stays well formed.
@@ -3157,7 +3317,12 @@ async fn reasoning_phase(
     system_msg: Option<&Msg>,
     ignore_max_iters: bool,
     gate_active: bool,
+    tools_allowed_in_round: &Arc<AtomicBool>,
 ) -> Result<Msg> {
+    // Each round re-derives whether tools are allowed from the request the middleware chain
+    // finally produces (Java `toolsAllowedInRound`); a round that never reaches the model
+    // leaves it false.
+    tools_allowed_in_round.store(false, Ordering::SeqCst);
     // `ExecutionBoundary::Reasoning`: a host applies persistent input here, before this
     // iteration publishes the state and builds its model request.
     host_boundary(ctx, state, crate::agent::ExecutionBoundary::Reasoning).await?;
@@ -3273,7 +3438,15 @@ async fn reasoning_phase(
     // `ExecutionBoundary::Model`: the request is already built, so a hook that rewrites the
     // state here reaches the *next* iteration's request, exactly like Java's `MODEL` boundary.
     host_boundary(ctx, state, crate::agent::ExecutionBoundary::Model).await?;
-    let reasoning = run_reasoning(core, &call_ctx, input, Arc::clone(&model), gate_active).await;
+    let reasoning = run_reasoning(
+        core,
+        &call_ctx,
+        input,
+        Arc::clone(&model),
+        gate_active,
+        Arc::clone(tools_allowed_in_round),
+    )
+    .await;
     crate::diag::mark("step:reasoning_done");
     let final_msg = match reasoning {
         Ok(msg) => msg,
@@ -3531,6 +3704,7 @@ async fn run_reasoning(
     input: ReasoningInput,
     model: Arc<dyn Model>,
     suppress_live_answer: bool,
+    tools_allowed_in_round: Arc<AtomicBool>,
 ) -> Result<Msg> {
     let slot: Arc<Mutex<Option<Result<Msg>>>> = Arc::new(Mutex::new(None));
     let chain = Arc::clone(&core.middleware_chain);
@@ -3541,6 +3715,7 @@ async fn run_reasoning(
         let core = Arc::clone(core);
         let delta_tx = delta_tx.clone();
         let suppress_live_answer = suppress_live_answer;
+        let tools_allowed_in_round = Arc::clone(&tools_allowed_in_round);
         // The call context is cloned in: the model call runs on a `'static` future, so it
         // cannot borrow the caller's context.
         let ctx = ctx.clone();
@@ -3548,8 +3723,20 @@ async fn run_reasoning(
             let slot = Arc::clone(&slot);
             let core = Arc::clone(&core);
             let delta_tx = delta_tx.clone();
+            let tools_allowed_in_round = Arc::clone(&tools_allowed_in_round);
             let fut = async move {
                 crate::diag::mark("reasoning:provider");
+                // The round's final request decides whether tools were allowed (Java
+                // `toolsAllowedInRound`): the reasoning and model-call middlewares may have
+                // removed the tools or forced `ToolChoice::None` on the way down the chain.
+                tools_allowed_in_round.store(
+                    !mc_input.tools.is_empty()
+                        && !matches!(
+                            mc_input.options.tool_choice,
+                            Some(crate::model::ToolChoice::None)
+                        ),
+                    Ordering::SeqCst,
+                );
                 // A pending final-answer retry transcript is request-only and appended here,
                 // at the innermost model call, so no middleware sees it and the already-sent
                 // prefix stays byte-identical (Java `appendPendingRetry`).
@@ -5853,6 +6040,128 @@ fn check_interrupted(
         return Err(Error::Interrupted("agent execution interrupted".into()));
     }
     Ok(())
+}
+
+/// Whether the bounded incomplete-task continuation guard is enabled on this agent
+/// (mirrors Java `ReActAgent.isIncompleteTaskContinuationEnabled`).
+///
+/// Enabled when a positive bound is configured and the task list is tracked (`todo_write`
+/// is registered, either by the builder's `todo_tool` or by the caller's toolkit).
+fn is_incomplete_task_continuation_enabled(core: &AgentCore) -> bool {
+    core.max_incomplete_task_continuations > 0 && core.toolkit.get_tool("todo_write").is_some()
+}
+
+/// Whether `ctx` carries a continuation suppression latch that has been set for this call.
+fn continuation_suppressed(ctx: &crate::agent::RuntimeContext) -> bool {
+    ctx.extension::<ContinuationSuppression>(CONTINUATION_SUPPRESSION_CONTEXT_KEY)
+        .is_some_and(|suppression| suppression.is_suppressed())
+}
+
+/// Whether the current run is interrupted or cancelled.
+///
+/// The read-only counterpart of [`check_interrupted`]: the continuation guard only asks
+/// whether a nudge is still allowed, so it must not turn the check into an `Err` nor mark
+/// the run cancelled as a side effect.
+fn is_interrupted(core: &Arc<AgentCore>, ctx: &crate::agent::RuntimeContext) -> bool {
+    if let Some(signal) = ctx.extension::<CancelSignal>(CANCEL_SIGNAL_CONTEXT_KEY) {
+        if signal.is_cancelled() {
+            return true;
+        }
+    }
+    let run = ctx.extension::<RunControl>(RUN_CONTROL_CONTEXT_KEY);
+    match run {
+        Some(run) => run.interruption().is_interrupted(),
+        None => match core.active_run.lock().unwrap().as_ref() {
+            Some(run) => run.interruption().is_interrupted(),
+            None => core.interrupt.is_interrupted(),
+        },
+    }
+}
+
+/// Whether the reply is a provider safety refusal (`openai.refusal` metadata).
+fn is_refusal(msg: &Msg) -> bool {
+    msg.metadata
+        .get(METADATA_OPENAI_REFUSAL)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// Whether a tool result is a real execution (Java `isExecutedToolResult`): anything that
+/// actually ran except a denial or a not-found / permission-denied failure. A denied call or
+/// an unavailable tool never resets the consecutive continuation cap.
+fn is_executed_tool_result(result: &ToolResultBlock) -> bool {
+    if result.state == ToolResultState::Denied {
+        return false;
+    }
+    !matches!(
+        result
+            .metadata
+            .get(ToolResultBlock::METADATA_ERROR_KIND)
+            .and_then(serde_json::Value::as_str)
+            .and_then(ToolErrorKind::from_value),
+        Some(ToolErrorKind::NotFound | ToolErrorKind::PermissionDenied)
+    )
+}
+
+/// Task-list progress counts for the bounded incomplete-task continuation guard.
+struct IncompleteTaskSummary {
+    pending: usize,
+    in_progress: usize,
+    completed: usize,
+    in_progress_subject: Option<String>,
+}
+
+impl IncompleteTaskSummary {
+    /// Whether the task list has work worth continuing.
+    ///
+    /// A pure not-started plan (`pending` only) is not nudged: the model may legitimately
+    /// stop after writing the plan. Mirrors Java
+    /// `pendingCount > 0 && (inProgressCount > 0 || hasCompleted)`.
+    fn has_unfinished_work(&self) -> bool {
+        self.pending > 0 && (self.in_progress > 0 || self.completed > 0)
+    }
+}
+
+/// Summarizes the task list carried by `state` for the continuation guard.
+fn incomplete_task_summary(state: &AgentState) -> IncompleteTaskSummary {
+    let mut summary = IncompleteTaskSummary {
+        pending: 0,
+        in_progress: 0,
+        completed: 0,
+        in_progress_subject: None,
+    };
+    for task in state.tasks_context().tasks() {
+        match task.state {
+            crate::state::TaskState::Pending => summary.pending += 1,
+            crate::state::TaskState::InProgress => {
+                summary.in_progress += 1;
+                if summary.in_progress_subject.is_none() {
+                    summary.in_progress_subject = Some(task.subject.clone());
+                }
+            }
+            crate::state::TaskState::Completed => summary.completed += 1,
+        }
+    }
+    summary
+}
+
+/// Builds the continuation reminder text appended at the tail of the conversation.
+fn incomplete_task_continuation_reminder(
+    summary: &IncompleteTaskSummary,
+    nudge: u32,
+    max: i32,
+) -> String {
+    let focus = match &summary.in_progress_subject {
+        Some(subject) => format!("in_progress: \"{subject}\""),
+        None => format!("pending: {}", summary.pending),
+    };
+    format!(
+        "Your task list still has unfinished work ({focus}; pending: {}, completed: {}). \
+         Continuation reminder {nudge} of {max}: continue by calling the appropriate tools \
+         instead of ending with plain text. If the work is complete or blocked, explain that \
+         and stop; do not fabricate tool output or bypass confirmation.",
+        summary.pending, summary.completed,
+    )
 }
 
 /// Awaits until the current execution is interrupted or cancelled.

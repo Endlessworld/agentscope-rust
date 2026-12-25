@@ -167,3 +167,26 @@
 - **测试**：`crates/agentscope-core/tests/state_store_versioning_test.rs` 的 `in_memory_stale_write_does_not_recreate_a_deleted_session`、`in_memory_create_style_writes_still_recreate_a_deleted_session`（该测试目标 13 passed）。
 - **验证**：`cargo test -p agentscope-core --no-fail-fast -j 2` → EXIT=0。
 - **差异/简化**：无（与 Java 行为对齐）。
+
+## 2026-12-26 第七批迁移（batch7）
+
+范围：Java `7078e2329..bec0b4977`（G1 core/agent/message）。core 侧条目 CORE-50、CORE-52。
+
+### CORE-50：有界 incomplete-task 续跑提醒（Java `8d5d5b6e4`，`#5021`）
+
+- **改动位置**：`crates/agentscope-core/src/agent/react_agent.rs`。
+  - `AgentCore.max_incomplete_task_continuations: i32`（默认 0）；`ReActAgentBuilder::max_incomplete_task_continuations(i32)`（负数 `assert!`，消息 `maxIncompleteTaskContinuations must be >= 0, got: N`）；`ReActAgent::max_incomplete_task_continuations() -> i32` getter。
+  - `ContinuationSuppression(AtomicBool)` + `CONTINUATION_SUPPRESSION_CONTEXT_KEY`（`agentscope.incomplete_task_continuation_suppression`）+ `pub fn suppress_incomplete_task_continuation(ctx: &RuntimeContext)`（`ReActAgent::suppress_incomplete_task_continuation` 同义）；`run_stream_with_extensions` 每 call 启用时装入新闩锁、禁用时移除（`Extensions::remove`）。
+  - `execute_iteration` 在 `ModelStop | ToolCalls` 无工具调用分支、`settle_final_answer` 之前判定续跑条件；命中后把 `incomplete_task_continuation` 提醒经 `append_state_reminder` 追加到 `state.context` 尾部（不改写任何已发送消息，KV cache 合规），`publish_context` 后 `iter += 1; continue`。
+  - `tools_allowed_in_round`：`execute_iteration` 创建 `Arc<AtomicBool>`，经 `reasoning_phase` 传入 `run_reasoning`，在最内层 `model_core` 按中间件链改写后的 `mc_input.tools` / `options.tool_choice` 写入；`reasoning_phase` 每轮开头复位。
+  - `acted_in_call` / 连续计数清零：acting 结果中任一 `is_executed_tool_result`（非 `Denied` 且 errorKind 非 `NotFound`/`PermissionDenied`）。
+  - 排除路径：中断（只读 `is_interrupted` 判定，不走会返回 `Err` 的 `check_interrupted`）、`ctx.response_format.is_some()`（native 结构化输出）、fallback 结构化自有循环天然不经过该判定、`openai.refusal` 元数据、`iter + 1 >= max_iters`。
+  - 连续上限固定 1、总上限 `max_incomplete_task_continuations`；任务统计条件 `pending > 0 && (in_progress > 0 || completed > 0)`。
+- **测试**：`crates/agentscope-core/tests/react_agent_incomplete_task_continuation_test.rs`（20 条，移植 Java 12 条场景 + 分拆的子用例）。
+- **已知差异**：提醒文本以 `append_state_reminder` 的 `<system-reminder>\n…\n</system-reminder>` 包裹（Java 为内联文本）；Rust 工具体不接收 `RuntimeContext`，抑制入口为中间件 hook，工具内抑制以 `OnActing` 中间件（同一派生上下文）覆盖；闩锁缺失时 `suppress_incomplete_task_continuation` 为 no-op。
+- **验证**：待主线程执行 `cargo test -p agentscope-core --test react_agent_incomplete_task_continuation_test -j 2`、`cargo test -p agentscope-core --lib message::msg -j 2`、`cargo test -p agentscope-harness --lib agent::harness_agent -j 2`、`cargo check --workspace --all-targets -j 2`、`cargo fmt -p agentscope-core -p agentscope-harness -- --check`。
+
+### CORE-52：`Msg::chat_usage()` 不回写 metadata（Java `29acd7753`，`#5092`）
+
+- **改动位置**：仅测试。`crates/agentscope-core/src/message/msg.rs` 新增内联 `mod tests`：`chat_usage_does_not_mutate_metadata`、`chat_usage_prefers_the_usage_field_over_metadata`。生产逻辑 `chat_usage()` 本就只读解析，`Msg` 也未实现 `Hash`，无需改动。
+- **差异/简化**：无（与 Java 修复后语义一致）。

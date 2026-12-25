@@ -585,3 +585,66 @@ impl std::fmt::Display for Msg {
         f.write_str(&self.text_content())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::keys::metadata_keys;
+    use serde_json::json;
+
+    /// Java #5092: `getChatUsage()` used to write the parsed usage back into metadata, which
+    /// changed `hashCode()` (and here `PartialEq` and the serialized bytes) on a plain read.
+    /// Rust's `chat_usage()` parses without caching; this test pins that it stays read-only.
+    #[test]
+    fn chat_usage_does_not_mutate_metadata() {
+        let mut metadata = JsonMap::new();
+        metadata.insert(
+            metadata_keys::CHAT_USAGE.to_string(),
+            json!({"inputTokens": 100, "outputTokens": 50}),
+        );
+        let msg = Msg::builder()
+            .role(MsgRole::Assistant)
+            .text_content("hello")
+            .metadata(metadata)
+            .build();
+        let metadata_before = msg.metadata.clone();
+        let msg_before = msg.clone();
+        let serialized_before = serde_json::to_value(&msg).unwrap();
+
+        let usage = msg.chat_usage().expect("usage parsed from metadata");
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 50);
+
+        assert_eq!(msg.metadata, metadata_before);
+        assert_eq!(msg, msg_before);
+        assert_eq!(serde_json::to_value(&msg).unwrap(), serialized_before);
+        // Reading again yields the same value: nothing was rewritten into another shape.
+        assert_eq!(msg.chat_usage(), Some(usage));
+    }
+
+    #[test]
+    fn chat_usage_prefers_the_usage_field_over_metadata() {
+        let mut metadata = JsonMap::new();
+        metadata.insert(
+            metadata_keys::CHAT_USAGE.to_string(),
+            json!({"inputTokens": 100, "outputTokens": 50}),
+        );
+        let field_usage = ChatUsage::builder()
+            .input_tokens(7)
+            .output_tokens(3)
+            .build();
+        let msg = Msg::builder()
+            .role(MsgRole::Assistant)
+            .text_content("hello")
+            .metadata(metadata)
+            .usage(field_usage)
+            .build();
+        let metadata_before = msg.metadata.clone();
+
+        let usage = msg.chat_usage().expect("usage");
+        assert_eq!(usage.input_tokens, 7);
+        assert_eq!(usage.output_tokens, 3);
+        // The metadata entry stays untouched even when the field wins.
+        assert_eq!(msg.metadata, metadata_before);
+    }
+}

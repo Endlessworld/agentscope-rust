@@ -591,6 +591,16 @@ impl HarnessAgent {
         self.agent.as_ref()
     }
 
+    /// Maximum bounded incomplete-task continuation nudges per call on the embedded ReAct
+    /// agent (`0` when disabled or when no model was configured). Mirrors Java
+    /// `HarnessAgent.getMaxIncompleteTaskContinuations()`.
+    pub fn max_incomplete_task_continuations(&self) -> i32 {
+        self.agent
+            .as_ref()
+            .map(|agent| agent.max_incomplete_task_continuations())
+            .unwrap_or(0)
+    }
+
     /// The out-of-band registry event-only tool metadata goes through, when the host installed
     /// one (ACP does): a transport reads it by tool-call id while mapping `ToolResultEnd`.
     pub fn tool_metadata_registry(
@@ -1288,6 +1298,7 @@ pub struct HarnessAgentBuilder {
     enable_pending_tool_recovery: Option<bool>,
     enable_meta_tool: Option<bool>,
     enable_task_list: Option<bool>,
+    max_incomplete_task_continuations: Option<i32>,
     use_legacy_xml_workspace_context: bool,
     async_tool_timeout: Option<Duration>,
     environment: Option<String>,
@@ -1433,6 +1444,7 @@ impl Default for HarnessAgentBuilder {
             enable_pending_tool_recovery: None,
             enable_meta_tool: None,
             enable_task_list: None,
+            max_incomplete_task_continuations: None,
             use_legacy_xml_workspace_context: false,
             async_tool_timeout: None,
             environment: None,
@@ -2249,6 +2261,21 @@ impl HarnessAgentBuilder {
     /// mirroring Java `enableTaskList`.
     pub fn enable_task_list(mut self, enabled: bool) -> Self {
         self.enable_task_list = Some(enabled);
+        self
+    }
+
+    /// Bounds the incomplete-task continuation nudges per call on the embedded ReAct
+    /// agent (default `0` = disabled). Mirrors Java
+    /// `HarnessAgent.Builder.maxIncompleteTaskContinuations(int)`.
+    ///
+    /// Rust has no `Builder.from(agent)` copy constructor, so Java's copy item has no
+    /// counterpart here: every builder starts from the core default (`0`).
+    pub fn max_incomplete_task_continuations(mut self, max: i32) -> Self {
+        assert!(
+            max >= 0,
+            "maxIncompleteTaskContinuations must be >= 0, got: {max}"
+        );
+        self.max_incomplete_task_continuations = Some(max);
         self
     }
 
@@ -3583,6 +3610,9 @@ impl HarnessAgentBuilder {
             if let Some(task_list) = self.enable_task_list {
                 agent_builder = agent_builder.todo_tool(task_list);
             }
+            if let Some(max) = self.max_incomplete_task_continuations {
+                agent_builder = agent_builder.max_incomplete_task_continuations(max);
+            }
             // Model resilience (Java `Builder.fallbackModel|failoverListener`). The fallback
             // gets its own identical retry budget inside core; `maxRetries` already reaches
             // the call through the generation defaults built above.
@@ -4733,5 +4763,52 @@ mod tests {
             .task_requirements_enabled());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn max_incomplete_task_continuations_reaches_the_embedded_agent() {
+        let root = temp_root("incomplete_task_continuation");
+        let agent = HarnessAgent::builder()
+            .name("continuation-agent")
+            .model(Arc::new(NoopModel))
+            .enable_task_list(true)
+            .max_incomplete_task_continuations(2)
+            .cwd(root.clone())
+            .workspace(root.join("workspace"))
+            .disable_web_tools()
+            .build();
+        assert_eq!(agent.max_incomplete_task_continuations(), 2);
+        assert_eq!(
+            agent
+                .agent()
+                .expect("an embedded agent")
+                .max_incomplete_task_continuations(),
+            2
+        );
+
+        // Unset keeps core's default (disabled).
+        let default_agent = HarnessAgent::builder()
+            .name("default-agent")
+            .model(Arc::new(NoopModel))
+            .cwd(root.clone())
+            .workspace(root.join("workspace"))
+            .disable_web_tools()
+            .build();
+        assert_eq!(default_agent.max_incomplete_task_continuations(), 0);
+        assert_eq!(
+            default_agent
+                .agent()
+                .expect("an embedded agent")
+                .max_incomplete_task_continuations(),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[should_panic(expected = "maxIncompleteTaskContinuations must be >= 0, got: -1")]
+    fn a_negative_continuation_bound_is_rejected_even_without_a_model() {
+        let _ = HarnessAgent::builder().max_incomplete_task_continuations(-1);
     }
 }

@@ -64,3 +64,15 @@
 - `cargo test -p agentscope-harness --tests --no-fail-fast -j 2` → harness lib **947 passed / 0 failed / 7 ignored**，全部集成 target 绿。
 - `cargo test -p agentscope-extensions-sandbox --no-fail-fast -j 2` 全绿（lib 125 passed）；`cargo test -p agentscope-core --no-fail-fast -j 2` 全绿。
 - `cargo check --workspace --all-targets -j 2` EXIT=0。
+
+## 2026-12-26 第七批迁移（batch7）
+
+范围：Java `7078e2329..bec0b4977`。harness 侧条目 HARNESS-71。
+
+### HARNESS-71：`max_incomplete_task_continuations` 转发与 getter（Java `8d5d5b6e4`）
+
+- **改动位置**：`crates/agentscope-harness/src/agent/harness_agent.rs`：`HarnessAgentBuilder` 新增 `max_incomplete_task_continuations: Option<i32>`（默认 `None`）与 `max_incomplete_task_continuations(i32)` 方法；`build()` 转发到 `ReActAgentBuilder::max_incomplete_task_continuations`；`HarnessAgent::max_incomplete_task_continuations() -> i32` getter（无嵌入 agent 时返回 0）。
+- **测试**：`harness_agent::tests::max_incomplete_task_continuations_reaches_the_embedded_agent`。
+- **差异/简化**：Java `Builder.from(agent)` 复制项在 Rust 无对应落点（无「从既有 agent 复制 builder」入口）；子代理独立构建，不继承该配置。
+- **验证**：待主线程执行 `cargo test -p agentscope-harness --lib agent::harness_agent -j 2`。
+- **审查补（2026-12-26）**：builder 负数 eager `assert!` + `#[should_panic]` 测试 `a_negative_continuation_bound_is_rejected_even_without_a_model`。

@@ -262,6 +262,7 @@
 | HARNESS-D08 | `HarnessAgentBuilderSupport`（构建期静态辅助类） | `HarnessAgent.java`、`HarnessAgentBuilderSupport.java` | Rust 单文件 builder（`harness_agent.rs:806-1400`）已覆盖其职责，无拆分必要 | 无 |
 | HARNESS-D09 | `ProjectAwareOverlay`（按 project 挂载 overlay 的 FS 装饰器） | `filesystem/ProjectAwareOverlay.java` | Rust 已用 `OverlayFilesystem`（写穿透 overlay）与 `CompositeFilesystem`（前缀路由）组合表达同一语义，且 harness 无 Java `ProjectRegistry` / `WorkspaceManager.getProject()` 等价物（`rg 'project_aware|ProjectRegistry'` 零命中）。2026-11-01 新增 `RoutedSandboxFilesystem` 后可直接拼出「primary 沙箱 + 前缀挂载」，无需另建装饰器 | 多 project 路由由宿主用 `CompositeFilesystem` 组合 |
 | HARNESS-D11 | 上下文压缩不迁 Java 的「额外调一次模型摘要 + 替换历史」；改为**对话内自压缩** | `memory/compaction/ConversationCompactor.java`、`middleware/ConversationCompactionMiddleware.java`（Java 以辅助模型总结后改写会话） | 现行链路：provider `usage.input_tokens` 跨阈值 → `ContextPressureMiddleware`（`agent/middleware/context_pressure.rs:45`）**只在消息尾部**追加 `metadata.reminder_kind="context_pressure"` 的 `User` 提示（`on_reasoning` 拼到 `ReasoningInput.messages` 尾，`messages[0]` 逐字节不变，保 prefix cache）→ 模型自己调 `compact_conversation(summary, keep_last, checkpoint?)`（`tool/compact_conversation.rs`）→ 中间件提交 `ActingResultsHandle::compact_history(keep_last)` → core `message::compact::keep_recent_tail`（`crates/agentscope-core/src/message/compact.rs:20`）只动尾部、不拆 tool_use/tool_result 配对。全程不调第二个模型 | `ConversationCompactor::compact_now()` 与 `compact_context` 工具均已退役（`compact_context` 不再向模型注册，见 `harness_agent.rs::compact_context_is_not_offered_to_the_model`；宿主 `/compact` 改走 `request_in_dialogue_compaction`）；用户故事见 `docs/rust/context-compaction/USER_STORIES.md` |
+| HARNESS-D12 | `f5441f51a`（#5115）Moli 本地渲染的 `fetch_url`（示例工程 `agentscope-codingagent` 的工具改动） | `FetchUrlTool.java`、`MoliRenderer.java`（`agentscope-extensions/agentscope-examples/agents/agentscope-codingagent`） | Rust 无 `fetch_url` 工具、无 codingagent 示例（`rg 'fetch_url\|moli' crates` 零命中）；语义最接近的 `WebFetchTool`（`tool/web_tools.rs:44`，工具名 `web_fetch`）无 JS 渲染能力；不引入外部浏览器/Moli 二进制 | 无 |
 
 #### 4.3.2 设计决定与已知差异
 
@@ -364,3 +365,11 @@ harness 子智能体因文件所有权跳过 `agent/workspace/manager.rs`，本�
 | HARNESS-68 | `bd308edb1`（E4） | 已完成 | `filesystem/spec.rs` `add_shared_prefix` 去重 + `is_builtin_route` 防覆盖 | `remote_spec_extra_prefixes_do_not_override_builtin_routes` 等 3 条 |
 | HARNESS-69 | `33f73b7b5` | 已完成 | 生产代码已等价（`agent/bus/workspace_message_bus.rs` 坏 JSON completion 跳过并保留文件），仅补回归测试 | `harness/tests/harness_bus_test.rs::a_corrupt_completion_entry_is_skipped_and_readable_entries_still_surface` |
 | HARNESS-70 | `9f5898b5c` | 已完成 | harness BaseStore 精确 namespace `list_keys`/`get_many`（见 HARNESS-64/70 的 `filesystem/remote/store.rs` 部分），`InMemoryStore` tuple 键与精确 `search`；COS/OSS 见各自 tracker（COS-19/20、OSS-21/22） | 见 HARNESS-64 的 8 条 |
+
+### 2026-12-26 第七批迁移（batch7，Java 7078e2329..bec0b4977）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| HARNESS-71 | `8d5d5b6e4` | 已完成 | `crates/agentscope-harness/src/agent/harness_agent.rs`：`HarnessAgentBuilder` 新增 `max_incomplete_task_continuations: Option<i32>`（默认 `None`）与 `max_incomplete_task_continuations(i32)` 方法，`build()` 转发到 `ReActAgentBuilder::max_incomplete_task_continuations`；`HarnessAgent::max_incomplete_task_continuations() -> i32` getter 委托嵌入 agent（无嵌入 agent 时返回 0）。**跳过项（记录差异）**：Java `Builder.from(agent)` 复制项在 Rust 无对应落点（Rust 无「从既有 agent 复制 builder」入口）；子代理由各自声明/工厂独立构建，不继承该配置 | `harness_agent::tests::max_incomplete_task_continuations_reaches_the_embedded_agent`（转发 / 默认 0） |
+
+> **审查补（2026-12-26）**：`HarnessAgentBuilder::max_incomplete_task_continuations` 增加 `assert!(max >= 0, "maxIncompleteTaskContinuations must be >= 0, got: {max}")`（对齐 core builder 与 Java eager 校验；无模型构建场景也生效）；测试 `a_negative_continuation_bound_is_rejected_even_without_a_model`（`#[should_panic]`）。
