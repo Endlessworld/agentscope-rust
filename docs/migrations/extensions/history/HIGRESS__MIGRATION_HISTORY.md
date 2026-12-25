@@ -244,3 +244,12 @@ cargo test  -p agentscope-extensions-higress   # EXIT=0
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 测试数口径：沿用既有实测 **60 passed / 0 failed + 1 doc-test**（`client.rs` 41 / `search_result.rs` 9 / `toolkit.rs` 10，本轮按属性计数复核一致）；本轮未运行 cargo。**【2026-10-31 Round 2 更新】实测 63 passed / 0 failed + 1 doc-test**（见 §4.1.2）。
+
+## 10. 执行记录（2026-12-26）— HIGRESS-18 同名 MCP 工具输入 schema 刷新回归测试
+
+> 第七批 Java→Rust 迁移（Java `bec0b4977` / #5111），**仅测试**，未改生产代码。改动仅限 `crates/agentscope-extensions-higress/src/toolkit.rs` 的 `mod tests`；未跑 cargo（由主线程统一验证）。
+
+- `FakeSource` 扩展为可脚本化：新增 `list_script: StdMutex<VecDeque<ListOutcome>>`（`Ok(tools)` / `Err(message)`）、`with_list_script(...)`、`initialize_calls` / `list_calls` 计数；脚本用尽后回落 `Ok(self.tools.clone())`，既有用例行为不变。
+- 新增 `search_tool(required)`、`assert_search_schema(toolkit, required)` 与测试 `same_name_mcp_refresh_exposes_the_last_successfully_listed_input_schema`：唯一工具 `search`，`scope` 可选 → 必填 → `tools/list` 失败一次（断言 `register_mcp_client` 返回 `Err` 且上次成功 schema 未被清除）→ 同列表重试（必填）→ 回到可选；每步断言 `tool_schemas()` 只有 1 个 `search`、`parameters["properties"] == {"scope":{"type":"string"}}`、`parameters["required"]` 为 `[]` / `["scope"]`；末尾断言 source 未关闭（`was_initialized()`、`initialize_calls()==5`、`list_calls()==5`）。
+- 已知差异（只记录不改）：harness 桥接 `crates/agentscope-harness/src/agent/mcp.rs:363` 的 `try_bridge_mcp_tools_to_toolkit` 以 `let Ok(tools) = manager.list_tools(&client_id).await else { continue; };` 吞掉 `tools/list` 失败并返回部分计数，与 Java「失败抛错且保留上次 schema」不一致；higress 路径（`register_mcp_client`）成立。改它属行为变更（影响调用方），本次不改。
+- 用例数：`toolkit.rs` 14 → 15，crate 合计 69 → 70（待主线程 `cargo test -p agentscope-extensions-higress -j 2` 实测）。

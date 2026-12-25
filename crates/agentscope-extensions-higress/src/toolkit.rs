@@ -562,7 +562,7 @@ mod tests {
     use agentscope_core::message::{JsonMap, ToolUseBlock};
     use agentscope_core::tool::ToolExecutionContext;
     use rust_mcp_sdk::schema::ToolInputSchema;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex as StdMutex;
 
     /// An MCP tool as the gateway would advertise it.
@@ -591,6 +591,30 @@ mod tests {
         }
     }
 
+    /// A `search` tool with one `scope` parameter, required only when asked.
+    fn search_tool(required: bool) -> McpSchemaTool {
+        let mut properties = BTreeMap::new();
+        let mut scope = serde_json::Map::new();
+        scope.insert("type".to_string(), Value::String("string".to_string()));
+        properties.insert("scope".to_string(), scope);
+        let required = if required {
+            vec!["scope".to_string()]
+        } else {
+            Vec::new()
+        };
+        McpSchemaTool {
+            name: "search".to_string(),
+            title: None,
+            description: Some("search description".to_string()),
+            input_schema: ToolInputSchema::new(required, Some(properties), None),
+            output_schema: None,
+            annotations: None,
+            meta: None,
+            execution: None,
+            icons: Vec::new(),
+        }
+    }
+
     /// One recorded [`McpToolSource::call_tool`] invocation.
     #[derive(Debug, Clone)]
     struct RecordedCall {
@@ -598,6 +622,10 @@ mod tests {
         arguments: Value,
         meta: Option<JsonMap>,
     }
+
+    /// One scripted [`McpToolSource::list_tools`] outcome: `Ok(tools)` or an
+    /// error message (HIGRESS-18).
+    type ListOutcome = std::result::Result<Vec<McpSchemaTool>, String>;
 
     /// A non-Higress [`McpToolSource`]: mirrors Java
     /// `HigressToolkitTest#testRegisterMcpClient_NonHigressClient`, a plain
@@ -609,6 +637,10 @@ mod tests {
         initialized: StdMutex<bool>,
         calls: StdMutex<Vec<RecordedCall>>,
         call_error: StdMutex<Option<String>>,
+        /// Per-call `list_tools` outcomes; once drained, `tools` is served.
+        list_script: StdMutex<VecDeque<ListOutcome>>,
+        initialize_calls: StdMutex<usize>,
+        list_calls: StdMutex<usize>,
     }
 
     impl FakeSource {
@@ -620,12 +652,26 @@ mod tests {
             }
         }
 
+        /// Scripts the next `list_tools` outcomes, in call order.
+        fn with_list_script(mut self, script: Vec<ListOutcome>) -> Self {
+            self.list_script = StdMutex::new(script.into_iter().collect());
+            self
+        }
+
         fn calls(&self) -> Vec<RecordedCall> {
             self.calls.lock().unwrap().clone()
         }
 
         fn was_initialized(&self) -> bool {
             *self.initialized.lock().unwrap()
+        }
+
+        fn initialize_calls(&self) -> usize {
+            *self.initialize_calls.lock().unwrap()
+        }
+
+        fn list_calls(&self) -> usize {
+            *self.list_calls.lock().unwrap()
         }
     }
 
@@ -637,10 +683,16 @@ mod tests {
 
         async fn initialize(&self) -> Result<()> {
             *self.initialized.lock().unwrap() = true;
+            *self.initialize_calls.lock().unwrap() += 1;
             Ok(())
         }
 
         async fn list_tools(&self) -> Result<Vec<McpSchemaTool>> {
+            *self.list_calls.lock().unwrap() += 1;
+            let scripted = self.list_script.lock().unwrap().pop_front();
+            if let Some(outcome) = scripted {
+                return outcome.map_err(Error::Other);
+            }
             Ok(self.tools.clone())
         }
 
@@ -703,6 +755,76 @@ mod tests {
             Some("regular-client")
         );
         assert!(toolkit.get_tool("tool_b").is_some());
+    }
+
+    /// Asserts the model sees one `search` tool whose `scope` parameter is
+    /// listed in `required` exactly as given.
+    fn assert_search_schema(toolkit: &HigressToolkit, required: Value) {
+        let schemas = toolkit.toolkit().tool_schemas();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].name, "search");
+        let parameters = &schemas[0].parameters;
+        assert_eq!(
+            parameters.get("properties"),
+            Some(&serde_json::json!({ "scope": { "type": "string" } }))
+        );
+        assert_eq!(parameters.get("required"), Some(&required));
+    }
+
+    /// HIGRESS-18: Java
+    /// `DuplicateToolRegistrationTest#sameMcpClientRefreshUpdatesRequiredParametersWithoutRenamingTool`
+    /// (#5111) — refreshing the same MCP client swaps the model-visible input
+    /// schema of the same-named tool, and a failed `tools/list` neither renames
+    /// nor clears the schema listed successfully last.
+    #[tokio::test]
+    async fn same_name_mcp_refresh_exposes_the_last_successfully_listed_input_schema() {
+        let source = Arc::new(
+            FakeSource::new("catalog", Vec::new()).with_list_script(vec![
+                Ok(vec![search_tool(false)]),
+                Ok(vec![search_tool(true)]),
+                Err("tools/list failed".to_string()),
+                Ok(vec![search_tool(true)]),
+                Ok(vec![search_tool(false)]),
+            ]),
+        );
+        let toolkit = HigressToolkit::new();
+
+        // `scope` starts optional.
+        assert_eq!(
+            toolkit.register_mcp_client(source.clone()).await.unwrap(),
+            1
+        );
+        assert_search_schema(&toolkit, serde_json::json!([]));
+
+        // The same name now requires `scope`.
+        assert_eq!(
+            toolkit.register_mcp_client(source.clone()).await.unwrap(),
+            1
+        );
+        assert_search_schema(&toolkit, serde_json::json!(["scope"]));
+
+        // A failed `tools/list` surfaces as an error and keeps the last good schema.
+        assert!(toolkit.register_mcp_client(source.clone()).await.is_err());
+        assert_search_schema(&toolkit, serde_json::json!(["scope"]));
+
+        // Retrying the same listing is idempotent.
+        assert_eq!(
+            toolkit.register_mcp_client(source.clone()).await.unwrap(),
+            1
+        );
+        assert_search_schema(&toolkit, serde_json::json!(["scope"]));
+
+        // Back to the optional contract.
+        assert_eq!(
+            toolkit.register_mcp_client(source.clone()).await.unwrap(),
+            1
+        );
+        assert_search_schema(&toolkit, serde_json::json!([]));
+
+        // The source stayed open and served every attempt.
+        assert!(source.was_initialized());
+        assert_eq!(source.initialize_calls(), 5);
+        assert_eq!(source.list_calls(), 5);
     }
 
     /// HIGRESS-03: non-text MCP content must survive as structured blocks.
