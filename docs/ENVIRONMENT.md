@@ -20,6 +20,10 @@
 | `GEMINI_API_KEY` | - | Gemini 凭据（缺失即报错） |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini 网关 |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama 地址 |
+| `SILICONFLOW_API_KEY` | - | SiliconFlow 凭据（缺失即报错） |
+| `SILICONFLOW_BASE_URL` | `https://api.siliconflow.cn/v1` | SiliconFlow 网关 |
+| `OPENROUTER_API_KEY` | - | OpenRouter 凭据（缺失即报错；base URL 无环境变量回退） |
+| `VOLCENGINE_API_KEY` | - | Volcengine Ark 凭据（缺失即报错；base URL 无环境变量回退） |
 | `DEEPSEEK_API_KEY` | - | harness `web_fetch` / `web_search` 走 DeepSeek 抓取通道时的 Bearer 密钥 |
 | `TYPESAFE_API_KEY` / `JEV_API_KEY` | - | judge 扩展 `jev` 的凭据（前者优先） |
 

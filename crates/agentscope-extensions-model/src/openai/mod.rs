@@ -56,10 +56,16 @@ use crate::common::error::{ErrorKind, ModelError};
 use crate::common::{diagnostics, resolve_capabilities_with, usage, ModelMap};
 
 pub mod compat;
+pub mod openrouter;
 pub mod reasoning_replay;
 pub mod schema_flatten;
+pub mod siliconflow;
+pub mod volcengine;
 pub mod xai;
 
+pub use openrouter::OpenRouterProvider;
+pub use siliconflow::SiliconFlowProvider;
+pub use volcengine::VolcengineProvider;
 pub use xai::XAiProvider;
 
 /// Connection-establishment timeout for the underlying HTTP client.
@@ -248,6 +254,7 @@ impl OpenAiChatModel {
             NATIVE_STRUCTURED_OUTPUT_WITH_TOOLS_OPTION,
             SUPPORTS_TOOL_CHOICE_SPECIFIC_OPTION,
             CONTEXT_WINDOW_SIZE_OPTION,
+            ENABLE_THINKING_OPTION,
         ] {
             default_options.additional_body_params.remove(key);
         }
@@ -384,6 +391,17 @@ impl OpenAiChatModel {
             .or(self.strict_json_schema);
         let mut extra_body = options.additional_body_params.clone();
         extra_body.remove(crate::common::MULTI_AGENT_FORMATTER_KEY);
+        // `enableThinking` is a creation-time provider knob (the vendor provider
+        // already translated it into `enable_thinking` / `thinking`), so a per-call
+        // value has no meaning and is dropped instead of leaking as a wire field.
+        extra_body.remove(ENABLE_THINKING_OPTION);
+        // `vendorRules` selects the compat vendor rules explicitly (a provider
+        // knob such as `siliconflow`): it overrides the model-name inference and
+        // never reaches the wire. A non-string value is an explicit unknown
+        // override (no rules), never a fallback to name inference.
+        let vendor_rules = extra_body
+            .remove(VENDOR_RULES_OPTION)
+            .map(|value| value.as_str().unwrap_or_default().to_string());
         // `thinking_budget` has no typed field in `async-openai`; Java's
         // `OpenAIRequest#thinkingBudget` sends it as a top-level wire field.
         let thinking_budget = options.thinking_budget;
@@ -453,9 +471,13 @@ impl OpenAiChatModel {
         // Prompt caching: message-level metadata directives first, then the
         // automatic policy when the caller opted in.
         apply_cache_control(&mut body, &extras.cache_directives, cache_control);
-        // Vendor-specific sanitising (DeepSeek/GLM/Kimi/MiniMax). Runs last so it
-        // sees both `additional_body_params` and the injected reasoning fields.
-        crate::openai::compat::apply_vendor_rules(&model_name, &mut body);
+        // Vendor-specific sanitising (DeepSeek/GLM/Kimi/MiniMax/SiliconFlow). Runs last
+        // so it sees both `additional_body_params` and the injected reasoning fields.
+        crate::openai::compat::apply_vendor_rules_with(
+            &model_name,
+            vendor_rules.as_deref(),
+            &mut body,
+        );
         (body, streaming)
     }
 
@@ -724,6 +746,17 @@ const NATIVE_STRUCTURED_OUTPUT_WITH_TOOLS_OPTION: &str = "nativeStructuredOutput
 const SUPPORTS_TOOL_CHOICE_SPECIFIC_OPTION: &str = "supportsToolChoiceSpecific";
 const CONTEXT_WINDOW_SIZE_OPTION: &str = "contextWindowSize";
 
+/// Provider option key carrying the tri-state thinking toggle (`bool`). The
+/// vendor providers (SiliconFlow / Volcengine) translate it into the wire field
+/// they speak; consumed in [`OpenAiChatModel::from_context`], never sent on the
+/// wire.
+const ENABLE_THINKING_OPTION: &str = "enableThinking";
+
+/// Provider option key naming the compat vendor rules for the request body,
+/// overriding the model-name inference. Consumed by
+/// [`OpenAiChatModel::prepare_body`], never sent on the wire.
+const VENDOR_RULES_OPTION: &str = "vendorRules";
+
 /// Base URL of the official OpenAI endpoint (`OpenAIClient.DEFAULT_BASE_URL_WITH_VERSION`).
 const OFFICIAL_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -868,14 +901,17 @@ impl ModelProvider for OpenAiProvider {
     }
 }
 
-/// Builds a registry pre-populated with the default OpenAI-compatible provider.
+/// Builds a registry pre-populated with the default OpenAI-compatible providers.
 ///
-/// `XAiProvider` is registered first: `OpenAiProvider` claims any model id, so a model id
-/// naming xAI would otherwise be routed to the OpenAI client (same order as
-/// `agentscope_extensions_model::full_registry`).
+/// The vendor providers are registered first: `OpenAiProvider` claims any model id, so a
+/// prefixed model id naming xAI / SiliconFlow / OpenRouter / Volcengine would otherwise be
+/// routed to the OpenAI client (same order as `agentscope_extensions_model::full_registry`).
 pub fn default_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
     registry.register(Arc::new(XAiProvider::new()));
+    registry.register(Arc::new(SiliconFlowProvider::new()));
+    registry.register(Arc::new(OpenRouterProvider::new()));
+    registry.register(Arc::new(VolcengineProvider::new()));
     registry.register(Arc::new(OpenAiProvider::new()));
     registry
 }
@@ -5183,7 +5219,11 @@ mod tests {
     #[test]
     fn default_registry_routes_bare_grok_ids_to_xai_before_the_openai_catch_all() {
         let registry = default_registry();
-        assert_eq!(registry.len(), 2, "xai + openai");
+        assert_eq!(
+            registry.len(),
+            5,
+            "xai + siliconflow + openrouter + volcengine + openai"
+        );
         // An empty base provider id skips the `provider:model` split, so resolution walks the
         // registry in registration order. `OpenAiProvider` claims every model id and builds
         // without a key; `XAiProvider` requires `XAI_API_KEY`, so the key error proves xai came

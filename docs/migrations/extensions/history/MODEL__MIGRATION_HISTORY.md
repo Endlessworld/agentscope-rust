@@ -487,3 +487,30 @@ cargo test -p agentscope-extensions-model
 - **测试**：`openai::xai` 7 条离线测试；`assembly` 新增 `xai:grok-4.7` 解析测试。
 - **验证**：model 全部测试通过（lib 598，+7）。
 - **差异/简化**：未新增 wire 能力，仅在 provider 路由层复用既有 OpenAI Chat 适配。
+
+## 2026-12-26 第七批迁移（batch7）
+
+### MODEL-48：SiliconFlow provider（Java `a05c42637` / #5130）
+
+- **裁定**：延续 MODEL-47 先例，破例新建薄 provider `SiliconFlowProvider`；`can_resolve` 带前缀返回 false 接受（不改 core）；`enable_thinking` 三态用 `additional_body_params["enableThinking"]` knob（不改 core 类型）；reasoning 回放显式 `with_reasoning_passback(true)`（接受空串也写差异）。
+- **改动位置**：新增 `crates/agentscope-extensions-model/src/openai/siliconflow.rs`（`provider_id="siliconflow"`、`supports` 只认 `siliconflow:` 且余部非空、`SILICONFLOW_API_KEY`、baseUrl `ctx.base_url` → `SILICONFLOW_BASE_URL` → `https://api.siliconflow.cn/v1`、`stream` 默认 true、knob `nativeStructuredOutput=false`/`supportsToolChoiceSpecific=false`（`entry().or_insert`）、`enableThinking`（bool）→ `enable_thinking`、`vendorRules="siliconflow"`）；`openai/compat.rs` 新增 `Vendor::SiliconFlow` + `apply_vendor_rules_with(model, vendor_override, body)`（去 `strict` + `max_completion_tokens` 搬到 `max_tokens`（`max_tokens` 缺省时）并始终删 `max_completion_tokens`；`vendorRules` 显式覆盖按名推断，未知值不应用任何规则）；`openai/mod.rs` 新增 knob 常量 `enableThinking`（加入 `from_context` 剥离列表）/`vendorRules`（`prepare_body` 从 `extra_body` 取出后传 `compat` 覆盖 `vendor_for_model`，不进 wire）、导出与 `default_registry` 注册；`lib.rs` 导出；`assembly.rs` 注册于 `OpenAiProvider` 之前，`full_registry` 8→11（`xai/siliconflow/openrouter/volcengine` 顺序）。
+- **已知差异**：①`can_resolve("siliconflow:...")==false`（`supports` 只认前缀、core `can_resolve` 用裸名探测；`resolve`/`resolve_with` 可用，MODEL-X13）；②`reasoning_content` 每个 assistant 轮都写（无思考时空串），Java 仅非空才写（MODEL-X14）；③按名推断的 `common::capabilities` 前缀表仍会命中 `deepseek-ai/...`/`Qwen/...`（只影响采样/max_tokens 字段选择，SiliconFlow 的 `max_tokens` only 由 vendor 规则兜底）；④ACP `model_config.rs` 对 `Qwen/...` 的协议推断未改（走 `ModelRegistry` 路径不受影响）。
+- **测试**：`openai::siliconflow` 10 条离线测试（审查补 1：`per_call_knobs_are_consumed_instead_of_leaking_onto_the_wire`；provider id/supports、full_registry 路由、空 id 拒绝、api key 三态、baseUrl 三段回退、能力位 knob 默认与覆盖 + 不外泄、formatter 规则请求体、`deepseek-ai/...` 不误命中、stream 默认/显式 false）；`openai::compat` +3（siliconflow 规则、保留显式 `max_tokens`、显式覆盖胜过按名推断）；`assembly` 计数与三家 `resolve_with` 解析。
+
+### MODEL-49：OpenRouter provider（Java `c770ef86f` / #5148）
+
+- **改动位置**：新增 `crates/agentscope-extensions-model/src/openai/openrouter.rs`（`provider_id="openrouter"`、`supports` 只认 `openrouter:`、`OPENROUTER_API_KEY`、baseUrl 仅 `ctx.base_url` 或默认 `https://openrouter.ai/api/v1`（无 env 回退）、默认头 `HTTP-Referer=https://github.com/agentscope-ai/agentscope-java` / `X-Title=AgentScope Java`（大小写不敏感判重，调用方给了不覆盖）、knob 两个能力位默认 false）；`OpenRouterOptions`（504 行 builder/校验类）**不迁移**，`models`/`provider`/`transforms` 直接走 `additional_body_params`（顶层 key 浅合并，MODEL-X05）。
+- **已知差异**：`OpenRouterOptions` 的 blank 校验 / `max_price` 归一 / `toBuilder` 语义不迁移；reasoning 回放沿用默认（Java 用标准 `OpenAIChatFormatter`，不写 `reasoning_content`；`reasoning_details` 往返已由既有 `inject_reasoning_details` 覆盖）；`can_resolve` 同 MODEL-X13。
+- **测试**：`openai::openrouter` 9 条离线测试（provider id/supports、full_registry 路由、空 id 拒绝、api key 三态、baseUrl 默认/无 env 回退/显式覆盖、默认头注入与判重、能力位 knob 默认与覆盖 + 不外泄、`models`/`provider`/`transforms` 到达 wire 顶层、stream 默认/显式 false）。
+
+### MODEL-50：Volcengine Ark provider（Java `a2af5f9a4` / #4598）
+
+- **改动位置**：新增 `crates/agentscope-extensions-model/src/openai/volcengine.rs`（`provider_id="volcengine"`、`supports` 只认 `volcengine:`、`VOLCENGINE_API_KEY`、baseUrl 仅 `ctx.base_url` 或默认 `https://ark.cn-beijing.volces.com/api/v3`（无 env 回退）、knob 两个能力位默认 false、`enableThinking`（bool）→ `additional_body_params["thinking"]={"type":"enabled"|"disabled"}`（调用方自带 `thinking` 对象优先，`entry().or_insert`）、`with_reasoning_passback(true)`）；无需 Java `VolcengineModel` 的调度器包装（Rust `Model` 无 `subscribeOn`，且本批不读本地音频文件）。
+- **已知差异（音频本批不落，MODEL-X15）**：`input_audio.url`、`aac`/`m4a` 格式、`DataBlock` 音频、工具结果音频、本地 `file:` 音频读取均不迁移（不改 `audio_format`/`user_message_content`；音频仍走通用 OpenAI 映射：base64 wav/mp3 → `input_audio`，URL/不支持格式 → 文本引用，`DataBlock` 丢弃）；`reasoning_content` 空串回填同 MODEL-X14。
+- **测试**：`openai::volcengine` 10 条离线测试（provider id/supports、full_registry 路由、空 id 拒绝、api key 三态、baseUrl 默认/无 env 回退/显式覆盖、能力位 knob 默认与覆盖 + 不外泄、`enableThinking` 三态 `thinking` 对象、调用方 `thinking` 优先、assistant thinking → `reasoning_content`（`"\n"` 连接）+ 未知 `reasoning_effort` 透传、stream 默认/显式 false）。
+- **验证**：待主线程统一 `cargo test -p agentscope-extensions-model -j 2` / `cargo check --workspace --all-targets -j 2` / `cargo fmt -p agentscope-extensions-model -- --check`。
+
+### 审查修复（2026-12-26，主线程全面审阅）
+
+- `openai/mod.rs::prepare_body`：per-call `enableThinking` 从 `extra_body` 剥离（creation-time knob 调用期无翻译，否则作为顶层 wire 字段外泄）；非字符串 `vendorRules` 改为显式未知覆盖（不回落按模型名推断，避免 `deepseek-ai/...` 误触 DeepSeek 规则）；新增测试 `siliconflow::tests::per_call_knobs_are_consumed_instead_of_leaking_onto_the_wire`（`openai::siliconflow` 9→10）。
+- 计数订正：`openai::openrouter` 8→9、`openai::volcengine` 9→10（初稿少计 1）。

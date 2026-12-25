@@ -49,7 +49,10 @@ use crate::common::{ReqwestTransport, SharedTransport};
 use crate::dashscope::DashScopeModelProvider;
 use crate::gemini::GeminiModelProvider;
 use crate::ollama::OllamaModelProvider;
-use crate::openai::{OpenAiChatModel, OpenAiProvider, XAiProvider};
+use crate::openai::{
+    OpenAiChatModel, OpenAiProvider, OpenRouterProvider, SiliconFlowProvider, VolcengineProvider,
+    XAiProvider,
+};
 use crate::openai_official::{OpenAIOfficialModelProvider, OpenAIResponsesChatModel};
 use crate::responses::{OpenAiResponsesModel, OpenAiResponsesProvider};
 
@@ -233,6 +236,9 @@ pub fn full_registry(impls: ProtocolImplementations) -> ModelRegistry {
     registry.register(Arc::new(DashScopeModelProvider::new()));
     registry.register(Arc::new(OllamaModelProvider::new()));
     registry.register(Arc::new(XAiProvider::new()));
+    registry.register(Arc::new(SiliconFlowProvider::new()));
+    registry.register(Arc::new(OpenRouterProvider::new()));
+    registry.register(Arc::new(VolcengineProvider::new()));
     // `OpenAiProvider::supports` claims every id: keep it last.
     registry.register(Arc::new(OpenAiProvider::new()));
     registry
@@ -402,7 +408,7 @@ mod tests {
     #[test]
     fn full_registry_registers_every_provider() {
         let registry = full_registry(ProtocolImplementations::full_capability());
-        assert_eq!(registry.len(), 8);
+        assert_eq!(registry.len(), 11);
         for id in [
             "anthropic:claude-sonnet-4-5",
             "openai-official:gpt-5",
@@ -414,6 +420,25 @@ mod tests {
             "openai:gpt-4o",
         ] {
             assert!(registry.can_resolve(id), "registry cannot resolve {id}");
+        }
+        // SiliconFlow / OpenRouter / Volcengine claim only their prefixed ids, and
+        // `can_resolve` probes `supports` with the bare model part (MODEL-48/49/50),
+        // so they are routed through `resolve_with` instead.
+        for (id, model) in [
+            ("siliconflow:Qwen/Qwen3-8B", "Qwen/Qwen3-8B"),
+            (
+                "openrouter:anthropic/claude-3.5-sonnet",
+                "anthropic/claude-3.5-sonnet",
+            ),
+            (
+                "volcengine:doubao-seed-1-6-250615",
+                "doubao-seed-1-6-250615",
+            ),
+        ] {
+            let resolved = registry
+                .resolve_with(id, ModelCreationContext::new("openai", model).api_key("k"))
+                .unwrap_or_else(|error| panic!("registry cannot resolve {id}: {error}"));
+            assert_eq!(resolved.model_name(), model);
         }
     }
 }

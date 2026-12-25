@@ -20,6 +20,9 @@ pub enum Vendor {
     Glm,
     Kimi,
     MiniMax,
+    /// SiliconFlow: selected only by an explicit `vendorRules` knob, never by
+    /// the model name.
+    SiliconFlow,
 }
 
 /// Resolves the vendor family from the model name (longest-prefix style).
@@ -44,10 +47,25 @@ pub fn vendor_for_model(model: &str) -> Option<Vendor> {
 ///
 /// A model without a vendor family is left untouched.
 pub fn apply_vendor_rules(model: &str, body: &mut Value) {
-    let Some(vendor) = vendor_for_model(model) else {
+    apply_vendor_rules_with(model, None, body);
+}
+
+/// Applies the vendor rules for `model`, with an optional explicit vendor name
+/// (the `vendorRules` provider knob) that overrides the model-name inference.
+///
+/// An unknown override applies no rules at all rather than falling back to the
+/// name inference, so a provider opting into its own rules never trips the
+/// DeepSeek/GLM/Kimi/MiniMax rules through a vendor-looking model name
+/// (`deepseek-ai/...`, `Qwen/...`).
+pub fn apply_vendor_rules_with(model: &str, vendor_override: Option<&str>, body: &mut Value) {
+    let vendor = match vendor_override {
+        Some(name) => vendor_for_name(name),
+        None => vendor_for_model(model),
+    };
+    let Some(vendor) = vendor else {
         return;
     };
-    // None of the four vendors documents OpenAI's `strict` tool flag; sending it
+    // None of the five vendors documents OpenAI's `strict` tool flag; sending it
     // is at best ignored and at worst rejected (Java `supportsStrict() == false`).
     strip_strict_tools(body);
     match vendor {
@@ -82,6 +100,30 @@ pub fn apply_vendor_rules(model: &str, body: &mut Value) {
                     .or_insert_with(|| json!(true));
             }
         }
+        Vendor::SiliconFlow => move_max_completion_tokens_to_max_tokens(body),
+    }
+}
+
+/// Resolves an explicit vendor name (the `vendorRules` knob value).
+fn vendor_for_name(name: &str) -> Option<Vendor> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "siliconflow" => Some(Vendor::SiliconFlow),
+        _ => None,
+    }
+}
+
+/// SiliconFlow only accepts `max_tokens` (Java `SiliconFlowFormatter#applyMaxTokens`):
+/// carry a `max_completion_tokens` value over when `max_tokens` is absent, then
+/// drop `max_completion_tokens` unconditionally.
+fn move_max_completion_tokens_to_max_tokens(body: &mut Value) {
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    let Some(value) = map.remove("max_completion_tokens") else {
+        return;
+    };
+    if !value.is_null() && map.get("max_tokens").map_or(true, Value::is_null) {
+        map.insert("max_tokens".to_string(), value);
     }
 }
 
@@ -333,5 +375,45 @@ mod tests {
         assert_eq!(vendor_for_model("moonshot-v1-8k"), Some(Vendor::Kimi));
         assert_eq!(vendor_for_model("abab6.5"), Some(Vendor::MiniMax));
         assert_eq!(vendor_for_model("qwen-max"), None);
+    }
+
+    #[test]
+    fn siliconflow_rules_strip_strict_and_keep_only_max_tokens() {
+        let mut body = wire_body();
+        body["max_completion_tokens"] = json!(256);
+        apply_vendor_rules_with("Qwen/Qwen3-8B", Some("siliconflow"), &mut body);
+        assert!(body["tools"][0]["function"].get("strict").is_none());
+        assert_eq!(body["max_tokens"], json!(256));
+        assert!(body.get("max_completion_tokens").is_none());
+        // The other vendor rules do not apply.
+        assert_eq!(body["temperature"], json!(1.7));
+        assert_eq!(body["tool_choice"], json!("required"));
+    }
+
+    #[test]
+    fn siliconflow_keeps_an_explicit_max_tokens_and_drops_max_completion_tokens() {
+        let mut body = wire_body();
+        body["max_tokens"] = json!(64);
+        body["max_completion_tokens"] = json!(256);
+        apply_vendor_rules_with("Qwen/Qwen3-8B", Some("siliconflow"), &mut body);
+        assert_eq!(body["max_tokens"], json!(64));
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn an_explicit_vendor_override_beats_the_model_name_inference() {
+        let mut body = wire_body();
+        body["messages"] = json!([{"role": "assistant", "content": "a"}]);
+        apply_vendor_rules_with("deepseek-ai/DeepSeek-V3", Some("siliconflow"), &mut body);
+        assert!(
+            body["messages"][0].get("reasoning_content").is_none(),
+            "the DeepSeek backfill must not run under the siliconflow rules: {body}"
+        );
+
+        // An unknown override applies no rules at all.
+        let mut body = wire_body();
+        let expected = body.clone();
+        apply_vendor_rules_with("deepseek-chat", Some("nope"), &mut body);
+        assert_eq!(body, expected);
     }
 }

@@ -80,7 +80,10 @@ pub use dashscope::{
 };
 pub use gemini::{GeminiChatModel, GeminiModelProvider};
 pub use ollama::{OllamaChatModel, OllamaModelProvider, OllamaOptions};
-pub use openai::{default_registry, OpenAiChatModel, OpenAiProvider, XAiProvider};
+pub use openai::{
+    default_registry, OpenAiChatModel, OpenAiProvider, OpenRouterProvider, SiliconFlowProvider,
+    VolcengineProvider, XAiProvider,
+};
 pub use openai_official::{
     default_openai_official_registry, OpenAIOfficialCredential, OpenAIOfficialModelProvider,
     OpenAIResponsesChatModel, OpenAIServerTool, OpenAIServerToolKind, ProxyConfig, ProxyType,
