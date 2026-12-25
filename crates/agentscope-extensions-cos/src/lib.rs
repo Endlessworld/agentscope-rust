@@ -62,6 +62,7 @@ pub use http_object_store::{
     ClockFn, CosHttpConfig, CosHttpObjectStore, CosHttpObjectStoreBuilder,
     DEFAULT_SIGN_EXPIRE_SECS, MAX_DELETE_BATCH, MAX_LIST_KEYS,
 };
+pub use layout::KeyLayoutVersion;
 pub use multipart::{
     MultipartPlan, UploadedPart, DEFAULT_MULTIPART_CONCURRENCY, DEFAULT_MULTIPART_PART_SIZE,
     DEFAULT_MULTIPART_THRESHOLD, MAX_LIST_PARTS, MAX_MULTIPART_PARTS, MAX_MULTIPART_PART_SIZE,

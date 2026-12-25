@@ -229,3 +229,11 @@ harness `DistributedStore` 新增三个可选复合槽位（`base_store` / `sand
 - **修复记录**：`list_keys_filters_prefix_without_reading_values` 计数器基线取 put 之后（put 会读 version sidecar）。
 - **差异**：无。
 - **验证**：`cargo test -p agentscope-extensions-cos --no-fail-fast -j 2` 全绿；联动验证：`cargo test -p agentscope-extensions-jdbc -p agentscope-extensions-mysql -p agentscope-extensions-postgresql -p agentscope-extensions-mongodb -p agentscope-extensions-redis -p agentscope-extensions-cos -p agentscope-extensions-oss --no-fail-fast -j 2` EXIT=0（47 个 test target 全部 ok）；`cargo check --workspace --all-targets -j 2` EXIT=0。
+## 2026-12-26 第七批迁移（batch7）
+
+- **范围**：Java `7078e2329..bec0b4977`，本模块涉及 `f197c8b46`（OSS/COS 命名空间隔离 opt-in V1 布局）。
+- **COS-21（已完成）**：`crates/agentscope-extensions-cos/src/{base_store.rs,layout.rs}`（`lib.rs` 导出 `KeyLayoutVersion`）——`layout::KeyLayoutVersion{V0,V1}`（默认 V0）、`CosStoreBuilder::key_layout`、构造期专用前缀校验（`CosError::Config("V1 requires a dedicated, non-overlapping keyPrefix")`）、`encode_v1`/`decode_v1`/`namespace_prefix_v1`（`{prefix}ns-{hex}.{hex}./`）、V1 `data_key`/`version_key`（`data/k{hex}` / `vers/k{hex}`）、V1 `list_keys`（`list_page` 分页、满页即停、不 sort、前导 `/` 前缀返回空且不发请求）、V1 `search = get_many(list_keys)`、`supports_native_key_listing() = (key_layout == V1)`。
+- **测试**：`layout::tests::v1_namespace_prefixes_and_hex_round_trip`、`base_store::tests::v1_requires_dedicated_prefix`、`base_store::tests::v1_keeps_namespaces_and_v0_objects_separate`（`CountingObjectStore` 增 `lists` 计数：证明满页即停、前导 `/` 不发请求、list_keys 不读 value）。
+- **差异**：V1 `list_keys` 前导 `/` 前缀返回空且不发请求（严格对齐 Java），V0 保持 Rust 既有 `strip_leading_slashes` 归一；`CosDistributedStore::create` 固定 `{prefix}store/` 与 V1 校验冲突，本批不改（Java 亦未改）；Java `encode` 的 `canEncode` 检查无需移植（Rust `&str` 必为合法 UTF-8）。
+- **不变项**：`normalizes_keys()` 仍 `true`；`supports_atomic_session_storage()` 仍默认 `false`；V1 不读、不迁 V0 对象；条件写仍非跨写者原子。
+- **验证**：本子智能体未运行 cargo（主线程统一验证）。

@@ -322,3 +322,12 @@
 |---|---|---|---|---|
 | COS-19 | `bd308edb1`（B3） | 已完成 | `crates/agentscope-extensions-cos/src/base_store.rs`：`normalizes_keys()` 返回 `true` | `normalizes_leading_slashes_in_keys` |
 | COS-20 | `9f5898b5c` | 已完成 | `base_store.rs` 抽 `list_data_keys` + `list_keys`（keys-only，不覆写 `supports_native_key_listing`，保持 false） | `list_keys_filters_prefix_without_reading_values`（修复：计数器基线取 put 之后，put 会读 version sidecar）、`list_keys_paginates_in_key_order_and_excludes_versions` |
+
+### 2026-12-26 第七批迁移（batch7，Java `7078e2329..bec0b4977`）
+
+| 编号 | Java 提交 | 结论 | Rust 位置与说明 | 测试 |
+|---|---|---|---|---|
+| COS-21 | `f197c8b46` | 已完成 | `crates/agentscope-extensions-cos/src/{base_store.rs,layout.rs}`（`lib.rs` 导出 `KeyLayoutVersion`）：可选 V1 布局——`layout::KeyLayoutVersion{V0,V1}`（默认 V0）+ `CosStoreBuilder::key_layout` + 构造期专用前缀校验（`CosError::Config`，消息 `V1 requires a dedicated, non-overlapping keyPrefix`；默认前缀或与 `agentscope/store/` 互含均拒绝）+ `encode_v1`/`decode_v1`/`namespace_prefix_v1`（`{prefix}ns-{hex}.{hex}./`）+ V1 `data_key`/`version_key`（`data/k{hex}` / `vers/k{hex}`，点操作仍 `strip_leading_slashes`）+ V1 `list_keys`（`list_page` 分页、满页即停、不 sort、前导 `/` 前缀返回空且不发请求）+ V1 `search = get_many(list_keys)` + `supports_native_key_listing() = (key_layout == V1)`；V0 行为不变（`list_keys` 仍 `strip_leading_slashes` 归一） | `layout::tests::v1_namespace_prefixes_and_hex_round_trip`、`base_store::tests::v1_requires_dedicated_prefix`、`base_store::tests::v1_keeps_namespaces_and_v0_objects_separate` |
+
+- **差异（与 Java）**：① V1 `list_keys` 前导 `/` 前缀返回空且不发列举请求（严格对齐 Java 断言），V0 保持 Rust 既有 `strip_leading_slashes` 归一（Java V0 原样拼接）；② `CosDistributedStore::create` 固定 `{prefix}store/` 子前缀与 V1 校验冲突，本批不改（Java 亦未改）；③ Java `encode` 的 `canEncode` UTF-8 检查无需移植（Rust `&str` 必为合法 UTF-8）。
+- **不变项**：`normalizes_keys()` 仍 `true`；`supports_atomic_session_storage()` 仍默认 `false`（V1 不启用 Store-backed journal）；V1 不读、不迁 V0 对象。

@@ -1,12 +1,32 @@
 //! Tencent Cloud COS backed [`BaseStore`], mirroring
 //! `io.agentscope.extensions.cos.CosBaseStore`.
 //!
-//! Object key layout:
+//! The default V0 object key layout:
 //!
 //! ```text
 //! {prefix}{ns0}/{ns1}/.../{key}.json     — item data
 //! {prefix}{ns0}/{ns1}/.../{key}.version  — version counter
 //! ```
+//!
+//! V0 flattens namespaces: namespace `["a"]` with key `b/k` and namespace
+//! `["a", "b"]` with key `k` address the same object. [`KeyLayoutVersion::V1`]
+//! (selected with [`CosStoreBuilder::key_layout`]) requires a dedicated,
+//! non-overlapping key prefix and encodes namespace components and keys
+//! separately:
+//!
+//! ```text
+//! {prefix}ns-{hex(ns0)}.{hex(ns1)}.../data/k{hex(key)}  — item data
+//! {prefix}ns-{hex(ns0)}.{hex(ns1)}.../vers/k{hex(key)}  — version counter
+//! ```
+//!
+//! V1 never falls back to V0: it does not read or migrate V0 objects. The
+//! hexadecimal UTF-8 encoding expands object names, which must still fit the
+//! provider's key length limit. Conditional writes are not atomic across writers
+//! in either layout. In V1, `list_keys` lists the exact namespace by encoded key
+//! prefix and stops once the requested page is full (no full listing, no sort),
+//! so it declares native key listing; a prefix starting with `/` matches the
+//! stored spelling literally and therefore lists nothing (V0 strips leading
+//! slashes from the prefix instead).
 //!
 //! **CAS semantics are harness-defined.** `version` starts at 1 and increments on
 //! every successful write; `put_if_version(ns, key, value, 0)` means "write only if
@@ -20,8 +40,9 @@ use agentscope_harness::filesystem::remote::store::{BaseStore, StoreItem, StoreV
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::layout::{
-    namespace_prefix, normalize_prefix, strip_leading_slashes, DEFAULT_STORE_PREFIX, JSON_SUFFIX,
-    VERSION_SUFFIX,
+    decode_v1, encode_v1, namespace_prefix, namespace_prefix_v1, normalize_prefix,
+    strip_leading_slashes, KeyLayoutVersion, DEFAULT_STORE_PREFIX, JSON_SUFFIX, V1_DATA_PREFIX,
+    V1_VERSION_PREFIX, VERSION_SUFFIX,
 };
 use crate::object_store::SharedObjectStore;
 use crate::{CosError, Result};
@@ -31,6 +52,7 @@ use crate::{CosError, Result};
 pub struct CosStore {
     object_store: SharedObjectStore,
     key_prefix: String,
+    key_layout: KeyLayoutVersion,
     write_lock: Arc<AsyncMutex<()>>,
 }
 
@@ -38,6 +60,7 @@ impl std::fmt::Debug for CosStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CosStore")
             .field("key_prefix", &self.key_prefix)
+            .field("key_layout", &self.key_layout)
             .finish_non_exhaustive()
     }
 }
@@ -52,21 +75,39 @@ impl CosStore {
     }
 
     fn data_key(&self, namespace: &[String], key: &str) -> String {
-        format!(
-            "{}{}{}",
-            namespace_prefix(&self.key_prefix, namespace),
-            strip_leading_slashes(key),
-            JSON_SUFFIX
-        )
+        let normalized = strip_leading_slashes(key);
+        match self.key_layout {
+            KeyLayoutVersion::V0 => format!(
+                "{}{}{}",
+                namespace_prefix(&self.key_prefix, namespace),
+                normalized,
+                JSON_SUFFIX
+            ),
+            KeyLayoutVersion::V1 => format!(
+                "{}{}{}",
+                namespace_prefix_v1(&self.key_prefix, namespace),
+                V1_DATA_PREFIX,
+                encode_v1(normalized)
+            ),
+        }
     }
 
     fn version_key(&self, namespace: &[String], key: &str) -> String {
-        format!(
-            "{}{}{}",
-            namespace_prefix(&self.key_prefix, namespace),
-            strip_leading_slashes(key),
-            VERSION_SUFFIX
-        )
+        let normalized = strip_leading_slashes(key);
+        match self.key_layout {
+            KeyLayoutVersion::V0 => format!(
+                "{}{}{}",
+                namespace_prefix(&self.key_prefix, namespace),
+                normalized,
+                VERSION_SUFFIX
+            ),
+            KeyLayoutVersion::V1 => format!(
+                "{}{}{}",
+                namespace_prefix_v1(&self.key_prefix, namespace),
+                V1_VERSION_PREFIX,
+                encode_v1(normalized)
+            ),
+        }
     }
 
     /// Read the version counter; a missing or malformed counter reads as `0`.
@@ -89,6 +130,55 @@ impl CosStore {
         };
         data_keys.sort();
         data_keys
+    }
+
+    /// Walks `object_prefix` page by page, decoding keys under `data_prefix`, and
+    /// stops as soon as `limit` keys are collected (Java `listObjectKeys`).
+    ///
+    /// `skip` counts only selected keys; foreign objects that do not decode are
+    /// skipped without counting. Encoded names are ASCII, so the provider's stable
+    /// order is the decoded byte order; no full listing and no sort.
+    async fn list_object_keys(
+        &self,
+        object_prefix: &str,
+        data_prefix: &str,
+        skip: usize,
+        limit: usize,
+    ) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut skip = skip;
+        let mut token: Option<String> = None;
+        loop {
+            let page = match self
+                .object_store
+                .list_page(object_prefix, token.as_deref(), 0)
+                .await
+            {
+                Ok(page) => page,
+                Err(_) => return Vec::new(),
+            };
+            for object_key in page.keys {
+                let Some(selected) = object_key
+                    .strip_prefix(object_prefix)
+                    .and_then(|_| object_key.get(data_prefix.len()..))
+                    .and_then(decode_v1)
+                else {
+                    continue;
+                };
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                keys.push(selected);
+                if keys.len() == limit {
+                    return keys;
+                }
+            }
+            match page.next_continuation_token {
+                Some(next) if !next.is_empty() => token = Some(next),
+                _ => return keys,
+            }
+        }
     }
 
     /// Runs a future to completion from synchronous code.
@@ -134,6 +224,7 @@ impl CosStore {
 pub struct CosStoreBuilder {
     object_store: Option<SharedObjectStore>,
     key_prefix: Option<String>,
+    key_layout: KeyLayoutVersion,
 }
 
 impl CosStoreBuilder {
@@ -147,13 +238,29 @@ impl CosStoreBuilder {
         self
     }
 
+    /// Selects the layout. V1 requires a dedicated prefix not used by any V0 store.
+    pub fn key_layout(mut self, key_layout: KeyLayoutVersion) -> Self {
+        self.key_layout = key_layout;
+        self
+    }
+
     pub fn build(self) -> Result<CosStore> {
         let object_store = self
             .object_store
             .ok_or_else(|| CosError::Config("object_store must not be null".to_string()))?;
+        let key_prefix = normalize_prefix(self.key_prefix.as_deref(), DEFAULT_STORE_PREFIX);
+        if self.key_layout == KeyLayoutVersion::V1
+            && (key_prefix.starts_with(DEFAULT_STORE_PREFIX)
+                || DEFAULT_STORE_PREFIX.starts_with(key_prefix.as_str()))
+        {
+            return Err(CosError::Config(
+                "V1 requires a dedicated, non-overlapping keyPrefix".to_string(),
+            ));
+        }
         Ok(CosStore {
             object_store,
-            key_prefix: normalize_prefix(self.key_prefix.as_deref(), DEFAULT_STORE_PREFIX),
+            key_prefix,
+            key_layout: self.key_layout,
             write_lock: Arc::new(AsyncMutex::new(())),
         })
     }
@@ -230,6 +337,10 @@ impl BaseStore for CosStore {
     }
 
     fn search(&self, namespace: &[String], limit: usize, offset: usize) -> Vec<StoreItem> {
+        if self.key_layout == KeyLayoutVersion::V1 {
+            let keys = self.list_keys(namespace, None, limit, offset);
+            return self.get_many(namespace, &keys);
+        }
         let ns = namespace.to_vec();
         let prefix = namespace_prefix(&self.key_prefix, &ns);
         self.block_on(async move {
@@ -275,6 +386,23 @@ impl BaseStore for CosStore {
         if limit == 0 {
             return Vec::new();
         }
+        if self.key_layout == KeyLayoutVersion::V1 {
+            // Point operations strip leading slashes, but listing matches stored spelling.
+            let raw_prefix = prefix.unwrap_or("");
+            if raw_prefix.starts_with('/') {
+                return Vec::new();
+            }
+            let data_prefix = format!(
+                "{}{}",
+                namespace_prefix_v1(&self.key_prefix, namespace),
+                V1_DATA_PREFIX
+            );
+            let object_prefix = format!("{data_prefix}{}", encode_v1(raw_prefix));
+            return self.block_on(async move {
+                self.list_object_keys(&object_prefix, &data_prefix, offset, limit)
+                    .await
+            });
+        }
         // Object keys strip leading slashes from the item key (see `data_key`), so the
         // prefix must be stripped too or `/notes/` never matches object `notes/…`.
         let key_prefix = strip_leading_slashes(prefix.unwrap_or(""));
@@ -304,6 +432,12 @@ impl BaseStore for CosStore {
             }
             keys
         })
+    }
+
+    /// Only V1 lists an exact namespace by encoded key prefix; V0 lists by physical
+    /// `{namespace}{prefix}` spelling and stays `false`.
+    fn supports_native_key_listing(&self) -> bool {
+        self.key_layout == KeyLayoutVersion::V1
     }
 
     fn delete(&self, namespace: &[String], key: &str) {
@@ -341,6 +475,13 @@ mod tests {
             serde_json::Value::String(content.to_string()),
         );
         m
+    }
+
+    fn content(item: &StoreItem) -> &str {
+        item.value
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
     }
 
     fn store() -> CosStore {
@@ -491,6 +632,7 @@ mod tests {
     struct CountingObjectStore {
         inner: InMemoryCosObjectStore,
         gets: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -513,6 +655,7 @@ mod tests {
         }
 
         async fn list_prefix(&self, prefix: &str) -> crate::Result<Vec<String>> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.list_prefix(prefix).await
         }
     }
@@ -522,6 +665,7 @@ mod tests {
         let backend = Arc::new(CountingObjectStore {
             inner: InMemoryCosObjectStore::new(),
             gets: std::sync::atomic::AtomicUsize::new(0),
+            lists: std::sync::atomic::AtomicUsize::new(0),
         });
         let shared: SharedObjectStore = backend.clone();
         let s = CosStore::builder().object_store(shared).build().unwrap();
@@ -572,5 +716,141 @@ mod tests {
             vec!["notes/a.md", "notes/b.txt"]
         );
         assert_eq!(s.list_keys(&ns(), Some("/other"), 10, 0), vec!["other.md"]);
+    }
+
+    /// V1 requires a prefix that does not overlap the default base-store prefix.
+    #[test]
+    fn v1_requires_dedicated_prefix() {
+        let shared = || InMemoryCosObjectStore::new().shared();
+        for prefix in [None, Some("agentscope/store/"), Some("agentscope/")] {
+            let mut builder = CosStore::builder()
+                .object_store(shared())
+                .key_layout(KeyLayoutVersion::V1);
+            if let Some(prefix) = prefix {
+                builder = builder.key_prefix(prefix);
+            }
+            let err = builder.build().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("V1 requires a dedicated, non-overlapping keyPrefix"),
+                "prefix {prefix:?} should be rejected, got {err}"
+            );
+        }
+        assert!(CosStore::builder()
+            .object_store(shared())
+            .key_prefix("test/store-v1/")
+            .key_layout(KeyLayoutVersion::V1)
+            .build()
+            .is_ok());
+    }
+
+    /// V1 encodes namespace components and keys separately under a dedicated prefix,
+    /// so it neither reads nor collides with V0 objects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v1_keeps_namespaces_and_v0_objects_separate() {
+        let backend = Arc::new(CountingObjectStore {
+            inner: InMemoryCosObjectStore::new(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let legacy_backend: SharedObjectStore = backend.clone();
+        let exact_backend: SharedObjectStore = backend.clone();
+        let store = CosStore::builder()
+            .object_store(legacy_backend)
+            .build()
+            .unwrap();
+        let exact = CosStore::builder()
+            .object_store(exact_backend)
+            .key_prefix("test/store-v1/")
+            .key_layout(KeyLayoutVersion::V1)
+            .build()
+            .unwrap();
+
+        let parent = vec!["a".to_string()];
+        let child = vec!["a".to_string(), "b".to_string()];
+        let slash_component = vec!["a/b".to_string()];
+        store.put(&child, "/k", value("legacy"));
+        assert_eq!(content(&store.get(&parent, "b/k").unwrap()), "legacy");
+        assert!(exact.get(&child, "k").is_none());
+        assert!(!store.supports_native_key_listing());
+        assert!(exact.supports_native_key_listing());
+        assert!(!exact.supports_atomic_session_storage());
+
+        exact.put(&parent, "//b/k", value("parent"));
+        exact.put(&parent, "b/k-extra", value("extra"));
+        exact.put(&child, "k", value("child"));
+        exact.put(&slash_component, "k", value("slash"));
+        assert_eq!(
+            backend
+                .inner
+                .list_prefix("test/store-v1/ns-61./data/k622f")
+                .await
+                .unwrap(),
+            vec![
+                "test/store-v1/ns-61./data/k622f6b".to_string(),
+                "test/store-v1/ns-61./data/k622f6b2d6578747261".to_string(),
+            ]
+        );
+
+        let lists_before = backend.lists.load(std::sync::atomic::Ordering::SeqCst);
+        let gets_before = backend.gets.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            exact.list_keys(&parent, Some("b/"), 1, 1),
+            vec!["b/k-extra"]
+        );
+        assert_eq!(
+            exact.list_keys(&parent, None, 10, 0),
+            vec!["b/k", "b/k-extra"]
+        );
+        assert_eq!(
+            backend.lists.load(std::sync::atomic::Ordering::SeqCst),
+            lists_before + 2,
+            "each V1 list_keys call walks one page"
+        );
+        assert_eq!(
+            backend.gets.load(std::sync::atomic::Ordering::SeqCst),
+            gets_before,
+            "list_keys must not read item values"
+        );
+
+        assert_eq!(content(&exact.get(&parent, "b/k").unwrap()), "parent");
+        assert_eq!(content(&exact.search(&child, 10, 0)[0]), "child");
+        assert_eq!(content(&exact.get(&slash_component, "k").unwrap()), "slash");
+        assert!(exact.put_if_version(&parent, "/b/k", value("updated"), 1));
+        exact.delete(&child, "/k");
+        assert!(exact.get(&child, "k").is_none());
+        assert_eq!(exact.get(&parent, "b/k").unwrap().version, 2);
+        assert_eq!(content(&store.get(&child, "/k").unwrap()), "legacy");
+
+        // A full page stops the listing; the provider order is not re-sorted.
+        let lists_before = backend.lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(exact.list_keys(&parent, Some("b/"), 1, 0), vec!["b/k"]);
+        assert_eq!(
+            backend.lists.load(std::sync::atomic::Ordering::SeqCst),
+            lists_before + 1,
+            "V1 listing stops once the requested page is full"
+        );
+
+        // Listing matches the stored spelling, so a leading-slash prefix lists nothing
+        // and issues no listing request.
+        let lists_before = backend.lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(exact.list_keys(&parent, Some("/"), 10, 0).is_empty());
+        assert!(exact.list_keys(&parent, Some("/b/"), 10, 0).is_empty());
+        assert_eq!(
+            backend.lists.load(std::sync::atomic::Ordering::SeqCst),
+            lists_before
+        );
+
+        // The empty namespace and the empty component are distinct addresses.
+        let unicode_key = "资料/🧪.json";
+        let empty_component = vec![String::new()];
+        exact.put(&[], unicode_key, value("root"));
+        exact.put(&empty_component, unicode_key, value("empty component"));
+        assert_eq!(exact.list_keys(&[], Some("资料/"), 1, 0), vec![unicode_key]);
+        assert_eq!(content(&exact.get(&[], unicode_key).unwrap()), "root");
+        assert_eq!(
+            content(&exact.get(&empty_component, unicode_key).unwrap()),
+            "empty component"
+        );
     }
 }

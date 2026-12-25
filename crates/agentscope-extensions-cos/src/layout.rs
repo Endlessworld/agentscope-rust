@@ -100,6 +100,76 @@ pub fn namespace_prefix(key_prefix: &str, namespace: &[String]) -> String {
     sb
 }
 
+/// Physical object layout in the bucket (mirrors Java `KeyLayoutVersion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyLayoutVersion {
+    /// Default layout: namespace components and key are joined with `/`, which
+    /// flattens namespaces (`["a"] + "b/k"` and `["a", "b"] + "k"` share one object).
+    #[default]
+    V0,
+    /// Opt-in layout: namespace components and keys are hex-encoded separately
+    /// under a dedicated, non-overlapping prefix, so each namespace and key has
+    /// its own address.
+    V1,
+}
+
+/// Marks the V1 namespace component prefix: `{keyPrefix}ns-{hex}.{hex}./`.
+pub const V1_NAMESPACE_MARKER: &str = "ns-";
+
+/// V1 data object prefix inside a namespace.
+pub const V1_DATA_PREFIX: &str = "data/k";
+
+/// V1 version object prefix inside a namespace.
+pub const V1_VERSION_PREFIX: &str = "vers/k";
+
+/// Hex-encodes a V1 namespace component or key (lowercase, no separator).
+pub fn encode_v1(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Decodes a V1 hex segment, rejecting spellings that would not round-trip to the
+/// same address (uppercase hex, odd length, invalid UTF-8, leading `/`).
+pub fn decode_v1(encoded: &str) -> Option<String> {
+    if encoded.len() % 2 != 0
+        || !encoded
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        bytes.push((hi * 16 + lo) as u8);
+    }
+    let key = String::from_utf8(bytes).ok()?;
+    // Reject foreign objects whose spelling would not round-trip to the same address.
+    if key.starts_with('/') || encode_v1(&key) != encoded {
+        return None;
+    }
+    Some(key)
+}
+
+/// Builds `{prefix}ns-{hex}.{hex}./` for the V1 base-store namespace layout.
+///
+/// An empty namespace yields `{prefix}ns-/` and `[""]` yields `{prefix}ns-./`,
+/// which are distinct addresses.
+pub fn namespace_prefix_v1(key_prefix: &str, namespace: &[String]) -> String {
+    let mut sb = String::from(key_prefix);
+    sb.push_str(V1_NAMESPACE_MARKER);
+    for component in namespace {
+        sb.push_str(&encode_v1(component));
+        sb.push('.');
+    }
+    sb.push('/');
+    sb
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +248,41 @@ mod tests {
             namespace_prefix("agentscope/store/", &[String::from("a"), String::from("b")]),
             "agentscope/store/a/b/"
         );
+    }
+
+    #[test]
+    fn v1_namespace_prefixes_and_hex_round_trip() {
+        assert_eq!(
+            namespace_prefix_v1("test/store-v1/", &[]),
+            "test/store-v1/ns-/"
+        );
+        assert_eq!(
+            namespace_prefix_v1("test/store-v1/", &[String::from("")]),
+            "test/store-v1/ns-./"
+        );
+        assert_eq!(
+            namespace_prefix_v1("test/store-v1/", &[String::from("a")]),
+            "test/store-v1/ns-61./"
+        );
+        assert_eq!(
+            namespace_prefix_v1("test/store-v1/", &[String::from("a"), String::from("b")]),
+            "test/store-v1/ns-61.62./"
+        );
+        assert_eq!(
+            namespace_prefix_v1("test/store-v1/", &[String::from("a/b")]),
+            "test/store-v1/ns-612f62./"
+        );
+
+        assert_eq!(encode_v1("b/k"), "622f6b");
+        assert_eq!(decode_v1("622f6b").as_deref(), Some("b/k"));
+        assert_eq!(decode_v1("").as_deref(), Some(""));
+        // Uppercase hex, odd length, invalid UTF-8 and a decoded leading slash do not
+        // round-trip to the same address and are rejected.
+        assert_eq!(decode_v1("622F6B"), None);
+        assert_eq!(decode_v1("622f6"), None);
+        assert_eq!(decode_v1("ff"), None);
+        assert_eq!(decode_v1("zz"), None);
+        assert_eq!(decode_v1("2f6b"), None);
     }
 
     #[test]
