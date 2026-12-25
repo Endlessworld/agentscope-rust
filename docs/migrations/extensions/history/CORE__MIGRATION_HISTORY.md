@@ -190,3 +190,10 @@
 
 - **改动位置**：仅测试。`crates/agentscope-core/src/message/msg.rs` 新增内联 `mod tests`：`chat_usage_does_not_mutate_metadata`、`chat_usage_prefers_the_usage_field_over_metadata`。生产逻辑 `chat_usage()` 本就只读解析，`Msg` 也未实现 `Hash`，无需改动。
 - **差异/简化**：无（与 Java 修复后语义一致）。
+
+### CORE-51：provider-neutral classifier SPI（Java `56bce3d19`，`#4971`）
+
+- **裁定**：本批立项（接口先行，无适配器消费）；落点 `crates/agentscope-core/src/model/classifier.rs` + `model/mod.rs` 导出；开放答案类型用 `ClassifierAnswer: Send + Sync + Any` + `answer_as::<T>()` downcast（保留扩展题型）；构造期校验全部 `try_new -> Result` + 私有字段，禁止 panic/unwrap，错误 `Error::Other`。
+- **改动位置**：`crates/agentscope-core/src/model/classifier.rs`（新增，8 类等价类型）、`crates/agentscope-core/src/model/mod.rs`（`pub mod classifier;` + `pub use`：`ChoiceAnswer`/`ChoiceQuestion`/`ClassifierAnswer`/`ClassifierInput`/`ClassifierModel`/`ClassifierQuestion`/`ClassifierRequest`/`ClassifierResponse`/`RefusalAnswer`）。
+- **测试**：`model::classifier::tests` 13 条（移植 Java `ClassifierModelTest` 7 个用例 + `ClassifierValidationTest` 校验语义）；`cargo test -p agentscope-core --lib model::classifier` → 13 passed。
+- **已知差异**：`ClassifierResponse` 无 `Clone`/`PartialEq`/`Debug`（`Box<dyn ClassifierAnswer>`）；questions/answers/criteria/probabilities 用 `BTreeMap`（字典序，Java 插入序）；options/JSON 保序；Java NPE 在 Rust 不可表达；`ClassCastException` → `Err`；无 KV cache 影响、无新依赖。
