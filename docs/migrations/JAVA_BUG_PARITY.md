@@ -424,6 +424,8 @@
 
 小计：**存在 8 / 部分存在 16 / 不存在 23 / 不适用 3**。
 
+> 口径注（2026-12-31）：本节 #2003 已随 `rust-mcp-sdk` 2.4.0 升级闭环，现存 **存在 7 / 不存在 24**，原分轮数字保留为审查时点快照。
+
 ### 4.1 汇总
 
 | Issue | 标题（简） | 结论 | 关键 Rust 位置 |
@@ -479,7 +481,7 @@
 | #1898 | 智能体能 execute 删除 workspace/他用户文件 | **存在** | `core/src/tool/dangerous.rs:44-51` |
 | #1896 | 多用户不安全 & 后台任务空 ctx | 部分存在 | `harness/src/agent/bus/workspace_message_bus.rs:43-62` |
 
-### 4.2 存在的 8 条
+### 4.2 存在的 8 条（#2003 已关闭，现存 7 条）
 
 - **#1898（最严重，安全）** `DANGEROUS_COMMANDS` 已被**置空**（`core/src/tool/dangerous.rs:44-51`，注释称改由人工审批保障），`is_dangerous_command` 恒 false；默认 `LocalFsMode::Unrestricted` + 默认 `PermissionContextState` trivial 直接 allow（`react_agent.rs:4906-4912`）→ `execute` 可 `rm -rf .agentscope/workspace`、`rm -rf ../other-user`，文件工具也能写任意绝对路径。
 - **#2065** 未配置 filesystem 时 `cwd = self.cwd.or(std::env::current_dir())` 并 `LocalFilesystem::new(cwd)`（`harness_agent.rs:2140-2172`），而 `LocalFilesystem::new` = `Unrestricted`（`local.rs:194`）→ agent 可读 `C:\Users\...`、IDE 模块目录、部署目录。与 #3258 同一根因（默认模式），区别是这里连 spec 都没配。
@@ -524,7 +526,7 @@
 3. **#2091 / #2918 / #2182** `.agentscope/` 不在远程路由，且 journal storage 用 `RuntimeContext::new()` → 分布式部署下会话历史永久落本地。
 4. **#1896-Bug2 / #1587 / #2266** 三处 `RuntimeContext::default()` 破坏命名空间路由，修法一致。
 5. **#1578 / #1577 / #1700** 子 agent 不继承 middleware、不随父取消、不传上下文 —— 同一族「治理/身份没传下去」。
-6. **#2003** MCP streamable transport 硬编码 `standalone=true`，无配置出口。
+6. **#2003** ~~MCP streamable transport 硬编码 `standalone=true`，无配置出口~~（2026-12-31 已关闭，SDK 2.4.0）。
 7. **#1602 / #2441 / #2653** skill 与工具治理接线缺失（allow 列表能删掉 skill 工具、DB 技能库只读、按需披露未接线）。
 
 ---
@@ -840,6 +842,8 @@
 | **不存在** | 120 | 38.6% |
 | **不适用** | 40 | 12.9% |
 | 合计 | 311 | 100% |
+
+> 注：轮 4 的 #2003 于 2026-12-31（`rust-mcp-sdk` 2.4.0）关闭，现口径为 **存在 65 / 不存在 121**；上表为分轮审查时点快照。
 
 ### 分布特征
 

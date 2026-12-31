@@ -253,3 +253,12 @@ cargo test  -p agentscope-extensions-higress   # EXIT=0
 - 新增 `search_tool(required)`、`assert_search_schema(toolkit, required)` 与测试 `same_name_mcp_refresh_exposes_the_last_successfully_listed_input_schema`：唯一工具 `search`，`scope` 可选 → 必填 → `tools/list` 失败一次（断言 `register_mcp_client` 返回 `Err` 且上次成功 schema 未被清除）→ 同列表重试（必填）→ 回到可选；每步断言 `tool_schemas()` 只有 1 个 `search`、`parameters["properties"] == {"scope":{"type":"string"}}`、`parameters["required"]` 为 `[]` / `["scope"]`；末尾断言 source 未关闭（`was_initialized()`、`initialize_calls()==5`、`list_calls()==5`）。
 - 已知差异（只记录不改）：harness 桥接 `crates/agentscope-harness/src/agent/mcp.rs:363` 的 `try_bridge_mcp_tools_to_toolkit` 以 `let Ok(tools) = manager.list_tools(&client_id).await else { continue; };` 吞掉 `tools/list` 失败并返回部分计数，与 Java「失败抛错且保留上次 schema」不一致；higress 路径（`register_mcp_client`）成立。改它属行为变更（影响调用方），本次不改。
 - 用例数：`toolkit.rs` 14 → 15，crate 合计 69 → 70（待主线程 `cargo test -p agentscope-extensions-higress -j 2` 实测）。
+
+## 11. 执行记录（2026-12-31）— rust-mcp-sdk 1.0.1 → 2.4.0（MCP 2026-07-28 stateless）
+
+- 依赖：`rust-mcp-sdk` v1.0.1 → **v2.4.0**（`default-features = false`）；harness features 改为 `client`/`stdio`/`macros`/`transport-sse-client-reqwest`/`transport-streamable-http-client-reqwest`；删除独立 `rust-mcp-transport`（sdk 2.4.0 重新导出）。
+- `client.rs`：`convert_to_mcp_tool` / `mcp_tool_info_to_tool` 删 `execution: None`；`build_input_schema` 全量扁平转发（`$schema` 取出、删 `type`、其余进 `extra`）；`build_output_schema` → `ToolOutputSchema { schema, extra }`；`call_tool_with_meta` 解码改用 `agentscope_harness::agent::call_tool_result_from_value`（缺 `resultType` 补 `complete`）；`list_tool_specs` 文档更新。
+- `toolkit.rs`：`tool_parameters` 读 `raw_schema` 缺失时回退 `tool.input_schema.extra` 的 properties/required；测试构造改 `ToolInputSchema::new(None, Some(extra))` 并删 `execution: None`；`FakeSource::call_tool` / `render_call_result_keeps_image_blocks` 用 `call_tool_result_from_value`。
+- `search_result.rs`：`parse_from_structured_content(&Value)`；测试 helper 先补 `resultType` 再 `from_value`。
+- 已闭环：HIGRESS-X08（2.4.0 `ToolInputSchema`/`ToolOutputSchema` 全量转发）、HIGRESS-X09（`resultType` 必填由 helper 补 `complete`）。详见 `HIGRESS__GAP_TRACKER.md` 更正段。
+- 验证（主线程实测）：`cargo test -p agentscope-extensions-higress --lib` → **70 passed / 0 failed**；`cargo check --workspace --all-targets -j 2` EXIT=0；`cargo fmt --all -- --check` 干净。
