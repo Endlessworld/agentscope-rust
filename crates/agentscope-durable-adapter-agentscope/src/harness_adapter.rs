@@ -1987,7 +1987,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            refused.expect_err("known outcome cannot be acknowledged").code(),
+            refused
+                .expect_err("known outcome cannot be acknowledged")
+                .code(),
             agentscope_durable::ErrorCode::Invalid
         );
     }

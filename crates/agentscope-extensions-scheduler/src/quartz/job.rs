@@ -125,9 +125,18 @@ pub(crate) fn spawn_job(
             }
             ScheduleMode::CRON => {
                 // Only reachable with a plan: `schedule_runtime` parses the cron
-                // expression before registering the task.
+                // expression before registering the task. If a plan is nevertheless absent
+                // the loop must not fail silently: record a structured error on the task
+                // (scheduler id + task name, never the input message) and surface it through
+                // its status (SCHED-25).
                 let Some(plan) = task.cron_plan().cloned() else {
-                    tracing::error!("CRON schedule without a parsed expression");
+                    let message = format!(
+                        "Unresolved cron trigger for scheduler '{}' task '{}': no parsed expression",
+                        ctx.scheduler_id,
+                        task.name()
+                    );
+                    tracing::error!("{message}");
+                    task.mark_error(message);
                     task.cancelled().await;
                     return;
                 };
@@ -389,6 +398,62 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 10, 31, 10, 0, 4).unwrap()
         );
         assert!(!resumed.missed);
+    }
+
+    #[tokio::test]
+    async fn a_cron_task_without_a_parsed_plan_is_marked_as_error() {
+        // SCHED-25: a CRON-mode task whose plan did not parse must not fail silently.
+        use crate::common::config::{RuntimeAgentConfig, ScheduleMode};
+        use crate::common::scheduler::NoopSchedulerLock;
+        use crate::quartz::{QuartzScheduleAgentTask, TaskStatus};
+        use crate::test_support::{stub_model, EchoFactory};
+
+        let schedule = ScheduleConfig::builder()
+            .cron("0 0 8 * * ?")
+            .build()
+            .unwrap();
+        assert_eq!(schedule.schedule_mode(), ScheduleMode::CRON);
+        let runtime = Arc::new(
+            RuntimeAgentConfig::builder()
+                .name("A")
+                .model_name("m")
+                .sys_prompt("sys")
+                .model(stub_model("ok"))
+                .build()
+                .unwrap(),
+        );
+        // `cron: None`: the job loop sees CRON mode with no parsed plan.
+        let task = Arc::new(QuartzScheduleAgentTask::new(
+            runtime,
+            schedule.clone(),
+            "A".to_string(),
+            Arc::new(EchoFactory),
+            None,
+            None,
+        ));
+        let ctx = JobContext {
+            scheduler_id: "sched-1".to_string(),
+            lock: Arc::new(NoopSchedulerLock::new()),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let _handle = spawn_job(ctx, task.clone(), schedule);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while task.status() != TaskStatus::Error {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the job loop never recorded a structured failure"
+            );
+            tokio::task::yield_now().await;
+        }
+        let message = task
+            .last_error_message()
+            .expect("a structured error message is recorded");
+        assert!(message.contains("sched-1"), "{message}");
+        assert!(message.contains('A'), "{message}");
+
+        // The loop is waiting for a cancel after recording the failure.
+        task.shutdown();
     }
 
     #[test]

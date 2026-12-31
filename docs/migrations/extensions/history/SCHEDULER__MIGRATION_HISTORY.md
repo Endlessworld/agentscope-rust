@@ -513,3 +513,10 @@ cargo build -p agentscope-extensions-scheduler
 - **测试**：`a_missing_system_prompt_still_runs`、`empty_or_blank_system_prompt_still_runs`、`blank_name_fails_with_the_java_message`。
 - **验证**：scheduler 全部测试通过（lib 608 passed）。
 - **差异/简化**：无；tracker 内「run_with 先校验 name/sysPrompt」的旧描述已就地补注（§2.0 / §2.2 / §3.1）。
+
+## 2026-12-31 SCHED-25（Quartz 未解析 CRON 的结构化失败出口）
+
+- **改动位置**：`crates/agentscope-extensions-scheduler/src/quartz/task.rs`（`last_error_message` + `mark_error` + `last_error_message()`；成功执行清空错误信息）；`quartz/job.rs`（`spawn_job` 的 CRON `None` 分支改 `mark_error(...)`，文案含 scheduler id + task name，不含输入消息）。
+- **测试**：`quartz::job::tests::a_cron_task_without_a_parsed_plan_is_marked_as_error`。
+- **验证**：`cargo test -p agentscope-extensions-scheduler --lib -j 2` → 126 passed / 0 failed。
+- **差异**：Java `JobExecutionException`（携带 jobKey、三个 Quartz flag 全 false）在 Rust 无对应异常通道；以任务状态 `TaskStatus::Error` + `last_error_message()` 作为可观测出口（与 SCHED-D03「不做集群回读」不冲突）。

@@ -1058,29 +1058,12 @@ impl AcpCodingAgent {
         if super::session::is_recorded_on_disk(&cwd, session_id) {
             return true;
         }
-        let agent = match &self.session_factory {
-            Some(factory) => factory(SessionBuild {
-                cwd: cwd.clone(),
-                session_id: session_id.to_string(),
-                client_support: self.client_support.clone(),
-                elicitation_slot: Arc::new(Mutex::new(None)),
-                system_prompt: None,
-                additional_directories: Vec::new(),
-                subagent_events: None,
-                client_slot: None,
-                permission_store: None,
-                subagent_agents: None,
-                subagent_mode: None,
-                subagent_nesting: self.subagent_nesting,
-                // Probing agents never run tools: a throwaway registry keeps the field total.
-                processes: agentscope_core::tool::ProcessRegistry::new(),
-                // Probing agents never run tools: a throwaway registry keeps the field total.
-                tool_metadata_registry: Arc::new(
-                    agentscope_core::tool::metadata_registry::ToolMetadataRegistry::default(),
-                ),
-            }),
-            None => (self.model_factory)(cwd.clone(), session_id.to_string().as_str()),
-        };
+        // The `session/list` catalog agent is already built for this workspace (and cached,
+        // bounded by `MAX_CATALOG_AGENTS`); reusing it avoids building a throwaway full
+        // `HarnessAgent` on every probe (ACP-07). The journal identity comes from the
+        // `context` (it outranks the agent's own session id), so this reads the probed
+        // session, not the synthetic catalog id.
+        let agent = self.catalog_agent(&cwd);
         let context =
             agentscope_core::agent::RuntimeContext::new().with_session_id(session_id.to_string());
         match agent.session_log(&context).await {
@@ -1569,7 +1552,15 @@ impl AcpCodingAgent {
                     let mut session = match a_prompt.get_session(&sid) {
                         Some(s) => s,
                         None => {
-                            return responder.respond(PromptResponse::new(StopReason::Refusal));
+                            // An unknown session is a closed JSON-RPC error, not a refusal
+                            // turn: v2 already answers `session_not_found` here (`-32002`)
+                            // (ACP-06).
+                            return responder.respond_with_error(
+                                agent_client_protocol::v1::schema::Error::session_not_found(
+                                    sid.clone(),
+                                )
+                                .into(),
+                            );
                         }
                     };
                     // Bind the live client connection so Ask tool calls can push

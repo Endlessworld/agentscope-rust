@@ -100,7 +100,7 @@
 | **MCP-over-ACP（`mcp/message`）** | 已完成 | 已完成 | ACP2-07 / ACP2-14 | 服务端：`AcpTransport{V1,V2}`，`session.rs::connect_mcp_acp` 为 v2 构造 `McpAcpConnection::new_v2`；客户端：v2 连接注册 `mcp/message`（SDK 要求传 params parser）并在 `_connectV2` 里 `_createClientMcp(conn.agent)` |
 | **`session.mcp.acp` 广告** | 已完成 | 一致 | ACP2-07 / ACP2-14 | 桥接在 v2 真正可用，`convert.rs` 的 `acp` 映射因此诚实（测试 `acp_v2_mcp_test` 断言广告 + 真实 `tools/list` 往返）。客户端：TS SDK 2.12 的 v2 `McpCapabilities` 无 `acp` 字段会丢弃，`convert.rs` 同时镜射 `session.mcp._meta["io.animus/mcpAcp"]=true`，前端以 `acp ?? _meta` 判定 |
 | **v2 能力广告可见性** | 已完成 | 一致 | ACP2-15 | 服务端把 unstable 能力镜射到 `_meta`：`capabilities._meta["io.animus/caps"]=["providers","authStatus"]`、`session._meta["io.animus/sessionCaps"]=["delete","additionalDirectories","systemPrompt","fork","archive","status","title","options"]`。原因：TS SDK 2.12 用 zod 白名单解析，`options`/`archive`/`status`/`title`/`auth.status`/`providers` 全被丢弃；客户端 `readV2AgentCaps` 合并 `_meta` 与标准字段两路来源 |
-| MCP 连接收尾（`mcp/disconnect`） | 待办（`ACP-02`） | 未开始 | — | v1 遗留缺口 |
+| MCP 连接收尾（`mcp/disconnect`） | 设计决定（不迁移，`ACP-02`） | 不适用 | — | 规范无该握手（`mcp/message` 即每次请求），无对应实现 |
 
 ### 2.6 认证与供应商
 
@@ -236,18 +236,18 @@
 | 编号 | 主题 | 结论 |
 |---|---|---|
 | ACP-01 | `running` 状态无上限等待 | 已完成（`closed`/`cancel_epoch` 轮询臂；无进展看门狗按裁定不做） |
-| ACP-02 | MCP 连接生命周期未收尾 | **仍待办**（v1 遗留） |
+| ACP-02 | MCP 连接生命周期未收尾 | **设计决定（不迁移）/ 无落点**（2026-12-31 核算）：SDK schema 1.25 与 RFD「MCP-over-ACP: Stateless MCP Requests over ACP」无 connect/disconnect 握手（`mcp_over_acp.rs` 模块文档；`mcp/message` 每次调用即一轮），`connect_mcp_acp`/`apply_mcp_servers` 只在会话内驱动 server-side MCP；Java 侧亦无 `mcp/disconnect` 方法（`rg` 零命中），原「v1 遗留缺口」不成立 |
 | ACP-03 | `session/load` 不回放历史 | 已完成（`replay_notifications`） |
 | ACP-04 | `session/delete` 不删持久状态 | 已完成（`SessionLogStore::delete` + `forget_session`） |
-| ACP-05 | 集成测试依赖预构建 bin | 待办 |
-| ACP-06 | prompt 错误映射（未知会话应 `-32002`） | 待办 |
-| ACP-07 | 探活时构建完整 `HarnessAgent` | 待办 |
+| ACP-05 | 集成测试依赖预构建 bin | 已完成（2026-12-31 勘误）：`acp_stdio_thought_test::agent_exe()` 先读 `ACP_AGENT_EXE`，其次 `option_env!("CARGO_BIN_EXE_acp_harness_agent")`（cargo 为同 package 集成测试设置），再按 `current_exe` 祖先目录查找；`cargo test` 正常构建 bin 后即可定位，不再要求手工预构建 |
+| ACP-06 | prompt 错误映射（未知会话应 `-32002`） | 已完成（2026-12-31）：v1 `prompt` 未知会话改为 `respond_with_error(session_not_found)`（`coding_agent.rs`），与 v2 一致；回归测试 `acp_capabilities_test::prompt_on_an_unknown_session_is_session_not_found` |
+| ACP-07 | 探活时构建完整 `HarnessAgent` | 已完成（2026-12-31）：`session_exists` 复用已缓存的 `catalog_agent(&cwd)`（受 `MAX_CATALOG_AGENTS` 有界），不再每次构建用完即弃的完整 `HarnessAgent`；journal 身份由 `context` 决定，读的是被探活 session |
 | ACP-20..32 | 会话/prompt/权限/MCP/compaction/取消/feature/stdio/门控/usage/respond/elicitation/清理链 | 全部已完成 |
 | ACP-33..39 | set_title / status / auth-status / archive / additional_directories / systemPrompt / subagents | 全部已完成 |
 | ACP-40 | `session/fork` | 暂缓（`ACP-D13`）；本轮改为 **ACP2-04** 推进 |
 | ACP-41..45 | `$/cancel_request` / termination / 日志脱敏 / 并发模型 / 优雅关闭 | 已完成 |
 
-**设计决定 `ACP-D01..D14`**：`D01`（逐个开 unstable）、`D02`（不用聚合 `unstable`）、`D03`（不用 SDK 内建 MCP server）、`D04`（不实现客户端 fs/terminal）、`D05`（`/compact` 命令目录）、`D06`（不做 url elicitation，**本轮改为 ACP2-09**）、`D07`（不做 MetaCapability/NES/debug 回调）、`D08`（不做 proxy chains）、**`D09`（不实现 protocol v2 —— 已作废，由本轮 v2 落地取代）**、`D10`（不引入 HTTP 传输 —— 已作废，已落地 ws/http）、`D11`（Conductor/polyfill/rmcp/testy 不作运行时依赖）、`D12`（NES 移除无需动作）、**`D13`（fork 暂缓 —— 由 ACP2-04 取代）**、`D14`（不做 agent 工具→MCP server 反桥）。
+**设计决定 `ACP-D01..D14`**：`D01`（逐个开 unstable）、`D02`（不用聚合 `unstable`）、`D03`（不用 SDK 内建 MCP server）、`D04`（不实现客户端 fs/terminal）、`D05`（`/compact` 命令目录）、`D06`（不做 url elicitation，**本轮改为 ACP2-09**）、`D07`（不做 MetaCapability/NES/debug 回调）、`D08`（不做 proxy chains）、**`D09`（不实现 protocol v2 —— 已作废，由本轮 v2 落地取代）**、`D10`（不引入 HTTP 传输 —— 已作废，已落地 ws/http）、`D11`（Conductor/polyfill/rmcp/testy 不作运行时依赖）、`D12`（NES 移除无需动作）、**`D13`（fork 暂缓 —— 由 ACP2-04 取代）**、`D14`（不做 agent 工具→MCP server 反桥）。**2026-12-31 补：`ACP-02`（`mcp/disconnect`）经 SDK schema 1.25 与 RFD「MCP-over-ACP: Stateless MCP Requests over ACP」核实无 connect/disconnect 握手（每次 `mcp/message` 即一轮），改为设计决定（不迁移）/无落点；`ACP-05` 经 `CARGO_BIN_EXE_acp_harness_agent`/祖先目录查找已解决（勘误关闭）；`ACP-06`/`ACP-07` 已完成。**
 
 **升级阻断 `ACP-U01..U08`**（SDK 2.2.0→5.0.0）：全部已完成（feature/MSRV、`schema::v1→v1::schema`、`Agent.v1()`、MCP request-scoped 重写、错误类型版本中立、wire 行为回归、测试工具链、fmt 基线）。
 
@@ -263,3 +263,4 @@
 | 2026-12-21 | 全面审查修复：`context_pressure.rs` 失败/非法 compact 调用改 `record_error_placeholder` + 事件 `state:"ERROR"`（新增 core `ActingResultsHandle::record_error_placeholder`），已生效后非法调用文案不再否定生效结果，删除不可达 `events.is_empty()` 分支；`acp_harness_agent.rs` 澄清 `prompt_cache` 在当前 `ProtocolImplementations::new()` 下为 no-op（切 `full_capability()` 前须解决 `openai_official` 拒绝 `cache_control`）。验证：core lib 698、model 600、sandbox 316、studio 123、harness lib 907/7 ignored、`acp_compact_test` 3、`acp_v2_contract_test` 2 全绿；fmt 干净 |
 | 2026-12-04 | 压缩路径统一：宿主 `/compact` 不再立即摘要（`compact_now()` retired），改 `request_in_dialogue_compaction()` 排队对话内提示（`session.rs:4661-4685`，只 emit 一条 message）；压缩窗口统一为 `compaction_context_window`（env > 模型窗口 > 256k）+ `LearnedContextWindows::effective_window`；新增 `src/panic_log.rs` 与 `[profile.acp]`（panic=unwind 使 `catch_unwind` 生效）；新增 `ACP-46`（embedded/release 下 catch_unwind 失效）与 §2.9 本地运行时矩阵；规模/测试数改为静态计数 |
 | 2026-11-25 | **双栈改为默认**：`acp-v2` 加入 `default` features（`default = ["rusqlite","durable","acp-v2"]`），`xtask` 三个变体（native/durable/sqlite）因用 `--no-default-features` 而显式补 `acp-v2`。同一进程实测混连自适应（18899）：`protocolVersion:1` → `1`+`agentCapabilities`+`agentInfo`；`protocolVersion:2` → `2`+`capabilities`+`info`；第三条再发 v1 仍回 `1`。记录关键差异：v2 `initialize` 用 `info`/`capabilities`，v1 用 `clientInfo`/`clientCapabilities`（混用报 `-32602 missing field info`）。客户端 `getAcpProtocol` 增加设置未初始化兑底，默认仍为 `auto`（优先 v2，不支持才回退 v1）。默认特性回归 25 target / 0 failures / EXIT=0；`pnpm typecheck`/`build` EXIT=0 |
+| 2026-12-31 | ACP-06/07 收口 + ACP-05/ACP-02 勘误：v1 `prompt` 未知会话改回 `session_not_found`（`-32002`，与 v2 一致，回归测试 `acp_capabilities_test::prompt_on_an_unknown_session_is_session_not_found`）；`session_exists` 复用已缓存的 `catalog_agent(&cwd)`（`MAX_CATALOG_AGENTS` 有界），探活不再构建用完即弃的完整 `HarnessAgent`；ACP-05 由 `CARGO_BIN_EXE_acp_harness_agent`/祖先目录查找解决；ACP-02 经 SDK schema 1.25 与 RFD「Stateless MCP over ACP」核实为无 connect/disconnect 握手，改设计决定（不迁移）。验证：acp lib 206 passed、`acp_capabilities_test` 11 passed、`cargo check --workspace --all-targets` EXIT=0 |

@@ -1048,3 +1048,42 @@ async fn an_unarchived_session_replays_its_history_and_keeps_going() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// ACP-06: a v1 `prompt` on an unknown session is a JSON-RPC `session_not_found`
+/// (`-32002`), the same closed error v2 answers; it must not be a silent refusal turn.
+#[tokio::test]
+async fn prompt_on_an_unknown_session_is_session_not_found() {
+    let root = fresh_root("caps_unknown_prompt");
+    let (agent_channel, client_channel) = Channel::duplex();
+    let agent = AcpCodingAgent::builder()
+        .model_factory(factory(root.clone()))
+        .build()
+        .expect("build AcpCodingAgent");
+    let agent_task = tokio::spawn(async move { agent.run_with_transport(agent_channel).await });
+
+    Client
+        .v1()
+        .connect_with(
+            client_channel,
+            |connection: ConnectionTo<Agent>| async move {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let error = connection
+                    .send_request(PromptRequest::new(
+                        SessionId::new("session-does-not-exist"),
+                        vec![ContentBlock::Text(TextContent::new("hello"))],
+                    ))
+                    .block_task()
+                    .await
+                    .expect_err("an unknown session must be reported as not found");
+                assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
+                Ok(())
+            },
+        )
+        .await
+        .expect("client run");
+    let _ = agent_task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}

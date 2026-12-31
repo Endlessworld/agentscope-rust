@@ -71,7 +71,7 @@
 | Jackson | JSON 编解码、事件多态 | `serde` + `serde_json`（`#[serde(tag=...)]`/`EventData.fields`） | 字段名以 `camelCase`/显式 `rename` 对齐 |
 | SLF4J | 日志 | `tracing` crate | `core/src/tracing.rs` 提供 subscriber 初始化 |
 | JDK/OkHttp HTTP 传输 | 模型 API 调用 | `reqwest` + `common/transport.rs` 的 `SharedTransport` seam | 单实现 + 可注入 mock（离线测试） |
-| `@Tool`/`@ToolParam` 注解 + 反射 | 工具注册与 schema 生成 | `FunctionTool`（显式闭包 + 手写 `ToolSchema`，`tool/tool.rs:194`）+ `agentscope-macros::tool`（已落盘未接线） | CORE-D11 / CORE-14（2026-12-04 改判「进行中」：`crates/agentscope-macros` 已存在但无 crate 依赖；旧记「待裁定是否补 proc-macro」作废） |
+| `@Tool`/`@ToolParam` 注解 + 反射 | 工具注册与 schema 生成 | `FunctionTool`（显式闭包 + 手写 `ToolSchema`，`tool/tool.rs:194`）+ `agentscope-macros::tool`（harness 已接线：`HarnessAgent` 的 `pub use agentscope_macros::tool` + `tests/tool_macro_wiring_test.rs`，见 `22d0d26`） | CORE-D11 / CORE-14（2026-12-15 已完成：`#[tool]` 支持 `async fn` + harness 接线；旧记「进行中/未接线」作废） |
 | JVM ShutdownHook | 优雅关停 | 宿主显式调用 `GracefulShutdownManager::perform_graceful_shutdown`（`shutdown/mod.rs:352`） | CORE-D13 |
 | OpenTelemetry Java SDK | 追踪 | `extensions-studio` 的 `TelemetryTracing` + `TraceExporter` trait | core 只保留日志初始化 |
 
@@ -204,7 +204,7 @@
 ### 4.1 当前状态
 - **主干可用**：agent 循环（`react_agent.rs`，含迭代上限、returnDirect 短路、结构化输出回退、中断/恢复、checkpoint）、消息/事件模型、工具系统（Toolkit/Group/Executor/Schema/Validator/Emitter/RequestConfig）、状态与 CAS、原生 session 日志、权限、中断、关停、观测、formatter 均已落地，且**每项都有 core 内单测**（2026-12-04 第二轮静态计数：`src/` 653 处测试属性，`tests/` 15 个集成测试文件 / 100 处属性；静态计数，未跑 cargo；旧记 380/12 已过时）。
 - **跨 crate 归属**（不算 core 缺口）：`skill` → `harness/src/agent/skill/*` + `extensions-skills`；`rag` → `extensions-rag`；`tool/mcp`、`tool/subagent`、`tool/coding`(工具本体)、`tool/file`(增强版) → `harness`；`tracing`(OTel) → `extensions-studio`；模型 provider / HTTP 传输 → `extensions-model`。
-- **已知未闭环（2026-12-04 第二轮复核）**：CORE-01（P0，middleware 停流）、CORE-02/03/04（P1）、CORE-06/07（P2）已于 2026-11-01 落地；CORE-13（`Memory` 弃用标注）已于 2026-10-31 落地；**CORE-14 由「设计决定（不迁移）」改判「进行中」**：`crates/agentscope-macros` 已存在但无 crate 依赖、属性面不全（见 §3.5.1）；CORE-05/11 与 CORE-27/28 已于 2026-11-01 Round 5 落地，**CORE-08/09 与 CORE-29/30 已于 2026-11-01 Round 5（CORE-2 路）落地**；**CORE-10/12 已于 2026-11-01 Round 5（harness 路）落地**（见 §4.2），CORE-09 的宿主开关于 Round 6 补齐（`task_requirements_enabled`）。
+- **已知未闭环（2026-12-04 第二轮复核）**：CORE-01（P0，middleware 停流）、CORE-02/03/04（P1）、CORE-06/07（P2）已于 2026-11-01 落地；CORE-13（`Memory` 弃用标注）已于 2026-10-31 落地；**CORE-14 由「设计决定（不迁移）」改判「进行中」→ 已完成（2026-12-15，`22d0d26`：`#[tool]` 支持 `async fn` 并接线 harness，见 §3.5.1）**：CORE-05/11 与 CORE-27/28 已于 2026-11-01 Round 5 落地，**CORE-08/09 与 CORE-29/30 已于 2026-11-01 Round 5（CORE-2 路）落地**；**CORE-10/12 已于 2026-11-01 Round 5（harness 路）落地**（见 §4.2），CORE-09 的宿主开关于 Round 6 补齐（`task_requirements_enabled`）。
 - **2026-10-31 批次 1 新增 API**（`try_*` / `tool_search_mode` / `provider_name` / `OnFormat` / `SessionLogStore::delete`）见 §3.5.3。
 
 ### 4.1.1 本模块实测（每次改动后必须重跑并回填）

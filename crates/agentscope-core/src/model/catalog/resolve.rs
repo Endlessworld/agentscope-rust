@@ -349,9 +349,7 @@ fn strip_namespace<'a>(
         return stripped;
     }
     match stripped.split_once('/') {
-        Some((prefix, rest)) if !rest.is_empty() && snapshot.has_provider(prefix) => {
-            rest
-        }
+        Some((prefix, rest)) if !rest.is_empty() && snapshot.has_provider(prefix) => rest,
         _ => stripped,
     }
 }
@@ -573,10 +571,8 @@ mod tests {
             None,
         );
         let bytes = crate::model::catalog::index::CatalogIndex::build(&snapshot).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "agentscope-resolve-index-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("agentscope-resolve-index-{}", uuid::Uuid::new_v4()));
         std::fs::write(&path, &bytes).unwrap();
         let index = crate::model::catalog::index::CatalogIndex::open(&path).expect("index opens");
         std::fs::remove_file(&path).ok();

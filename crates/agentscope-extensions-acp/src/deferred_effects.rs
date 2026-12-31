@@ -249,11 +249,13 @@ mod tests {
         let mut stale = record("call-1", AsyncToolRecord::RUNNING);
         stale.created_at = chrono::Utc::now() - chrono::Duration::minutes(11);
         let executor = OffloadedToolEffects::new(
-            Arc::new(FixedRegistry { records: vec![stale] }),
+            Arc::new(FixedRegistry {
+                records: vec![stale],
+            }),
             "session-1",
         );
-        let result = futures::executor::block_on(executor.query(&request("call-1")))
-            .expect("query");
+        let result =
+            futures::executor::block_on(executor.query(&request("call-1"))).expect("query");
         assert_eq!(result.state, ExecutionState::Failed);
         assert_eq!(result.handle.as_deref(), Some("call-1"));
         assert!(result

@@ -88,6 +88,12 @@ pub struct QuartzScheduleAgentTask {
     completed: AtomicBool,
     /// The last finished execution failed (Quartz `TriggerState.ERROR`).
     last_error: AtomicBool,
+    /// Human-readable detail of the last failure, when one was recorded.
+    ///
+    /// Mirrors Java `JobExecutionException`'s message (scheduler id + task name, never the
+    /// input message): a job loop failure becomes observable through the task instead of
+    /// only a log line (SCHED-25).
+    last_error_message: std::sync::Mutex<Option<String>>,
     /// Number of executions aborted by [`interrupt`](Self::interrupt).
     interrupt_count: AtomicU64,
     /// Monotonic interrupt generation, published to running executions.
@@ -125,6 +131,7 @@ impl QuartzScheduleAgentTask {
             cancelled: AtomicBool::new(false),
             completed: AtomicBool::new(false),
             last_error: AtomicBool::new(false),
+            last_error_message: std::sync::Mutex::new(None),
             interrupt_count: AtomicU64::new(0),
             interrupt_tx,
             notify: Arc::new(Notify::new()),
@@ -270,6 +277,27 @@ impl QuartzScheduleAgentTask {
         was_running
     }
 
+    /// Marks the schedule as failed with a structured message.
+    ///
+    /// Used when the job loop cannot run the task at all (for example a CRON mode task
+    /// without a parsed plan): the status becomes `ERROR` and [`last_error_message`](Self::last_error_message)
+    /// carries the detail (scheduler id + task name, never the input message).
+    pub(crate) fn mark_error(&self, message: impl Into<String>) {
+        self.last_error.store(true, Ordering::SeqCst);
+        *self
+            .last_error_message
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.into());
+    }
+
+    /// The structured error message of the last failure, if any (SCHED-25).
+    pub fn last_error_message(&self) -> Option<String> {
+        self.last_error_message
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Marks the schedule as exhausted (no future fire time).
     pub(crate) fn mark_completed(&self) {
         self.completed.store(true, Ordering::SeqCst);
@@ -348,7 +376,13 @@ impl QuartzScheduleAgentTask {
         };
         self.running.store(false, Ordering::SeqCst);
         match &result {
-            Ok(_) => self.last_error.store(false, Ordering::SeqCst),
+            Ok(_) => {
+                self.last_error.store(false, Ordering::SeqCst);
+                *self
+                    .last_error_message
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
             Err(Error::Interrupted(_)) => {}
             Err(_) => self.last_error.store(true, Ordering::SeqCst),
         }

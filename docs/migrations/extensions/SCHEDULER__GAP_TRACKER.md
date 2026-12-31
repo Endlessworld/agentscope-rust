@@ -270,3 +270,11 @@ Java 聚合模块 = 1 个 Rust crate；3 个 Java 子模块映射为 crate 内 3
 | 提交 | 结论 | Rust 位置 / 说明 | 测试 |
 |---|---|---|---|
 | `640783d6b`（SCHED-28）删除 sys_prompt 校验 | **已完成** | `crates/agentscope-extensions-scheduler/src/common/scheduler/task.rs` 删除 sys_prompt 校验（`run_with` 仅保留 name `EmptyName` + model 校验）；`src/common/config/spec.rs` 删除 `MissingSysPrompt`。**2026-12-23 起** `run_with` 实际校验为「name → model」，不再校验 sysPrompt（§2.0 / §2.2 / §3.1 中原「先校验 name/sysPrompt」的旧描述已就地补注） | `a_missing_system_prompt_still_runs`、`empty_or_blank_system_prompt_still_runs`、`blank_name_fails_with_the_java_message`；scheduler 全部测试通过（lib 608 passed） |
+
+### 2026-12-31 SCHED-25 收口
+
+| 编号 | 结论 | Rust 位置 | 测试 |
+|---|---|---|---|
+| SCHED-25 | 已完成 | `crates/agentscope-extensions-scheduler/src/quartz/task.rs`：`last_error_message: Mutex<Option<String>>` + `mark_error(message)`（置 `last_error`） + `last_error_message()`（对外可观测）；`execute_with` 成功时清空错误信息；`quartz/job.rs::spawn_job` 的 CRON `cron_plan() == None` 分支改为 `mark_error("Unresolved cron trigger for scheduler '{scheduler_id}' task '{name}': no parsed expression")` + `tracing::error!`（文案含 scheduler id + task name，不含输入消息），随后等待 cancel | `quartz::job::tests::a_cron_task_without_a_parsed_plan_is_marked_as_error`（构造 CRON 但 plan=None 的任务，断言 `status() == TaskStatus::Error` 且 `last_error_message()` 含 scheduler id 与 task name） |
+
+> **验证**：`cargo test -p agentscope-extensions-scheduler --lib -j 2` → 126 passed / 0 failed（quartz 77）。

@@ -354,3 +354,8 @@ rustfmt --edition 2021 --check <4 文件>                        -> 无 diff
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 测试口径：只引用 §1.1/§1.2 已实测 **469 passed / 0 failed**；本轮为只读核对，未运行 cargo（源码 `#[test]`/`#[tokio::test]` 计数同为 469，与实测一致）。
+
+## 2026-12-31 RAG-23 裁定
+
+- **裁定②（保持现状）**：Java 生产代码仅调用 `generateDocIdMD5`/`generateDocIdSHA256`（WordReader/ImageReader 用 MD5，TikaReader/PDFReader/ExternalApiReader 用 SHA-256）；`generateDocId(input, algorithm)` 的泛化宽度（`MessageDigest.getInstance` 任意已注册算法）无生产调用方。Rust `DocIdAlgorithm { Md5, Sha256 }` 保持现状，未知算法按 Java 文案 `InvalidArgument("<algo> algorithm not available")`，不新增 SHA-1/SHA-512 变体。
+- **验证**：无代码改动。
