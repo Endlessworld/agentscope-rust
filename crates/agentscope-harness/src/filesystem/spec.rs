@@ -960,6 +960,29 @@ mod tests {
         assert!(context.workspace_spec().is_some());
     }
 
+    /// An explicitly configured snapshot spec must reach the context untouched; a store-provided
+    /// default may only fill an absent override (mirrors Java `#2363`).
+    #[test]
+    fn sandbox_spec_preserves_an_explicit_snapshot_spec_in_the_context() {
+        use crate::agent::sandbox::NoopSnapshotSpec;
+
+        let explicit: Arc<dyn SandboxSnapshotSpec> = Arc::new(NoopSnapshotSpec::new());
+        let spec = SandboxFilesystemSpec::new(Box::new(NoopSandboxClient))
+            .snapshot_spec(Arc::clone(&explicit));
+        let context = spec.into_sandbox_context(None);
+        let carried = context
+            .snapshot_spec()
+            .expect("an explicit snapshot spec reaches the sandbox context");
+        assert!(Arc::ptr_eq(carried, &explicit));
+
+        let defaulted =
+            SandboxFilesystemSpec::new(Box::new(NoopSandboxClient)).into_sandbox_context(None);
+        assert!(
+            defaulted.snapshot_spec().is_none(),
+            "no override leaves the context unset so a host default may still apply"
+        );
+    }
+
     /// The reuse flag decides whether `release` closes the backend or only stops it (K8s
     /// claims / containers survive), so it must reach the context (#2979).
     #[test]

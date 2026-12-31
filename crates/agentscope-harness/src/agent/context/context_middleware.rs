@@ -1173,7 +1173,10 @@ mod tests {
         let compactor = Arc::new(ConversationCompactor::new(None));
         let middleware = ContextMiddleware::new(pipeline(false)).with_overflow_compaction(
             compactor,
-            CompactionConfig::builder().keep_messages(1).build(),
+            CompactionConfig::builder()
+                .keep_messages(1)
+                .keep_tokens(0)
+                .build(),
         );
         let events = run_with_ctx(middleware, model, messages, ctx).await;
         assert!(events.iter().all(|event| event.is_ok()), "{events:?}");
@@ -1310,7 +1313,10 @@ mod tests {
 
         let middleware = ContextMiddleware::new(pipeline(false)).with_overflow_compaction(
             Arc::new(ConversationCompactor::new(None)),
-            CompactionConfig::builder().keep_messages(1).build(),
+            CompactionConfig::builder()
+                .keep_messages(1)
+                .keep_tokens(0)
+                .build(),
         );
         let events = run_chain(
             vec![
@@ -1357,7 +1363,10 @@ mod tests {
         chain.add(Box::new(
             ContextMiddleware::new(pipeline(false)).with_overflow_compaction(
                 Arc::new(ConversationCompactor::new(None)),
-                CompactionConfig::builder().keep_messages(1).build(),
+                CompactionConfig::builder()
+                    .keep_messages(1)
+                    .keep_tokens(0)
+                    .build(),
             ),
         ));
         let agent = agentscope_core::agent::ReActAgent::builder()
@@ -1445,7 +1454,10 @@ mod tests {
 
         let middleware = ContextMiddleware::new(pipeline(false)).with_overflow_compaction(
             Arc::new(ConversationCompactor::new(None)),
-            CompactionConfig::builder().keep_messages(4).build(),
+            CompactionConfig::builder()
+                .keep_messages(4)
+                .keep_tokens(0)
+                .build(),
         );
         let events = run_with_ctx(middleware, model, messages, ctx).await;
         assert!(events.iter().all(|event| event.is_ok()), "{events:?}");
@@ -1550,7 +1562,10 @@ mod tests {
 
         let middleware = ContextMiddleware::new(pipeline(false)).with_overflow_compaction(
             Arc::new(ConversationCompactor::new(None)),
-            CompactionConfig::builder().keep_messages(1).build(),
+            CompactionConfig::builder()
+                .keep_messages(1)
+                .keep_tokens(0)
+                .build(),
         );
         let events = run_with_ctx(middleware, model, messages, ctx).await;
         assert!(events.iter().all(|event| event.is_ok()), "{events:?}");
@@ -1600,7 +1615,10 @@ mod tests {
 
         let middleware = ContextMiddleware::new(pipeline(false)).with_overflow_compaction(
             Arc::new(ConversationCompactor::new(None)),
-            CompactionConfig::builder().keep_messages(0).build(),
+            CompactionConfig::builder()
+                .keep_messages(0)
+                .keep_tokens(0)
+                .build(),
         );
         let events = run_with_ctx(middleware, model, history, ctx).await;
         assert!(events.iter().all(|event| event.is_ok()), "{events:?}");

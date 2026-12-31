@@ -765,6 +765,7 @@ mod tests {
                 .trigger_messages(0)
                 .trigger_tokens(40_000)
                 .keep_messages(1)
+                .keep_tokens(0)
                 .build(),
             "agent",
         );
@@ -947,6 +948,7 @@ mod tests {
                 .trigger_messages(0)
                 .trigger_tokens(1_000_000)
                 .keep_messages(1)
+                .keep_tokens(0)
                 .build(),
             "agent",
         );

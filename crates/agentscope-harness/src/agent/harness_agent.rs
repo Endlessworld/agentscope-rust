@@ -4204,6 +4204,7 @@ mod tests {
                 CompactionConfig::builder()
                     .trigger_tokens(1_000_000)
                     .keep_messages(2)
+                    .keep_tokens(0)
                     .build(),
             )
             .cwd(root.clone())
@@ -4276,6 +4277,7 @@ mod tests {
                 CompactionConfig::builder()
                     .max_images(1)
                     .keep_messages(2)
+                    .keep_tokens(0)
                     .build(),
             )
             .cwd(root.clone())
@@ -4337,6 +4339,7 @@ mod tests {
                 CompactionConfig::builder()
                     .trigger_tokens(1_000_000)
                     .keep_messages(2)
+                    .keep_tokens(0)
                     .build(),
             )
             .cwd(root.clone())
@@ -4361,6 +4364,7 @@ mod tests {
                 CompactionConfig::builder()
                     .trigger_tokens(1_000_000)
                     .keep_messages(2)
+                    .keep_tokens(0)
                     .build(),
             )
             .cwd(root.clone())

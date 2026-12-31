@@ -15,7 +15,7 @@ use agentscope_core::message::{
 use agentscope_core::model::catalog::{DEFAULT_RESERVED_OUTPUT, MAX_SAFETY_MARGIN};
 use agentscope_core::model::Model;
 
-use crate::agent::context::auxiliary_text;
+use crate::agent::context::auxiliary;
 
 /// Hard cap on the summarization request body.
 ///
@@ -227,6 +227,17 @@ pub fn trigger_for_window(window: usize) -> usize {
     trigger_for_input_limit(input_limit)
 }
 
+/// Default fraction of the applicable token budget for a dynamic trigger.
+///
+/// Mirrors Java `CompactionConfig.DEFAULT_TRIGGER_RATIO` (#4552).
+pub const DEFAULT_TRIGGER_RATIO: f64 = 0.80;
+
+/// Fallback conversation budget for standalone compaction when the model's context window
+/// is unknown. The dynamic trigger is this budget scaled by [`CompactionConfig::trigger_ratio`].
+///
+/// Mirrors Java `CompactionConfig.FALLBACK_TRIGGER_TOKENS`.
+pub const FALLBACK_TRIGGER_TOKENS: usize = 160_000;
+
 /// Configuration for conversation compaction (summarization).
 #[derive(Debug, Clone)]
 pub struct CompactionConfig {
@@ -234,6 +245,9 @@ pub struct CompactionConfig {
     pub trigger_messages: usize,
     /// Trigger compaction above this token count (0 = dynamic mode).
     pub trigger_tokens: usize,
+    /// Fraction of the model window or a lower configured input cap at which dynamic
+    /// compaction triggers when `trigger_tokens == 0` (default [`DEFAULT_TRIGGER_RATIO`]).
+    pub trigger_ratio: f64,
     /// Token buffer reserved for the compaction process itself.
     pub reserved: usize,
     /// Recent conversation messages to keep verbatim (message-count keep mode).
@@ -263,20 +277,23 @@ pub struct CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
-            trigger_messages: 50,
+            trigger_messages: 0,
             trigger_tokens: 0,
+            trigger_ratio: DEFAULT_TRIGGER_RATIO,
             reserved: 20_000,
             keep_messages: 20,
             max_images: 0,
             keep_tokens: -1,
-            keep_tokens_min: 2_000,
-            keep_tokens_max: 8_000,
-            keep_tokens_ratio: 0.25,
+            keep_tokens_min: 0,
+            keep_tokens_max: usize::MAX,
+            keep_tokens_ratio: 0.10,
             summary_prompt: DEFAULT_SUMMARY_PROMPT.to_string(),
             flush_before_compact: true,
             offload_before_compact: true,
             truncate_args: None,
-            prune: Some(PruneConfig::defaults()),
+            // Disabled by default to keep conversation history append-only for prompt/KV
+            // caching; opt in through the builder (Java #4552).
+            prune: None,
         }
     }
 }
@@ -317,6 +334,83 @@ impl CompactionConfig {
         c
     }
 
+    /// Available conversation budget when there is no final request compiler.
+    ///
+    /// If the reservation would consume the entire window, use half the window instead
+    /// (mirrors Java `CompactionConfig#standaloneBudget`).
+    pub fn standalone_budget(&self, model_window: usize) -> usize {
+        if model_window == 0 {
+            return FALLBACK_TRIGGER_TOKENS;
+        }
+        if model_window <= self.reserved {
+            return (model_window / 2).max(1);
+        }
+        model_window - self.reserved
+    }
+
+    /// Resolves trigger and tail limits against the available conversation budget.
+    pub fn resolve_for_conversation_budget(&self, conversation_budget: usize) -> Self {
+        self.resolve_for_request_budget(conversation_budget, conversation_budget, 0)
+    }
+
+    /// Converts a full-input watermark to a history threshold and applies the hard input limit.
+    ///
+    /// Mirrors Java `CompactionConfig#resolveForRequestBudget` (#4552).
+    pub fn resolve_for_request_budget(
+        &self,
+        conversation_budget: usize,
+        ratio_budget: usize,
+        fixed_tokens: usize,
+    ) -> Self {
+        let budget = conversation_budget.max(1);
+        let trigger = if self.trigger_tokens > 0 {
+            self.trigger_tokens.min(budget)
+        } else {
+            let watermark = ((ratio_budget as f64) * self.trigger_ratio).floor() as usize;
+            watermark.saturating_sub(fixed_tokens).max(1).min(budget)
+        };
+        self.resolve_effective(trigger, budget, ratio_budget)
+    }
+
+    /// Resolves dynamic trigger or tail settings for direct compaction without lowering an
+    /// explicit trigger (mirrors Java `CompactionConfig#resolveForStandalone`).
+    pub fn resolve_for_standalone(&self, model_window: usize) -> Self {
+        let budget = self.standalone_budget(model_window);
+        if self.trigger_tokens == 0 {
+            return self.resolve_for_conversation_budget(budget);
+        }
+        if self.keep_tokens >= 0 {
+            return self.clone();
+        }
+        self.resolve_effective(self.trigger_tokens, budget, budget)
+    }
+
+    fn resolve_effective(
+        &self,
+        effective_trigger: usize,
+        budget: usize,
+        ratio_budget: usize,
+    ) -> Self {
+        let (keep, keep_cap) = if self.keep_tokens >= 0 {
+            (self.keep_tokens as usize, budget / 2)
+        } else {
+            let target = ((ratio_budget as f64) * self.keep_tokens_ratio) as usize;
+            (
+                self.keep_tokens_max.min(self.keep_tokens_min.max(target)),
+                budget.min(effective_trigger) / 2,
+            )
+        };
+        let effective_keep = keep.min(keep_cap);
+        if self.keep_tokens != 0 && effective_keep == 0 {
+            let mut c = self.clone();
+            c.trigger_tokens = effective_trigger;
+            c.keep_tokens = 0;
+            c.keep_messages = 1;
+            return c;
+        }
+        self.with_effective(effective_trigger, effective_keep)
+    }
+
     /// Scales the compaction budgets (reserved + tool-result pruning) to the model
     /// window. `0` keeps the configured defaults.
     pub fn scaled_for_window(&self, window: usize) -> Self {
@@ -337,6 +431,7 @@ impl CompactionConfig {
 pub struct CompactionConfigBuilder {
     pub trigger_messages: usize,
     pub trigger_tokens: usize,
+    pub trigger_ratio: f64,
     pub reserved: usize,
     pub keep_messages: usize,
     pub max_images: usize,
@@ -357,6 +452,7 @@ impl Default for CompactionConfigBuilder {
         Self {
             trigger_messages: d.trigger_messages,
             trigger_tokens: d.trigger_tokens,
+            trigger_ratio: d.trigger_ratio,
             reserved: d.reserved,
             keep_messages: d.keep_messages,
             max_images: d.max_images,
@@ -380,6 +476,19 @@ impl CompactionConfigBuilder {
     }
     pub fn trigger_tokens(mut self, v: usize) -> Self {
         self.trigger_tokens = v;
+        self
+    }
+    /// Sets the dynamic trigger fraction of the model window or a lower configured input cap
+    /// (default [`DEFAULT_TRIGGER_RATIO`]).
+    ///
+    /// Mirrors Java `CompactionConfig.Builder#triggerRatio`: the value must be finite and in
+    /// `(0.0, 1.0]`.
+    pub fn trigger_ratio(mut self, v: f64) -> Self {
+        assert!(
+            v.is_finite() && v > 0.0 && v <= 1.0,
+            "triggerRatio must be a finite number in (0, 1], got: {v}"
+        );
+        self.trigger_ratio = v;
         self
     }
     pub fn reserved(mut self, v: usize) -> Self {
@@ -435,6 +544,7 @@ impl CompactionConfigBuilder {
         CompactionConfig {
             trigger_messages: self.trigger_messages,
             trigger_tokens: self.trigger_tokens,
+            trigger_ratio: self.trigger_ratio,
             reserved: self.reserved,
             keep_messages: self.keep_messages,
             max_images: self.max_images,
@@ -789,7 +899,19 @@ impl ConversationCompactor {
         let observed = observed_tokens
             .filter(|tokens| *tokens > 0)
             .unwrap_or_else(|| calculate_token(conversation));
-        should_compact(conversation, observed, config)
+        let effective = self.effective_config(config);
+        should_compact(conversation, observed, &effective)
+    }
+
+    /// The compactor resolves a dynamic trigger/tail against the summarizer model's window
+    /// (Java `ConversationCompactor#compactIfNeeded`: `config.resolveForStandalone(...)`).
+    fn effective_config(&self, config: &CompactionConfig) -> CompactionConfig {
+        let model_window = self
+            .model
+            .as_ref()
+            .map(|model| model.context_window_size())
+            .unwrap_or(0);
+        config.resolve_for_standalone(model_window)
     }
 
     /// Runs compaction on the conversation messages if a trigger is met.
@@ -956,8 +1078,9 @@ impl ConversationCompactor {
                 .await?;
         }
 
+        let effective_config = self.effective_config(config);
         let outcome = self
-            .compact_candidate(conversation, config, observed_tokens, force)
+            .compact_candidate(conversation, &effective_config, observed_tokens, force)
             .await;
         let metrics = match &outcome {
             Ok(replacement) => match replacement {
@@ -1028,7 +1151,15 @@ impl ConversationCompactor {
             return Ok(None);
         }
         let tail = messages[cutoff..].to_vec();
-        let summary = self.summarize_prefix(&messages[..cutoff], config).await?;
+        let summary = match self.summarize_prefix(&messages[..cutoff], config).await? {
+            Some(summary) => summary,
+            None => {
+                // Provider reported an incomplete or filtered summary: never replace history
+                // with partial text, but keep any lightweight reductions that already changed
+                // the candidate (mirrors Java `ConversationCompactor` #5187).
+                return Ok((messages != conversation).then_some(messages));
+            }
+        };
         let summary_msg = build_summary_message(&summary, None);
         let mut compacted = Vec::with_capacity(1 + tail.len());
         compacted.push(summary_msg);
@@ -1038,17 +1169,22 @@ impl ConversationCompactor {
 
     /// Summarizes the prefix. A model failure or an empty summary is returned as an error so
     /// the caller keeps the original history instead of discarding it for a placeholder.
+    ///
+    /// `Ok(None)` means the provider explicitly reported the summary as `incomplete` or
+    /// `content_filter`: that partial text is rejected and must not replace history (#5187).
     async fn summarize_prefix(
         &self,
         prefix: &[Msg],
         config: &CompactionConfig,
-    ) -> agentscope_core::error::Result<String> {
+    ) -> agentscope_core::error::Result<Option<String>> {
         let formatted = format_messages_for_summary(prefix);
         if formatted.trim().is_empty() {
-            return Ok("No previous conversation history.".to_string());
+            return Ok(Some("No previous conversation history.".to_string()));
         }
         let Some(model) = &self.model else {
-            return Ok("(summary unavailable - no model configured)".to_string());
+            return Ok(Some(
+                "(summary unavailable - no model configured)".to_string(),
+            ));
         };
         // The template travels with the rendered messages, so its instructions must come out of
         // the same budget or the request overshoots the cap by the prompt body.
@@ -1070,14 +1206,37 @@ impl ConversationCompactor {
         // Compaction summarizes through the budget-only auxiliary path: it cannot re-enter the
         // context middleware, so a summary can never trigger another compaction. A model
         // failure stays an error so the caller keeps the original history.
-        let out = auxiliary_text(Arc::clone(model), input, None).await?;
+        let chunks = auxiliary(Arc::clone(model), input, None).await?;
+        let mut rejected_reason: Option<String> = None;
+        let mut out = String::new();
+        for chunk in &chunks {
+            if let Some(reason) = chunk.finish_reason.as_deref() {
+                if reason.eq_ignore_ascii_case("incomplete")
+                    || reason.eq_ignore_ascii_case("content_filter")
+                {
+                    rejected_reason = Some(reason.to_string());
+                }
+            }
+            for block in &chunk.content {
+                if let ContentBlock::Text(text) = block {
+                    out.push_str(&text.text);
+                }
+            }
+        }
+        if let Some(reason) = rejected_reason {
+            tracing::warn!(
+                finish_reason = %reason,
+                "rejected summary: provider reported incomplete output"
+            );
+            return Ok(None);
+        }
         let trimmed = out.trim();
         if trimmed.is_empty() {
             return Err(agentscope_core::error::Error::Agent(
                 "conversation compaction produced an empty summary".into(),
             ));
         }
-        Ok(trimmed.to_string())
+        Ok(Some(trimmed.to_string()))
     }
 }
 
@@ -1741,6 +1900,7 @@ mod tests {
             .trigger_messages(0)
             .trigger_tokens(10_000)
             .keep_messages(1)
+            .keep_tokens(0)
             .build();
 
         // Locally small, but the provider says the real request is over the trigger.
@@ -2112,6 +2272,7 @@ mod tests {
             .trigger_messages(3)
             .trigger_tokens(0)
             .keep_messages(1)
+            .keep_tokens(0)
             .build();
         let conversation = vec![
             excluded_synthetic("EXCLUDED SYNTHETIC REMINDER"),
@@ -2140,6 +2301,7 @@ mod tests {
             .trigger_messages(2)
             .trigger_tokens(0)
             .keep_messages(1)
+            .keep_tokens(0)
             .build();
         let conversation = vec![
             excluded_synthetic("EXCLUDED SYNTHETIC REMINDER"),
@@ -2184,6 +2346,7 @@ mod tests {
             .trigger_messages(0)
             .trigger_tokens(1_000_000)
             .keep_messages(1)
+            .keep_tokens(0)
             .build();
         let conversation: Vec<Msg> = (0..5).map(|i| Msg::user(format!("turn {i}"))).collect();
 
@@ -2221,5 +2384,369 @@ mod tests {
             "a requested compaction must not be throttled"
         );
         assert_eq!(forced.unwrap().len(), 2);
+    }
+
+    /// Replays one summary chunk carrying the provider's finish reason.
+    struct ScriptedSummaryModel {
+        text: String,
+        finish_reason: Option<String>,
+        window: usize,
+    }
+
+    impl Model for ScriptedSummaryModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<ToolSchema>,
+            _options: GenerateOptions,
+        ) -> BoxStream<'_, crate::Result<ChatResponse>> {
+            let content = vec![ContentBlock::Text(TextBlock::new(self.text.clone()))];
+            let chunk = ChatResponse::new(
+                "r1",
+                content,
+                ChatUsage::default(),
+                None,
+                self.finish_reason.clone(),
+            );
+            Box::pin(stream::once(async { Ok(chunk) }))
+        }
+
+        fn model_name(&self) -> &str {
+            "scripted-summary"
+        }
+
+        fn context_window_size(&self) -> usize {
+            self.window
+        }
+    }
+
+    fn summary_test_config(prune: Option<PruneConfig>) -> CompactionConfig {
+        CompactionConfig::builder()
+            .trigger_messages(0)
+            .trigger_tokens(1)
+            .keep_messages(1)
+            .keep_tokens(0)
+            .flush_before_compact(false)
+            .truncate_args(None)
+            .prune(prune)
+            .build()
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_summary_is_rejected_and_keeps_lightweight_reductions() {
+        let model = Arc::new(ScriptedSummaryModel {
+            text: "PARTIAL_SUMMARY".to_string(),
+            finish_reason: Some("incomplete".to_string()),
+            window: 100_000,
+        });
+        let compactor = ConversationCompactor::with_model(model);
+        let input = vec![
+            Msg::user("M1 ".repeat(100)),
+            Msg::user("M2 ".repeat(100)),
+            Msg::assistant_blocks(vec![ContentBlock::ToolUse(ToolUseBlock::new(
+                "call-1",
+                "bash",
+                Default::default(),
+            ))]),
+            Msg::tool_blocks(vec![ToolResultBlock::new(
+                "call-1",
+                "bash",
+                vec![ContentBlock::Text(TextBlock::new("x".repeat(100_000)))],
+            )]),
+            Msg::user("TAIL_1"),
+        ];
+        let config = summary_test_config(Some(PruneConfig {
+            protect_tokens: 0,
+            minimum_tokens: 1,
+            max_output_chars: 10,
+            excluded_tools: HashSet::new(),
+        }));
+
+        let kept = compactor
+            .compact_if_needed(input.clone(), &config, "agent", "session")
+            .await
+            .unwrap()
+            .expect("lightweight reductions survive a rejected summary");
+
+        assert!(
+            kept.iter()
+                .all(|m| m.name.as_deref() != Some(SUMMARY_MSG_NAME)),
+            "a partial summary must never replace history"
+        );
+        assert_eq!(kept.len(), input.len());
+        assert!(kept[0].text_content().starts_with("M1 "));
+        assert!(kept[1].text_content().starts_with("M2 "));
+        let tool_result = kept[3]
+            .tool_result_blocks()
+            .next()
+            .expect("the tool result survives pruning");
+        assert!(extract_tool_result_text(tool_result).contains("chars pruned"));
+        assert_eq!(kept[4].text_content(), "TAIL_1");
+        assert!(calculate_token(&kept) < calculate_token(&input));
+    }
+
+    #[tokio::test]
+    async fn explicit_incomplete_or_filtered_summaries_are_rejected() {
+        for reason in ["incomplete", "content_filter", "CONTENT_FILTER"] {
+            let model = Arc::new(ScriptedSummaryModel {
+                text: "PARTIAL_SUMMARY".to_string(),
+                finish_reason: Some(reason.to_string()),
+                window: 100_000,
+            });
+            let compactor = ConversationCompactor::with_model(model);
+            let input = vec![
+                Msg::user(format!("M1 {}", "a".repeat(100))),
+                Msg::user(format!("M2 {}", "b".repeat(100))),
+                Msg::user("TAIL_1"),
+            ];
+            let result = compactor
+                .compact_if_needed(input, &summary_test_config(None), "agent", "session")
+                .await
+                .unwrap();
+            assert!(
+                result.is_none(),
+                "a summary stopped with {reason} must not replace history"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_without_an_incomplete_finish_reason_is_accepted() {
+        for finish_reason in [None, Some("stop".to_string())] {
+            let model = Arc::new(ScriptedSummaryModel {
+                text: "VALID_SUMMARY".to_string(),
+                finish_reason,
+                window: 100_000,
+            });
+            let compactor = ConversationCompactor::with_model(model);
+            let input = vec![
+                Msg::user(format!("M1 {}", "a".repeat(100))),
+                Msg::user(format!("M2 {}", "b".repeat(100))),
+                Msg::user("TAIL_1"),
+            ];
+            let compacted = compactor
+                .compact_if_needed(input, &summary_test_config(None), "agent", "session")
+                .await
+                .unwrap()
+                .expect("a normal or missing finish reason stays accepted");
+            assert_eq!(compacted[0].name.as_deref(), Some(SUMMARY_MSG_NAME));
+            assert!(compacted[0].text_content().contains("VALID_SUMMARY"));
+            assert_eq!(compacted[1].text_content(), "TAIL_1");
+        }
+    }
+
+    #[test]
+    fn default_config_is_append_only_with_a_dynamic_watermark() {
+        let config = CompactionConfig::default();
+        assert_eq!(config.trigger_messages, 0);
+        assert_eq!(config.trigger_tokens, 0);
+        assert_eq!(config.trigger_ratio, 0.80);
+        assert_eq!(config.trigger_ratio, DEFAULT_TRIGGER_RATIO);
+        assert_eq!(config.reserved, 20_000);
+        assert_eq!(config.keep_messages, 20);
+        assert_eq!(config.keep_tokens, -1);
+        assert_eq!(config.keep_tokens_min, 0);
+        assert_eq!(config.keep_tokens_max, usize::MAX);
+        assert_eq!(config.keep_tokens_ratio, 0.10);
+        assert!(
+            config.prune.is_none(),
+            "pruning must be opt-in so history stays append-only for prompt caching"
+        );
+        let built = CompactionConfig::builder().build();
+        assert_eq!(built.trigger_ratio, 0.80);
+        assert!(built.prune.is_none());
+    }
+
+    #[test]
+    fn trigger_ratio_rejects_values_outside_the_unit_interval() {
+        for invalid in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let outcome = std::panic::catch_unwind(|| {
+                let _ = CompactionConfig::builder().trigger_ratio(invalid);
+            });
+            assert!(outcome.is_err(), "triggerRatio {invalid} must be rejected");
+        }
+        for valid in [1.0, 0.5, 0.01] {
+            let config = CompactionConfig::builder().trigger_ratio(valid).build();
+            assert_eq!(config.trigger_ratio, valid);
+        }
+    }
+
+    #[test]
+    fn standalone_budget_falls_back_for_unknown_or_tiny_windows() {
+        let config = CompactionConfig::default();
+        assert_eq!(config.standalone_budget(0), FALLBACK_TRIGGER_TOKENS);
+        assert_eq!(FALLBACK_TRIGGER_TOKENS, 160_000);
+        assert_eq!(config.standalone_budget(20_000), 10_000);
+        assert_eq!(config.standalone_budget(1), 1);
+        assert_eq!(config.standalone_budget(100_000), 80_000);
+    }
+
+    #[test]
+    fn standalone_resolution_derives_trigger_and_tail_from_the_window() {
+        let config = CompactionConfig::default();
+        // Unknown window: 160_000 budget → trigger 128_000, tail 16_000.
+        let unknown = config.resolve_for_standalone(0);
+        assert_eq!(unknown.trigger_tokens, 128_000);
+        assert_eq!(unknown.keep_tokens, 16_000);
+        // 100_000 window: 80_000 budget → trigger 64_000, tail 8_000.
+        let known = config.resolve_for_standalone(100_000);
+        assert_eq!(known.trigger_tokens, 64_000);
+        assert_eq!(known.keep_tokens, 8_000);
+    }
+
+    #[test]
+    fn request_budget_resolves_the_dynamic_watermark() {
+        let config = CompactionConfig::default();
+        let resolved = config.resolve_for_request_budget(100_000, 90_000, 5_000);
+        // floor(90_000 * 0.80) - 5_000 = 67_000.
+        assert_eq!(resolved.trigger_tokens, 67_000);
+        // 90_000 * 0.10 = 9_000, under the keep cap of min(100_000, 67_000) / 2.
+        assert_eq!(resolved.keep_tokens, 9_000);
+
+        // The watermark never drops below 1 nor exceeds the conversation budget.
+        let tiny = config.resolve_for_request_budget(100, 1, 5_000);
+        assert_eq!(tiny.trigger_tokens, 1);
+        let clamped = config.resolve_for_request_budget(10_000, 90_000, 0);
+        assert_eq!(clamped.trigger_tokens, 10_000);
+
+        // An explicit trigger wins over the ratio and is only capped by the budget.
+        let explicit = CompactionConfig::builder()
+            .trigger_tokens(30_000)
+            .keep_tokens(-1)
+            .build();
+        let uncapped = explicit.resolve_for_request_budget(100_000, 90_000, 0);
+        assert_eq!(uncapped.trigger_tokens, 30_000);
+        let capped = explicit.resolve_for_request_budget(20_000, 20_000, 0);
+        assert_eq!(capped.trigger_tokens, 20_000);
+    }
+
+    #[test]
+    fn standalone_resolution_keeps_an_explicit_trigger() {
+        let explicit_keep = CompactionConfig::builder()
+            .trigger_tokens(30_000)
+            .keep_tokens(2_000)
+            .build()
+            .resolve_for_standalone(100_000);
+        assert_eq!(explicit_keep.trigger_tokens, 30_000);
+        assert_eq!(explicit_keep.keep_tokens, 2_000);
+
+        let dynamic_keep = CompactionConfig::builder()
+            .trigger_tokens(30_000)
+            .keep_tokens(-1)
+            .build()
+            .resolve_for_standalone(100_000);
+        assert_eq!(dynamic_keep.trigger_tokens, 30_000);
+        // The standalone budget is 80_000, so the dynamic 10% tail is 8_000.
+        assert_eq!(dynamic_keep.keep_tokens, 8_000);
+
+        let message_mode = CompactionConfig::builder()
+            .trigger_messages(10)
+            .keep_messages(4)
+            .keep_tokens(0)
+            .build()
+            .resolve_for_standalone(0);
+        assert_eq!(message_mode.trigger_messages, 10);
+        assert_eq!(message_mode.keep_tokens, 0);
+        assert_eq!(message_mode.keep_messages, 4);
+        assert_eq!(message_mode.trigger_tokens, 128_000);
+    }
+
+    #[test]
+    fn a_zero_effective_keep_falls_back_to_a_single_message_tail() {
+        // A 2-token window gives a 1-token standalone budget; the dynamic 10% tail rounds
+        // down to zero, so the tail falls back to message mode with keepMessages = 1.
+        let resolved = CompactionConfig::default().resolve_for_standalone(2);
+        assert_eq!(resolved.trigger_tokens, 1);
+        assert_eq!(resolved.keep_tokens, 0);
+        assert_eq!(resolved.keep_messages, 1);
+    }
+
+    #[test]
+    fn resolution_copies_preserve_the_trigger_ratio() {
+        let base = CompactionConfig::builder()
+            .trigger_ratio(0.9)
+            .keep_tokens(-1)
+            .prune(Some(PruneConfig::defaults()))
+            .build();
+        assert_eq!(base.resolve_for_standalone(200_000).trigger_ratio, 0.9);
+        assert_eq!(
+            base.with_prune_exclusions(&HashSet::from(["bash".to_string()]))
+                .trigger_ratio,
+            0.9
+        );
+        assert_eq!(base.scaled_for_window(200_000).trigger_ratio, 0.9);
+        assert_eq!(base.with_effective(1_000, 100).trigger_ratio, 0.9);
+    }
+
+    #[test]
+    fn default_configuration_never_prunes_tool_results() {
+        let big = "x".repeat(400_000);
+        let first = Msg::tool_blocks(vec![ToolResultBlock::new(
+            "call-1",
+            "bash",
+            vec![ContentBlock::Text(TextBlock::new(big.clone()))],
+        )]);
+        let second = Msg::tool_blocks(vec![ToolResultBlock::new(
+            "call-2",
+            "bash",
+            vec![ContentBlock::Text(TextBlock::new(big))],
+        )]);
+        let input = vec![Msg::user("run"), first, Msg::assistant("next"), second];
+
+        let default = CompactionConfig::default();
+        assert!(default.prune.is_none());
+        let untouched = prune_tool_results(&input, default.prune.as_ref());
+        let untouched_first = untouched[1].tool_result_blocks().next().unwrap();
+        assert_eq!(
+            extract_tool_result_text(untouched_first).chars().count(),
+            400_000
+        );
+        assert!(!untouched_first.metadata.contains_key(METADATA_PRUNED));
+
+        // Explicit opt-in still prunes the older oversized result.
+        let pruned = prune_tool_results(&input, Some(&PruneConfig::defaults()));
+        let pruned_first = pruned[1].tool_result_blocks().next().unwrap();
+        assert!(extract_tool_result_text(pruned_first).contains("chars pruned"));
+        let retained = pruned[3].tool_result_blocks().next().unwrap();
+        assert_eq!(extract_tool_result_text(retained).chars().count(), 400_000);
+    }
+
+    #[tokio::test]
+    async fn direct_compaction_resolves_the_watermark_from_the_model_window() {
+        // A 1_000-token window gives a 500-token standalone budget: dynamic trigger 400.
+        let model = Arc::new(ScriptedSummaryModel {
+            text: "DYNAMIC_SUMMARY".to_string(),
+            finish_reason: None,
+            window: 1_000,
+        });
+        let compactor = ConversationCompactor::with_model(model);
+        let config = CompactionConfig::default();
+        assert_eq!(config.resolve_for_standalone(1_000).trigger_tokens, 400);
+
+        // Under the resolved trigger: no compaction.
+        let small = vec![Msg::user("short question"), Msg::assistant("short answer")];
+        assert!(calculate_token(&small) < 400);
+        assert!(!compactor.needs_compaction(&small, &config, None));
+        let none = compactor
+            .compact_if_needed(small, &config, "agent", "session")
+            .await
+            .unwrap();
+        assert!(none.is_none());
+
+        // Above the resolved trigger but below the window: compacts even though the
+        // static `trigger_tokens == 0` would never trigger on its own.
+        let mut large = Vec::new();
+        while calculate_token(&large) < 450 {
+            large.push(Msg::user("word ".repeat(80)));
+        }
+        assert!(calculate_token(&large) < 1_000);
+        assert!(compactor.needs_compaction(&large, &config, None));
+        let compacted = compactor
+            .compact_if_needed(large, &config, "agent", "session")
+            .await
+            .unwrap()
+            .expect("the dynamic watermark triggers compaction");
+        assert_eq!(compacted[0].name.as_deref(), Some(SUMMARY_MSG_NAME));
+        assert!(compacted[0].text_content().contains("DYNAMIC_SUMMARY"));
     }
 }

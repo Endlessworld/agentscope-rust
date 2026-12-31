@@ -76,3 +76,33 @@
 - **差异/简化**：Java `Builder.from(agent)` 复制项在 Rust 无对应落点（无「从既有 agent 复制 builder」入口）；子代理独立构建，不继承该配置。
 - **验证**：待主线程执行 `cargo test -p agentscope-harness --lib agent::harness_agent -j 2`。
 - **审查补（2026-12-26）**：builder 负数 eager `assert!` + `#[should_panic]` 测试 `a_negative_continuation_bound_is_rejected_even_without_a_model`。
+
+## 2026-12-28 第八批迁移（batch8）
+
+范围：Java `bec0b4977..3699806a2`（4 代码提交 + 5 dependabot 不迁）。harness 侧条目 HARNESS-72/73/74。
+
+### HARNESS-72：拒绝不完整压缩摘要（Java `229b7e5b8`，#5187）
+
+- **改动位置**：`crates/agentscope-harness/src/agent/memory/compaction.rs`：`summarize_prefix` 返回 `Result<Option<String>>`，聚合 `finish_reason` 为 `incomplete`/`content_filter`（大小写不敏感）→ warn + `Ok(None)`；`compact_candidate` 在摘要被拒时保留已应用的轻量裁剪（`Ok((messages != conversation).then_some(messages))`）。
+- **测试**：`an_incomplete_summary_is_rejected_and_keeps_lightweight_reductions`、`explicit_incomplete_or_filtered_summaries_are_rejected`、`a_summary_without_an_incomplete_finish_reason_is_accepted`。
+- **教训**：断言工具结果文本需经 `tool_result_blocks()` + `extract_tool_result_text`（顶层 `Msg::text_content()` 不含 `ToolResultBlock`）。
+
+### HARNESS-73：opt-in 主动压缩 `compact_context` 不迁移（Java `dc30daaab`，#5086）
+
+- **裁定**：设计决定（不迁移）。Rust 已退役 `compact_context` 工具（HARNESS-D11）；主动压缩由对话内 `compact_conversation` + 宿主 `request_in_dialogue_compaction()` / `compact_now()` 承担；`enableCompactContext` 缓冲配置无落点。
+
+### HARNESS-74：水位驱动前缀缓存对齐默认压缩（Java `7baafbe7a`，#4552）
+
+- **改动位置**：`crates/agentscope-harness/src/agent/memory/compaction.rs`（新默认、`trigger_ratio`、`standalone_budget` / `resolve_*`、`ConversationCompactor::effective_config` 接线）；`agent/subagent/mod.rs`（`CompactionConfigRepr.trigger_ratio`）；`agent/subagent/loader.rs`（`triggerRatio` + `compaction_unit_ratio`）。
+- **既有测试调整**：按原「消息计数模式」意图显式 `.keep_tokens(0)`：`compaction.rs` 4、`conversation_compaction.rs` 2、`context_middleware.rs` 6、`harness_agent.rs` 4、`tests/compaction_metrics_test.rs` 3、`tests/harness_memory_test.rs` 2（并更新默认值断言）。
+- **新增测试**：compaction 10 条（默认值/校验/解析/zero-keep/默认不 prune/async 动态水位）；loader `triggerRatio: 0.75` + 4 非法值。
+- **差异/未迁**：上下文预算水位接线（Rust 预算 pass 退役）、`withTailLowerBound`、摘要分批 `summarizeBatch`、`withoutSummary` 归档截断兜底/`openForHistory`、`triggerTokensFor(proactive)`、Java 文档示例。
+
+### 验证
+
+- `cargo test -p agentscope-harness --lib -j 2` → 970 passed / 0 failed / 7 ignored（compaction 31、loader 5、context 77+7 ignored、subagent 99、harness_agent 26、middleware 120）。
+- `cargo test -p agentscope-harness --test compaction_metrics_test --test harness_memory_test -j 2` → 4 passed / 22 passed。
+- `cargo test -p agentscope-extensions-acp -j 2` → EXIT=0（lib 206 passed，全部集成 target ok）。
+- `cargo check --workspace --all-targets -j 2` → EXIT=0。
+- `cargo fmt --all -- --check` → 仅剩 3 个既有未格式化文件（本次改动包已 `cargo fmt -p agentscope-harness -p agentscope-extensions-sandbox`）。
+- 改动未提交（`dev` 分支）。

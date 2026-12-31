@@ -262,6 +262,8 @@ impl SubagentFactory for CustomSubagentFactory {
 struct CompactionConfigRepr {
     trigger_messages: usize,
     trigger_tokens: usize,
+    #[serde(default = "default_trigger_ratio")]
+    trigger_ratio: f64,
     reserved: usize,
     keep_messages: usize,
     #[serde(default)]
@@ -275,6 +277,11 @@ struct CompactionConfigRepr {
     offload_before_compact: bool,
     truncate_args: Option<TruncateArgsConfigRepr>,
     prune: Option<PruneConfigRepr>,
+}
+
+/// Older serialized declarations predate `trigger_ratio`; they read as the default fraction.
+fn default_trigger_ratio() -> f64 {
+    crate::agent::memory::compaction::DEFAULT_TRIGGER_RATIO
 }
 
 /// Serialization projection of a [`TruncateArgsConfig`].
@@ -303,6 +310,7 @@ impl From<&CompactionConfig> for CompactionConfigRepr {
         Self {
             trigger_messages: value.trigger_messages,
             trigger_tokens: value.trigger_tokens,
+            trigger_ratio: value.trigger_ratio,
             reserved: value.reserved,
             keep_messages: value.keep_messages,
             max_images: value.max_images,
@@ -327,6 +335,7 @@ impl From<CompactionConfigRepr> for CompactionConfig {
         Self {
             trigger_messages: value.trigger_messages,
             trigger_tokens: value.trigger_tokens,
+            trigger_ratio: value.trigger_ratio,
             reserved: value.reserved,
             keep_messages: value.keep_messages,
             max_images: value.max_images,

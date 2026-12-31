@@ -262,6 +262,10 @@ fn apply_compaction(value: Option<&serde_json::Value>, name: &str) -> Option<Com
                 Ok(v) => config = config.trigger_tokens(v as usize),
                 Err(e) => invalid = Some(e),
             },
+            "triggerRatio" | "trigger_ratio" => match compaction_unit_ratio(key, setting) {
+                Ok(ratio) => config = config.trigger_ratio(ratio),
+                Err(e) => invalid = Some(e),
+            },
             "reserved" => match compaction_int(key, setting) {
                 Ok(v) => config = config.reserved(v as usize),
                 Err(e) => invalid = Some(e),
@@ -286,11 +290,9 @@ fn apply_compaction(value: Option<&serde_json::Value>, name: &str) -> Option<Com
                 Ok(v) => config = config.keep_tokens_max(v as usize),
                 Err(e) => invalid = Some(e),
             },
-            "keepTokensRatio" | "keep_tokens_ratio" => match setting.as_f64() {
-                Some(ratio) if ratio.is_finite() && ratio > 0.0 && ratio <= 1.0 => {
-                    config = config.keep_tokens_ratio(ratio);
-                }
-                _ => invalid = Some(format!("{key} must be greater than 0 and at most 1")),
+            "keepTokensRatio" | "keep_tokens_ratio" => match compaction_unit_ratio(key, setting) {
+                Ok(ratio) => config = config.keep_tokens_ratio(ratio),
+                Err(e) => invalid = Some(e),
             },
             "summaryPrompt" | "summary_prompt" => match setting.as_str() {
                 Some(prompt) if prompt.contains("{messages}") => {
@@ -321,6 +323,18 @@ fn apply_compaction(value: Option<&serde_json::Value>, name: &str) -> Option<Com
         return None;
     }
     Some(CompactionSetting::Config(built))
+}
+
+/// Parses a unit ratio setting (`triggerRatio` / `keepTokensRatio`): a finite number in
+/// `(0.0, 1.0]` (Java `AgentSpecLoader.compactionUnitRatio`).
+fn compaction_unit_ratio(key: &str, value: &serde_json::Value) -> Result<f64, String> {
+    let Some(number) = value.as_f64().filter(|number| number.is_finite()) else {
+        return Err(format!("{key} must be a finite number"));
+    };
+    if number <= 0.0 || number > 1.0 {
+        return Err(format!("{key} must be greater than 0 and at most 1"));
+    }
+    Ok(number)
 }
 
 /// Java `compactionInt`: a 32-bit integer, `>= 0` (or `>= -1` for `keepTokens`).
@@ -484,7 +498,7 @@ mod tests {
         let decl = parse(
             "---\ndescription: Custom compaction\ncompaction:\n  triggerMessages: 9\n  \
              triggerTokens: 12000\n  reserved: 1000\n  keepMessages: 3\n  maxImages: 4\n  keepTokens: 0\n  \
-             keepTokensMin: 500\n  keepTokensMax: 1500\n  keepTokensRatio: 0.2\n  \
+             keepTokensMin: 500\n  keepTokensMax: 1500\n  keepTokensRatio: 0.2\n  triggerRatio: 0.75\n  \
              summaryPrompt: 'Summarize {messages}'\n  flushBeforeCompact: false\n---\nbody",
             "worker",
             None,
@@ -500,6 +514,7 @@ mod tests {
         assert_eq!(config.keep_tokens_min, 500);
         assert_eq!(config.keep_tokens_max, 1_500);
         assert_eq!(config.keep_tokens_ratio, 0.2);
+        assert_eq!(config.trigger_ratio, 0.75);
         assert_eq!(config.summary_prompt, "Summarize {messages}");
         assert!(!config.flush_before_compact);
         assert!(!decl.disable_compaction);
@@ -546,6 +561,10 @@ mod tests {
             "{keepTokensRatio: 0}",
             "{keepTokensRatio: -0.1}",
             "{keepTokensRatio: 1.1}",
+            "{triggerRatio: 0}",
+            "{triggerRatio: -0.1}",
+            "{triggerRatio: 1.1}",
+            "{triggerRatio: nope}",
         ] {
             let decl = parse_compaction(value).unwrap_or_else(|| panic!("{value} must parse"));
             assert_eq!(decl.name, "worker", "{value}");

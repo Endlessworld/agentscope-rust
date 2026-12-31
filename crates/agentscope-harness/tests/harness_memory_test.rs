@@ -112,13 +112,23 @@ fn token_counter_counts_thinking_content() {
 #[test]
 fn compaction_config_defaults_and_builder() {
     let cfg = CompactionConfig::default();
-    assert_eq!(cfg.trigger_messages, 50);
+    assert_eq!(
+        cfg.trigger_messages, 0,
+        "message-count triggering is disabled by default"
+    );
     assert_eq!(cfg.trigger_tokens, 0);
+    assert_eq!(cfg.trigger_ratio, 0.80);
     assert_eq!(cfg.keep_tokens, -1);
     assert_eq!(cfg.keep_messages, 20);
+    assert_eq!(cfg.keep_tokens_min, 0);
+    assert_eq!(cfg.keep_tokens_max, usize::MAX);
+    assert_eq!(cfg.keep_tokens_ratio, 0.10);
     assert!(cfg.flush_before_compact);
     assert!(cfg.offload_before_compact);
-    assert!(cfg.prune.is_some());
+    assert!(
+        cfg.prune.is_none(),
+        "pruning is opt-in so the default history stays append-only"
+    );
     assert!(cfg.truncate_args.is_none());
 
     let built = CompactionConfig::builder()
@@ -445,7 +455,11 @@ async fn compact_if_needed_returns_summary_plus_tail() {
         messages.push(Msg::user(format!("message number {}", i)));
     }
     let compactor = ConversationCompactor::new(None); // no model -> fallback summary
-    let cfg = CompactionConfig::default(); // trigger 50 msgs, keep 20 tail
+    let cfg = CompactionConfig::builder()
+        .trigger_messages(50)
+        .keep_messages(20)
+        .keep_tokens(0)
+        .build();
     let result = compactor
         .compact_if_needed(messages, &cfg, "agent", "session")
         .await
@@ -509,6 +523,7 @@ async fn compaction_failure_keeps_full_history() {
     let cfg = CompactionConfig::builder()
         .trigger_messages(50)
         .trigger_tokens(0)
+        .keep_tokens(0)
         .build();
     let result = compactor
         .compact_if_needed(messages, &cfg, "agent", "session")

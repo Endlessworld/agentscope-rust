@@ -77,7 +77,11 @@ async fn completed_compaction_records_before_and_after_counts() {
     let (recorder, log) = recorder().await;
     let input = messages(60);
     let compactor = ConversationCompactor::new(None); // no model -> fallback summary
-    let cfg = CompactionConfig::default(); // trigger 50 messages, keep a 20-message tail
+    let cfg = CompactionConfig::builder()
+        .trigger_messages(50)
+        .keep_messages(20)
+        .keep_tokens(0)
+        .build();
 
     let (replacement, metrics) = compactor
         .compact_if_needed_with_metrics(input.clone(), &cfg, "agent", "s1", Some(&recorder))
@@ -149,6 +153,7 @@ async fn failed_compaction_omits_the_after_counts() {
     let cfg = CompactionConfig::builder()
         .trigger_messages(50)
         .trigger_tokens(0)
+        .keep_tokens(0)
         .build();
 
     let result = compactor
@@ -206,7 +211,11 @@ async fn without_a_recorder_the_metrics_are_still_reported() {
     // The legacy `compact_if_needed` path has no recorder; callers that only want the counts
     // must not be forced to open a journal.
     let compactor = ConversationCompactor::new(None);
-    let cfg = CompactionConfig::default();
+    let cfg = CompactionConfig::builder()
+        .trigger_messages(50)
+        .keep_messages(20)
+        .keep_tokens(0)
+        .build();
     let (replacement, metrics) = compactor
         .compact_if_needed_with_metrics(messages(60), &cfg, "agent", "s1", None)
         .await

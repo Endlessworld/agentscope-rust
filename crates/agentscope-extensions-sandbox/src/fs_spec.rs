@@ -1834,6 +1834,44 @@ mod tests {
     }
 
     #[test]
+    fn every_platform_spec_keeps_its_explicit_snapshot_spec_override() {
+        let explicit: Arc<dyn SandboxSnapshotSpec> = Arc::new(NoopSnapshotSpec::new());
+        let specs: Vec<Box<dyn SandboxFilesystemSpec>> = vec![
+            Box::new(
+                AgentRunFilesystemSpec::new(AgentRunSandboxClientOptions::default())
+                    .with_snapshot_spec(explicit.clone()),
+            ),
+            Box::new(
+                DaytonaFilesystemSpec::new(DaytonaSandboxClientOptions::default())
+                    .with_snapshot_spec(explicit.clone()),
+            ),
+            Box::new(
+                E2bFilesystemSpec::new(E2bSandboxClientOptions::default())
+                    .with_snapshot_spec(explicit.clone()),
+            ),
+            Box::new(
+                KubernetesFilesystemSpec::new(KubernetesSandboxClientOptions::default())
+                    .with_snapshot_spec(explicit.clone()),
+            ),
+        ];
+        for spec in &specs {
+            assert!(
+                Arc::ptr_eq(&spec.effective_snapshot_spec(), &explicit),
+                "{} lost its explicit snapshot spec",
+                spec.platform()
+            );
+        }
+        let context = KubernetesFilesystemSpec::new(KubernetesSandboxClientOptions::default())
+            .with_snapshot_spec(explicit.clone())
+            .build_context()
+            .expect("context builds");
+        let carried = context
+            .snapshot_spec()
+            .expect("the override reaches the built context");
+        assert!(Arc::ptr_eq(carried, &explicit));
+    }
+
+    #[test]
     fn every_platform_spec_accepts_guard_and_projection_settings() {
         let guard: Arc<dyn SandboxGuard> = Arc::new(SandboxExecutionGuard::new());
         let specs: Vec<Box<dyn SandboxFilesystemSpec>> = vec![
