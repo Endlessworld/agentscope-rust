@@ -411,3 +411,12 @@ cargo fmt -p agentscope-extensions-sandbox -- --check  -> 通过
 - **SANDBOX-33**（`3699806a2`，已完成/等价 + 补测试）：Java 各平台 filesystem spec 的 `snapshotSpec(...)` 覆盖未同步基类 `snapshotSpecOverride`（`HarnessAgent` 会用 `DistributedStore` 默认替换显式规格），修复为子类调用 `super.snapshotSpec(...)`。Rust 为单一 `SpecCommon.snapshot_override` 字段（`with_snapshot_spec` / `effective_snapshot()` override 优先 / `build_context` 透传），harness `SandboxFilesystemSpec.snapshot_spec` 在 `into_sandbox_context` 应用，无覆盖丢失路径；差异：Rust 尚无 OpenSandbox 后端（SANDBOX-31）。
 - 新增测试：`crates/agentscope-harness/src/filesystem/spec.rs::sandbox_spec_preserves_an_explicit_snapshot_spec_in_the_context`、`crates/agentscope-extensions-sandbox/src/fs_spec.rs::every_platform_spec_keeps_its_explicit_snapshot_spec_override`。
 - 验证：`cargo test -p agentscope-extensions-sandbox --lib fs_spec::tests::every_platform_spec -j 2` → 2 passed；`cargo test -p agentscope-harness --lib filesystem::spec::tests::sandbox_spec -j 2` → 6 passed；`cargo check --workspace --all-targets -j 2` EXIT=0。改动未提交（`dev` 分支）。
+
+## 2026-12-31 第九批迁移（batch9）
+
+范围：Java `3699806a2..a8713fc79`。sandbox 侧条目 SANDBOX-34。
+
+- **SANDBOX-34**（`a8713fc79`，#5279，已完成）：`crates/agentscope-extensions-sandbox/src/workspace.rs` 新增 `normalize_virtual_path` / `hydrate_lock_path` / `hydrate_extract_command`；`crates/agentscope-extensions-sandbox/src/kubernetes.rs` `hydrate_via_file_api` 改用 `hydrate_extract_command`（`if command -v flock >/dev/null 2>&1; then { flock 9 && tar -xf ...; } 9>>'/tmp/.agentscope-hydrate-<sha256-16>.lock'; else tar -xf ...; fi`）。
+- 新增测试：`normalize_virtual_path_collapses_and_strips`、`hydrate_extraction_serializes_per_root_with_a_normalized_lock`（`/workspace` 与 `/workspace/` 同锁；`/workspace-alt` 不同锁）。
+- 差异：base64-over-exec 的 `hydrate_tar`（python `subprocess.run(['tar','xf',...])`）未加 flock。
+- 验证：`cargo test -p agentscope-extensions-sandbox --lib -j 2` → 326 passed / 0 failed。

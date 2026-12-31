@@ -106,3 +106,30 @@
 - `cargo check --workspace --all-targets -j 2` → EXIT=0。
 - `cargo fmt --all -- --check` → 仅剩 3 个既有未格式化文件（本次改动包已 `cargo fmt -p agentscope-harness -p agentscope-extensions-sandbox`）。
 - 改动未提交（`dev` 分支）。
+
+## 2026-12-31 第九批迁移（batch9）
+
+范围：Java `3699806a2..a8713fc79`（13 提交）。harness 侧条目 HARNESS-75/76/77/78。
+
+### HARNESS-75：小数比率阈值只舍去不足一个 token（Java `69099a1a9`，#5243）
+
+- **改动位置**：`crates/agentscope-harness/src/agent/memory/compaction.rs`：新增 `ratio_tokens(budget, ratio)`（把 `(0,1)` 比例的最短十进制表示拆为 `(digits, scale)` 整数乘除；`!ratio > 0 && ratio < 1` 仍走原浮点路径）+ `decimal_scaled` 辅助；`resolve_for_request_budget` 水位与 `resolve_effective` 动态保尾均改用 `ratio_tokens`。
+- **测试**：`decimal_ratios_floor_only_fractional_tokens`（`0.58 * 100 = 58`、`0.29 * 100 = 29`、`(100, 101, 2)` → 56）。
+- **说明**：Java 用 `BigDecimal.valueOf(ratio).multiply(BigDecimal.valueOf(budget)).intValue()`；Rust 用最短十进制字符串解析成整数对做乘除，等价十进制语义。
+
+### HARNESS-76：压缩生命周期流事件不迁移（Java `83b425684`，#4721）
+
+- **裁定**：设计决定（不迁移）。Java 为订阅者新增 stream-only `context_compaction_started` / `context_compaction_finished` `CustomEvent`（并在 `InvocationRecorder.observe` 映射为不落日志），以及取消/超时区分。Rust 摘要式压缩已退役（HARNESS-D11）；对话内压缩（`compact_conversation`）无独立 start/finish 阶段；现行保留 `compaction/start`、`compaction/end` 日志事实 + 单条 in-band marker（`conversation_compaction::compaction_event`）。
+
+### HARNESS-77：跨天日期投影与压缩摘要保留日期（Java `f1fdc440d`，#4817）
+
+- **裁定**：待办（延后，登记差异）。Java `ConversationDateProjection` / `MessageDates` 给跨天请求的历史消息加 `<CONVERSATION_DATE>` 文本块，压缩摘要记录被覆盖日期区间并在跨天 transcript 加 `Date:` 头；Rust `WorkspaceContextMiddleware` 只在 system prompt 输出 `Today's date is {date}`（`workspace_context.rs:697`），历史消息无日期边界、摘要不记覆盖区间。该特性依赖 Java request projection 管线，Rust `ContextMiddleware` 管道尚未接线，本批不落地。
+
+### HARNESS-78：dataagent 单节点工作区快照配置（Java `27ee04e42`，#5152）
+
+- **裁定**：不适用。Java 示例应用 `agentscope-dataagent` 的 `dataagent.sandbox.snapshot-dir`，Rust 无 dataagent 示例。
+
+### 验证
+
+- `cargo test -p agentscope-harness --lib -j 2` → 971 passed / 0 failed / 7 ignored（compaction 32）。
+- `cargo check --workspace --all-targets -j 2` → EXIT=0。

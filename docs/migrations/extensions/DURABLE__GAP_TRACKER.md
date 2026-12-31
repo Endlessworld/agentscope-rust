@@ -92,3 +92,10 @@
 | 编号 | 提交 | 结论 | 说明 |
 |---|---|---|---|
 | DURABLE-20 | `bd308edb1`（B2/C2） | **设计决定（不迁移）/ 无落点** | `DurableWorkspaceStore` 的 `getMany` / `listKeys` / `requiresLegacyFilesystemReplay` 与 legacy replay 路径在 Rust 无对应（Rust 无 Durable workspace store）；待将来 Durable workspace store 迁移时再评估。已在 §3.3 登记 |
+### 2026-12-31 第九批迁移（batch9，Java 3699806a2..a8713fc79）
+
+| 编号 | Java 提交 | 结论 | 说明 |
+|---|---|---|---|
+| DURABLE-21 | `a6b7e7028` | **无落点（设计决定）** | Java `DurableWorkspaceStore.putIfVersion(requestId, …)` 以已提交 receipt 重放条件工作区写（先查 receipt 再上传、上传后再校验版本）；Rust 无 Durable workspace store（沿用 DURABLE-20 口径） |
+| DURABLE-22 | `c3c6ae547` | **无落点（设计决定）** | Java durable AG-UI 适配器用已提交 interrupt 关闭 run（`DurableAguiEventAdapter`）；Rust 无 durable AG-UI 适配器 crate |
+| DURABLE-23 | `410b3c5ab` | **无落点（等价）** | Java `JdbcRecordStore` 把 PostgreSQL 快照的 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` 移入事务内；Rust `agentscope-durable-jdbc` 的 `PostgresStore` 只实现 `RecordStore`（事务内 `SELECT … FOR UPDATE` + CAS bump），无只读快照事务路径，该缺陷路径不存在 |

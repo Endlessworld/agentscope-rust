@@ -197,3 +197,26 @@
 - **改动位置**：`crates/agentscope-core/src/model/classifier.rs`（新增，8 类等价类型）、`crates/agentscope-core/src/model/mod.rs`（`pub mod classifier;` + `pub use`：`ChoiceAnswer`/`ChoiceQuestion`/`ClassifierAnswer`/`ClassifierInput`/`ClassifierModel`/`ClassifierQuestion`/`ClassifierRequest`/`ClassifierResponse`/`RefusalAnswer`）。
 - **测试**：`model::classifier::tests` 13 条（移植 Java `ClassifierModelTest` 7 个用例 + `ClassifierValidationTest` 校验语义）；`cargo test -p agentscope-core --lib model::classifier` → 13 passed。
 - **已知差异**：`ClassifierResponse` 无 `Clone`/`PartialEq`/`Debug`（`Box<dyn ClassifierAnswer>`）；questions/answers/criteria/probabilities 用 `BTreeMap`（字典序，Java 插入序）；options/JSON 保序；Java NPE 在 Rust 不可表达；`ClassCastException` → `Err`；无 KV cache 影响、无新依赖。
+
+## 2026-12-31 第九批迁移（batch9）
+
+范围：Java `3699806a2..a8713fc79`。core 侧条目 CORE-53/54/55。
+
+### CORE-53：请求头大小写不敏感、最后一次赋值生效（Java `d8a8d1fb4`，#5242）
+
+- **改动位置**：`crates/agentscope-core/src/model/generate_options.rs`：`GenerateOptionsBuilder::additional_header` 插入前 `retain(|existing, _| !existing.eq_ignore_ascii_case(&k))`，最后一次赋值的名称拼写与值生效。
+- **测试**：`crates/agentscope-core/tests/model_test.rs::additional_header_last_assignment_wins_case_insensitively`（`X-Title` → `x-title` → `X-Title`，结果仅 1 个键，值 `third`）。
+- **差异**：`additional_headers` 仍为 `HashMap`（不保留赋值顺序，Java 改 `LinkedHashMap`）；`merge_options` 未做大小写归并；provider 侧由 `HeaderMap` 自身大小写不敏感覆盖。
+
+### CORE-54：无状态 Streamable HTTP MCP 客户端（Java `61d0115a1`，#5050）
+
+- **裁定**：待办（登记差异）。Java 新增 `StatelessMcpClientWrapper` / `SharedHttpClientBuilder`（约 690 行）与 `McpClientBuilder` 无状态开关；Rust MCP 客户端走 `rust-mcp-sdk` 1.0.1 `ClientStreamableTransport`（`agentscope-harness/src/agent/mcp_client_manager.rs`），SDK 无该无状态模式。
+
+### CORE-55：协议标识与 JVM locale 无关（Java `fe5e05285`，#4788）
+
+- **裁定**：已完成（等价，无需改动）。Java 把 `.toLowerCase()` 改成 `Locale.ROOT`（土耳其 locale 的 `I` → `ı` 问题）；Rust `str::to_lowercase()` / `eq_ignore_ascii_case` 无 locale 依赖，缺陷路径不存在。
+
+### 验证
+
+- `cargo test -p agentscope-core --lib -j 2` → 718 passed / 0 failed / 4 ignored。
+- `cargo test -p agentscope-core --test model_test -j 2` → 14 passed。

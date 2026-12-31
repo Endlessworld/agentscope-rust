@@ -235,3 +235,13 @@
 - **状态**：设计决定（不迁移）/ 无落点（待将来 Durable workspace store 迁移时再评估）；已在 tracker §3.3 登记 DURABLE-20。
 - **测试/验证**：无代码改动，无需执行。
 - **差异/简化**：Rust 现行架构无 Durable workspace store，暂不立项。
+
+## 2026-12-31 第九批迁移（batch9）
+
+范围：Java `3699806a2..a8713fc79`。durable 侧条目 DURABLE-21/22/23。
+
+- **DURABLE-21**（`a6b7e7028`，#5257，无落点/设计决定）：Java `DurableWorkspaceStore.putIfVersion(requestId, …)` 以已提交 receipt 重放条件工作区写（先查 receipt 再上传、上传后再校验版本）；Rust 无 Durable workspace store（沿用 DURABLE-20 口径）。
+- **DURABLE-22**（`c3c6ae547`，#4596，无落点/设计决定）：Java durable AG-UI 适配器用已提交 interrupt 关闭 run（`DurableAguiEventAdapter`，配套 `protocol/schema.json` 变更）；Rust 无 durable AG-UI 适配器 crate。
+- **DURABLE-23**（`410b3c5ab`，#5124，无落点/等价）：Java `JdbcRecordStore` 把 PostgreSQL 快照的 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` 移入事务内（原在 `setAutoCommit(false)` 前设置连接级属性，污染池化连接）；Rust `crates/agentscope-durable-jdbc` 的 `PostgresStore` 只实现 `RecordStore`（事务内 `SELECT … FOR UPDATE` + CAS bump），无只读快照事务路径，缺陷路径不存在。
+
+- **测试/验证**：无代码改动，无需执行。

@@ -514,3 +514,10 @@ cargo test -p agentscope-extensions-model
 
 - `openai/mod.rs::prepare_body`：per-call `enableThinking` 从 `extra_body` 剥离（creation-time knob 调用期无翻译，否则作为顶层 wire 字段外泄）；非字符串 `vendorRules` 改为显式未知覆盖（不回落按模型名推断，避免 `deepseek-ai/...` 误触 DeepSeek 规则）；新增测试 `siliconflow::tests::per_call_knobs_are_consumed_instead_of_leaking_onto_the_wire`（`openai::siliconflow` 9→10）。
 - 计数订正：`openai::openrouter` 8→9、`openai::volcengine` 9→10（初稿少计 1）。
+
+## 2026-12-31 第九批迁移（batch9）
+
+范围：Java `3699806a2..a8713fc79`。models 侧条目 MODEL-51。
+
+- **MODEL-51**（`e35ead604`，#4514，**待办/延后**）：Java 新增 Gemini 无状态 Interactions API 适配器（`GeminiInteractionsChatModel` 465 行 + `InteractionsRequestMapper` 724 + `InteractionsStreamingAssembler` 544 + `InteractionsResponseParser` 395 + `InteractionsMediaConverter` 371 + `InteractionsErrorTranslator` 258 + `InteractionsMultiAgentFormatter` 185 + 常量/异常/provider/`GeminiClientFactory`；主代码约 2 300 行，测试约 2 500 行）。Rust `crates/agentscope-extensions-model/src/gemini`（7 文件 3 060 行）仅 `generateContent` / `streamGenerateContent` 路径。新适配器体量大，独立分批处理；本批仅登记。
+- **验证**：无代码改动，无需执行。

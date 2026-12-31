@@ -109,6 +109,22 @@ fn generate_options_merge_precedence() {
 }
 
 #[test]
+fn additional_header_last_assignment_wins_case_insensitively() {
+    // Java #5242: a header name is case-insensitive, so the last assignment wins including
+    // its spelling instead of leaving a conflicting duplicate behind.
+    let options = GenerateOptions::builder()
+        .additional_header("X-Title", "first")
+        .additional_header("x-title", "second")
+        .additional_header("X-Title", "third")
+        .build();
+    assert_eq!(options.additional_headers.len(), 1);
+    assert_eq!(
+        options.additional_headers.get("X-Title"),
+        Some(&"third".to_string())
+    );
+}
+
+#[test]
 fn generate_options_request_output_limit_replaces_inherited_limits() {
     let primary = GenerateOptions::builder().max_tokens(64).build();
     let fallback = GenerateOptions::builder()

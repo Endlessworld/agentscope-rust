@@ -232,7 +232,13 @@ impl GenerateOptionsBuilder {
         self
     }
     pub fn additional_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.additional_headers.insert(k.into(), v.into());
+        // The last assignment wins, including the spelling of the name; a header name is
+        // case-insensitive, so an earlier spelling cannot survive alongside the new one
+        // (mirrors Java `GenerateOptions.Builder#additionalHeader`, #5242).
+        let k = k.into();
+        self.additional_headers
+            .retain(|existing, _| !existing.eq_ignore_ascii_case(&k));
+        self.additional_headers.insert(k, v.into());
         self
     }
     pub fn additional_body_param(mut self, k: impl Into<String>, v: serde_json::Value) -> Self {

@@ -133,6 +133,62 @@ pub fn ensure_success(
     ))
 }
 
+/// Normalizes a POSIX workspace root the way Java
+/// `WorkspaceMountSupport#normalizeVirtualPath` does: trim, unify backslashes, collapse repeated
+/// slashes and drop a trailing slash; an empty result is `/`.
+pub fn normalize_virtual_path(raw: &str) -> String {
+    let unified = raw.trim().replace('\\', "/");
+    let mut collapsed = String::with_capacity(unified.len());
+    let mut previous_was_slash = false;
+    for ch in unified.chars() {
+        if ch == '/' {
+            if previous_was_slash {
+                continue;
+            }
+            previous_was_slash = true;
+        } else {
+            previous_was_slash = false;
+        }
+        collapsed.push(ch);
+    }
+    if collapsed.chars().count() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    if collapsed.is_empty() {
+        "/".to_string()
+    } else {
+        collapsed
+    }
+}
+
+/// Container-local lock file serializing workspace extraction for one root.
+///
+/// Mirrors Java `KubernetesSandbox#lockPathHash`: the first 8 SHA-256 bytes of the normalized
+/// root, hex-encoded. Equivalent spellings such as `/workspace` and `/workspace/` share a lock.
+pub fn hydrate_lock_path(root: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(normalize_virtual_path(root).as_bytes());
+    let hash: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("/tmp/.agentscope-hydrate-{hash}.lock")
+}
+
+/// Builds the shell command extracting `tar_path` into `root`, serialized per container-local
+/// lock when `flock` is available (Java `KubernetesSandbox#extractArchive`, #5279).
+///
+/// Concurrent hydrates on one pod race inside GNU `tar`; the kernel releases the lock when the
+/// command exits or is killed on timeout.
+pub fn hydrate_extract_command(tar_path: &str, root: &str) -> String {
+    let tar_cmd = format!("tar -xf {} -C {}", shell_quote(tar_path), shell_quote(root));
+    let lock = hydrate_lock_path(root);
+    format!(
+        "if command -v flock >/dev/null 2>&1; then {{ flock 9 && {tar_cmd}; }} 9>>{}; else {tar_cmd}; fi",
+        shell_quote(&lock)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +212,45 @@ mod tests {
         assert_eq!(shell_quote("simple"), "simple");
         assert_eq!(shell_quote("with space"), "'with space'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn normalize_virtual_path_collapses_and_strips() {
+        assert_eq!(normalize_virtual_path("//mnt//data//"), "/mnt/data");
+        assert_eq!(normalize_virtual_path("/mnt/data"), "/mnt/data");
+        assert_eq!(normalize_virtual_path("  /mnt/data/  "), "/mnt/data");
+        assert_eq!(normalize_virtual_path("/"), "/");
+        assert_eq!(normalize_virtual_path(""), "/");
+    }
+
+    #[test]
+    fn hydrate_extraction_serializes_per_root_with_a_normalized_lock() {
+        let command =
+            hydrate_extract_command("/workspace/.agentscope-tmp/ws-hydrate-1.tar", "/workspace");
+        assert!(
+            command.contains("if command -v flock >/dev/null 2>&1; then {"),
+            "{command}"
+        );
+        assert!(command.contains("flock 9 && tar -xf "), "{command}");
+        assert!(
+            command.contains("9>>/tmp/.agentscope-hydrate-"),
+            "{command}"
+        );
+        assert!(command.contains("; else tar -xf "), "{command}");
+        assert!(command.ends_with("; fi"), "{command}");
+
+        let lock = hydrate_lock_path("/workspace");
+        assert_eq!(lock, hydrate_lock_path("/workspace/"));
+        assert_ne!(lock, hydrate_lock_path("/workspace-alt"));
+        let hash = lock
+            .trim_start_matches("/tmp/.agentscope-hydrate-")
+            .trim_end_matches(".lock");
+        assert_eq!(
+            hash.len(),
+            16,
+            "lock hash is the first 8 SHA-256 bytes: {lock}"
+        );
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{lock}");
     }
 
     #[test]

@@ -39,7 +39,7 @@ use crate::remote::{
     RemoteSandboxClient, RemoteSandboxHandle, RemoteSandboxStateData, TAR_TIMEOUT_SECONDS,
 };
 use crate::retry::{with_retries, RetryPolicy};
-use crate::workspace::shell_quote;
+use crate::workspace::{hydrate_extract_command, shell_quote};
 
 /// CRD group for `SandboxClaim`.
 pub const CLAIM_API_GROUP: &str = "extensions.agents.x-k8s.io";
@@ -1562,11 +1562,10 @@ impl KubernetesBackend {
         ensure_output_success("workspace hydrate staging", &mkdir)?;
         let extracted = match transfer.upload_file(&absolute, archive).await {
             Ok(()) => {
-                let command = format!(
-                    "tar -xf {} -C {}",
-                    shell_quote(&absolute),
-                    shell_quote(root)
-                );
+                // Serialized per container-local lock file when `flock` is available, so
+                // concurrent hydrates on a retained pod cannot race inside GNU `tar`
+                // (Java `KubernetesSandbox#extractArchive`, #5279).
+                let command = hydrate_extract_command(&absolute, root);
                 match self
                     .exec_in(handle, &command, None, TAR_TIMEOUT_SECONDS)
                     .await

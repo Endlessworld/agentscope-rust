@@ -298,6 +298,38 @@ impl Default for CompactionConfig {
     }
 }
 
+/// Multiplies `budget` by `ratio`, dropping only fractional tokens.
+///
+/// Decimals such as `0.58` must yield `58` tokens for a budget of `100`; binary floating
+/// point cannot guarantee that (`0.58 * 100 = 57.99999999999999`). Mirrors Java
+/// `CompactionConfig#ratioTokens` (#5243).
+fn ratio_tokens(budget: usize, ratio: f64) -> usize {
+    if !(ratio > 0.0 && ratio < 1.0) {
+        return (budget as f64 * ratio) as usize;
+    }
+    // `format!("{ratio}")` prints the shortest decimal that round-trips, like Java's
+    // `BigDecimal.valueOf(double)`.
+    match decimal_scaled(ratio) {
+        Some((digits, scale)) => {
+            let product = (budget as u128).saturating_mul(digits);
+            (product / 10u128.pow(scale)).min(usize::MAX as u128) as usize
+        }
+        None => (budget as f64 * ratio) as usize,
+    }
+}
+
+/// Splits a `(0, 1)` ratio's shortest decimal form into `(digits, scale)`.
+fn decimal_scaled(ratio: f64) -> Option<(u128, u32)> {
+    let text = ratio.to_string();
+    let (int_part, frac_part) = text.split_once('.')?;
+    let scale = u32::try_from(frac_part.len()).ok()?;
+    if scale == 0 || scale > 38 {
+        return None;
+    }
+    let digits = format!("{int_part}{frac_part}").parse::<u128>().ok()?;
+    Some((digits, scale))
+}
+
 impl CompactionConfig {
     pub fn builder() -> CompactionConfigBuilder {
         CompactionConfigBuilder::default()
@@ -366,7 +398,7 @@ impl CompactionConfig {
         let trigger = if self.trigger_tokens > 0 {
             self.trigger_tokens.min(budget)
         } else {
-            let watermark = ((ratio_budget as f64) * self.trigger_ratio).floor() as usize;
+            let watermark = ratio_tokens(ratio_budget, self.trigger_ratio);
             watermark.saturating_sub(fixed_tokens).max(1).min(budget)
         };
         self.resolve_effective(trigger, budget, ratio_budget)
@@ -394,7 +426,7 @@ impl CompactionConfig {
         let (keep, keep_cap) = if self.keep_tokens >= 0 {
             (self.keep_tokens as usize, budget / 2)
         } else {
-            let target = ((ratio_budget as f64) * self.keep_tokens_ratio) as usize;
+            let target = ratio_tokens(ratio_budget, self.keep_tokens_ratio);
             (
                 self.keep_tokens_max.min(self.keep_tokens_min.max(target)),
                 budget.min(effective_trigger) / 2,
@@ -2659,6 +2691,19 @@ mod tests {
         assert_eq!(resolved.trigger_tokens, 1);
         assert_eq!(resolved.keep_tokens, 0);
         assert_eq!(resolved.keep_messages, 1);
+    }
+
+    #[test]
+    fn decimal_ratios_floor_only_fractional_tokens() {
+        let config = CompactionConfig::builder()
+            .trigger_ratio(0.58)
+            .keep_tokens_ratio(0.29)
+            .build();
+        let resolved = config.resolve_for_request_budget(100, 100, 0);
+        assert_eq!(resolved.trigger_tokens, 58);
+        assert_eq!(resolved.keep_tokens, 29);
+        let with_fixed = config.resolve_for_request_budget(100, 101, 2);
+        assert_eq!(with_fixed.trigger_tokens, 56);
     }
 
     #[test]

@@ -407,3 +407,10 @@ cargo test -p agentscope-extensions-protocol -p agentscope-extensions-a2a-client
 - `30dc84b59` chore(deps): bump a2a-java-sdk.version from 1.5.0.Final to 1.5.1.Final — **不可迁移**
   - 只改 `agentscope-dependencies-bom/pom.xml` 的 Maven 版本属性；Rust 的 A2A 为自研实现（`agentscope-extensions-a2a-client` / `agentscope-extensions-a2a-server`），不依赖该 SDK，无对应改动。
 
+
+### 2026-12-31 第九批迁移（batch9，Java 3699806a2..a8713fc79）
+
+- `3e0bd0cb7` feat(a2a): support HarnessAgent through an opt-in server runner (#5129) — **待办（延后）**
+  - Java 新增 `HarnessAgentRunner`（a2a-server 可选依赖 harness），按请求构建 `HarnessAgent`、按 taskId 跟踪取消并关闭；`AgentRequestOptions.toRuntimeContext()` 上移。
+  - Rust 现状：`crates/agentscope-extensions-a2a-server/src/runner.rs` 的 `TaskAgent` trait + `BaseReActAgentRunner` 只实现了 `impl TaskAgent for ReActAgent`；`agentscope-extensions-a2a-server` 未依赖 `agentscope-harness`，`HarnessAgent` 也未实现 `TaskAgent`。落地需加可选依赖 + 新 runner（含 `HarnessAgent` 的关闭/中断语义），本批登记 `PROTO-A2A-16`，独立处理。
+- `61d0115a1` 无状态 Streamable HTTP MCP 客户端 + 共享工具发现 → 归 CORE-54（core MCP 面）。
