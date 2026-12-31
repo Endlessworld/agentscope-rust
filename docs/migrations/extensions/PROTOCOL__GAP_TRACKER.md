@@ -410,7 +410,10 @@ cargo test -p agentscope-extensions-protocol -p agentscope-extensions-a2a-client
 
 ### 2026-12-31 第九批迁移（batch9，Java 3699806a2..a8713fc79）
 
-- `3e0bd0cb7` feat(a2a): support HarnessAgent through an opt-in server runner (#5129) — **待办（延后）**
-  - Java 新增 `HarnessAgentRunner`（a2a-server 可选依赖 harness），按请求构建 `HarnessAgent`、按 taskId 跟踪取消并关闭；`AgentRequestOptions.toRuntimeContext()` 上移。
-  - Rust 现状：`crates/agentscope-extensions-a2a-server/src/runner.rs` 的 `TaskAgent` trait + `BaseReActAgentRunner` 只实现了 `impl TaskAgent for ReActAgent`；`agentscope-extensions-a2a-server` 未依赖 `agentscope-harness`，`HarnessAgent` 也未实现 `TaskAgent`。落地需加可选依赖 + 新 runner（含 `HarnessAgent` 的关闭/中断语义），本批登记 `PROTO-A2A-16`，独立处理。
+- `3e0bd0cb7`（PROTO-A2A-16）feat(a2a): support HarnessAgent through an opt-in server runner (#5129) — **已完成**
+  - 新增 `crates/agentscope-extensions-a2a-server/src/harness_runner.rs`（feature 条件 `#[cfg(feature = "harness")]`）：`HarnessAgentRunner`（`new(name, description, build)`，闭包每任务构建一个 `HarnessAgent`；`running_task_ids()` 观测）；`AgentRunner` 实现：`stream_events`（缓冲）、`stream_events_incremental`（真流式 + `TaskGuard`）、`stop`（移除任务条目后 `interrupt_session` / `interrupt`）；`TaskGuard::drop` 在完成/失败/丢弃时移除条目并 `shutdown()` 该 agent；`drag` 前先查重（不构建一次性 agent）；`apply_identity` 把 `user_id`/`session_id` 写入嵌入 agent 的 `AgentState`；确认结果请求且 agent 无状态时拒绝。
+  - `crates/agentscope-extensions-a2a-server/Cargo.toml`：`agentscope-harness = { workspace = true, optional = true }` + `[features] harness = ["dep:agentscope-harness"]`；`lib.rs` 条件导出 `HarnessAgentRunner`。
+  - 测试：`harness_runner::tests` 6 条（card 元数据不构建 agent、真实 `HarnessAgent` 流式结果、缺 taskId 拒绝、重复 taskId 构建前拒绝、identity 写入状态、stop 清理条目）。
+  - 与 Java 差异：Java 的 `AgentRun.prepareRun(...).stream()` 与 `close()` 在 Rust 中对应 `stream_events(messages, StreamOptions::defaults())` 与 `shutdown().await`（后者在 `TaskGuard::drop` 里 `tokio::spawn` 调度）；`AgentRequestOptions.toRuntimeContext()` 上移无对应（Rust 无 `RuntimeContext` 构造入参，直接写 `AgentState`）。
+  - 验证：`cargo test -p agentscope-extensions-a2a-server --features harness --lib -j 2` → **99 passed / 0 failed**；默认 feature `--lib` → **93 passed**；`cargo check -p agentscope-extensions-a2a-server --all-targets`（双 feature）EXIT=0；`cargo fmt -p agentscope-extensions-a2a-server -- --check` 干净。
 - `61d0115a1` 无状态 Streamable HTTP MCP 客户端 + 共享工具发现 → 归 CORE-54（core MCP 面）。

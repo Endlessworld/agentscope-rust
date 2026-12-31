@@ -13,6 +13,7 @@ categories.workspace = true
 [dependencies]
 agentscope-core = { workspace = true }
 agentscope-extensions-a2a-client = { workspace = true }
+agentscope-harness = { workspace = true, optional = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
@@ -21,3 +22,10 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+
+[features]
+default = []
+# Enables `impl TaskAgent for HarnessAgent` and `HarnessAgentRunner` (Java
+# `HarnessAgentRunner`, #5129). Java keeps harness a `provided`/optional dependency of
+# a2a-server; Rust mirrors that with this opt-in feature.
+harness = ["dep:agentscope-harness"]

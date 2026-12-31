@@ -24,6 +24,8 @@
 pub mod card;
 pub mod context_resolver;
 pub mod executor;
+#[cfg(feature = "harness")]
+pub mod harness_runner;
 pub mod registry;
 pub mod runner;
 pub mod server;
@@ -31,6 +33,8 @@ pub mod transport;
 
 pub use context_resolver::{A2aCallContext, A2aContextResolver, A2aIdentity, A2aResolveError};
 pub use executor::{AgentExecuteProperties, AgentOutputProjector};
+#[cfg(feature = "harness")]
+pub use harness_runner::HarnessAgentRunner;
 pub use registry::{AgentRegistry, AgentRegistryService, RegistrationReport};
 pub use runner::{
     BaseReActAgentRunner, ReActAgentBuilderFactory, ReActAgentWithBuilderRunner, TaskAgent,

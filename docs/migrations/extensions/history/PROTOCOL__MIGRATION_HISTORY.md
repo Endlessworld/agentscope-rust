@@ -437,3 +437,13 @@ cargo test -p agentscope-extensions-protocol -j 2   # facade，仅 re-export
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 复核对齐口径：Java 子模块 = `agentscope-extensions-protocol/{a2a-client,a2a-server,agent-protocol,agui,chat-completions-web}`（a2a 在 `agentscope-extensions-a2a/*` 下）。
+
+## 2026-12-31 第九批迁移（batch9，Java 3699806a2..a8713fc79）
+
+### PROTO-A2A-16：A2A 的 HarnessAgentRunner（Java `3e0bd0cb7`，#5129）
+
+- **改动位置**：`crates/agentscope-extensions-a2a-server/src/harness_runner.rs`（新增，`#[cfg(feature = "harness")]` 条件模块）；`Cargo.toml` 增加 `agentscope-harness = { workspace = true, optional = true }` 与 `[features] harness = ["dep:agentscope-harness"]`；`lib.rs` 条件导出 `HarnessAgentRunner`。
+- **实现**：`HarnessAgentRunner::new(name, description, build)`——卡元数据独立于 agent 构建；`AgentRunner::stream_events`（缓冲）与 `stream_events_incremental`（真流式，`TaskGuard` 随流 drop）；`stop` 先移除任务条目再按 session 作用域 `interrupt_session` / `interrupt`；`TaskGuard::drop` 在完成/失败/丢弃时移除条目并 `tokio::spawn(agent.shutdown())`；重复 taskId 在构建前拒绝（`already_started`）；`apply_identity` 把 `user_id`/`session_id` 写入嵌入 agent 的 `AgentState`；确认结果请求且 agent 无状态时拒绝。
+- **测试**：`harness_runner::tests` 6 条——`card_metadata_is_advertised_without_building_an_agent`、`a_request_streams_the_harness_agent_result`、`a_missing_task_id_is_rejected`、`a_duplicate_task_id_is_refused_before_building`、`the_request_identity_reaches_the_agent_state`、`stop_clears_the_task_entry`。
+- **差异**：Java `AgentRun.prepareRun(...)` / `close()` 在 Rust 对应 `stream_events(StreamOptions::defaults())` / `shutdown().await`（drop 内 spawn）；`AgentRequestOptions.toRuntimeContext()` 上移无对应（Rust 无 `RuntimeContext` 构造入参，直接写 `AgentState`）。
+- **验证**：`cargo test -p agentscope-extensions-a2a-server --features harness --lib -j 2` → 99 passed / 0 failed；默认 feature `--lib` → 93 passed；`cargo check -p agentscope-extensions-a2a-server --all-targets`（双 feature）EXIT=0；`cargo fmt -p agentscope-extensions-a2a-server -- --check` 干净。
