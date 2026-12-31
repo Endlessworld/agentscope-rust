@@ -398,6 +398,7 @@ impl Middleware for ContextMiddleware {
             session_id: ctx.session_id().map(str::to_string),
             call_id: uuid::Uuid::new_v4().to_string(),
             purpose: ContextPurpose::Reasoning,
+            turn_date: Some(super::message_dates::resolve_turn_date(ctx)),
         };
         let pipeline = Arc::clone(&self.pipeline);
         let overflow = self.overflow.clone();
@@ -792,24 +793,27 @@ async fn compact_overflow(
     let outcome = if force {
         overflow
             .compactor
-            .compact_forced_with_metrics_observed(
+            .compact_forced_with_metrics_observed_at(
                 history,
                 &config,
                 agent_id,
                 &effective_session,
                 recorder,
                 None,
+                Some(super::message_dates::resolve_turn_date(ctx)),
             )
             .await
     } else {
         overflow
             .compactor
-            .compact_if_needed_with_metrics(
+            .compact_if_needed_with_metrics_observed_at(
                 history,
                 &config,
                 agent_id,
                 &effective_session,
                 recorder,
+                None,
+                Some(super::message_dates::resolve_turn_date(ctx)),
             )
             .await
     };

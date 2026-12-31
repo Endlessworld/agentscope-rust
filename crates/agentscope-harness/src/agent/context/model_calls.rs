@@ -75,6 +75,7 @@ async fn auxiliary_inner(
         session_id: ctx.and_then(|ctx| ctx.session_id().map(str::to_string)),
         call_id: uuid::Uuid::new_v4().to_string(),
         purpose: ContextPurpose::Summary,
+        turn_date: ctx.map(super::message_dates::resolve_turn_date),
     };
 
     // Same retry/timeout policy as a reasoning call. Without it the provider applies whatever

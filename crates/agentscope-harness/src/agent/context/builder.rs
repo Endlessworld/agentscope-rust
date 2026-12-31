@@ -328,6 +328,9 @@ impl ContextPipeline {
     ) -> crate::Result<PrepareOutcome> {
         agentscope_core::diag::mark("context:enter");
         let purpose = request.purpose;
+        let turn_date = request
+            .turn_date
+            .unwrap_or_else(|| chrono::Local::now().date_naive());
         let task_revision = task_state.map(|state| state.revision()).unwrap_or(0);
         let mut transforms: Vec<String> = Vec::new();
 
@@ -408,6 +411,11 @@ impl ContextPipeline {
         if self.config.project_plan_state && purpose == ContextPurpose::Reasoning {
             prepared = remove_synthetic(prepared, &[MessageKind::PlanState]);
         }
+        // Request-only temporal projection: a cross-day conversation anchors the date on request
+        // copies (compaction summaries, each day's first genuine user turn, cross-day tool
+        // resumes). Durable history is never mutated by it.
+        prepared = super::date_projection::Session::new(Some(turn_date), None).project(prepared);
+        agentscope_core::diag::mark("context:dates");
         // The provider's latest `usage.input_tokens` is the only count. Without a provider
         // report (first call, or just after a compaction invalidated the anchor) the size is
         // unknown: `context_usage` returns `0`, which callers must read as "no data".
@@ -636,6 +644,7 @@ impl ContextPipeline {
     /// This is what keeps the request a projection rather than an ever-growing transcript:
     /// old runtime/reference messages are dropped and regenerated from the current material.
     fn with_materials(&self, messages: Vec<Msg>, items: &[ContextItem]) -> Vec<Msg> {
+        let messages = super::date_projection::strip(messages);
         let mut expanded: Vec<Msg> = Vec::with_capacity(messages.len());
         for message in messages {
             if super::render::has_kind(&message, MessageKind::CompiledSystem) {

@@ -30,6 +30,7 @@ mod tests {
     #[test]
     fn the_resource_carries_the_java_conventions() {
         assert!(CONTEXT_CONVENTIONS.contains("TASK_STATE"));
+        assert!(CONTEXT_CONVENTIONS.contains("CONVERSATION_DATE"));
         assert!(CONTEXT_CONVENTIONS.contains("HARNESS_CONTEXT"));
         assert!(CONTEXT_CONVENTIONS.trim().len() > 100);
     }

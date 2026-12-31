@@ -157,6 +157,7 @@ async fn compact_conversation(
     agent_id: String,
     history_override: Option<Vec<Msg>>,
     observed_tokens: Option<usize>,
+    turn_date: chrono::NaiveDate,
 ) -> Result<Option<CompactedConversation>, ()> {
     let (history, system, session_id) = {
         let guard = state.lock().unwrap();
@@ -182,13 +183,14 @@ async fn compact_conversation(
     }
 
     let (replacement, metrics) = match compactor
-        .compact_if_needed_with_metrics_observed(
+        .compact_if_needed_with_metrics_observed_at(
             history,
             &config,
             &agent_id,
             &session_id,
             recorder.as_ref(),
             observed_tokens,
+            Some(turn_date),
         )
         .await
     {
@@ -258,6 +260,7 @@ impl Middleware for ConversationCompactionMiddleware {
         let recorder = ctx.extension::<InvocationRecorder>(RECORDER_CONTEXT_KEY);
         let failed_at = Arc::clone(&self.failed_at);
         let requested = Arc::clone(&self.requested);
+        let turn_date = crate::agent::context::resolve_turn_date(ctx);
 
         let fut = async move {
             // A summarizer outage must not be paid again on every step. The request is left
@@ -300,6 +303,7 @@ impl Middleware for ConversationCompactionMiddleware {
                 agent_id.clone(),
                 Some(history),
                 observed_tokens,
+                turn_date,
             )
             .await
             {
@@ -347,6 +351,7 @@ impl Middleware for ConversationCompactionMiddleware {
         let delta_tx = ctx.delta_tx.clone();
         let failed_at = Arc::clone(&self.failed_at);
         let requested = Arc::clone(&self.requested);
+        let turn_date = crate::agent::context::resolve_turn_date(ctx);
 
         let fut = async move {
             // The request survives a cooldown: a summarizer outage must not swallow the
@@ -393,6 +398,7 @@ impl Middleware for ConversationCompactionMiddleware {
                 agent_id.clone(),
                 Some(history),
                 observed_tokens,
+                turn_date,
             )
             .await
             {

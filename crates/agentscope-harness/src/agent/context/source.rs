@@ -57,6 +57,8 @@ pub struct ContextRequest {
     pub session_id: Option<String>,
     pub call_id: String,
     pub purpose: ContextPurpose,
+    /// Calendar date frozen at the start of the conversation turn; `None` falls back to today.
+    pub turn_date: Option<chrono::NaiveDate>,
 }
 
 impl Default for ContextRequest {
@@ -67,6 +69,7 @@ impl Default for ContextRequest {
             session_id: None,
             call_id: String::new(),
             purpose: ContextPurpose::Reasoning,
+            turn_date: None,
         }
     }
 }

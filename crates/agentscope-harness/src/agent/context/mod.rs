@@ -11,8 +11,10 @@
 pub mod builder;
 pub mod context_middleware;
 pub mod conventions;
+pub mod date_projection;
 pub mod item;
 pub mod learned_windows;
+pub mod message_dates;
 pub mod model_calls;
 pub mod policy;
 pub mod render;
@@ -25,8 +27,15 @@ pub use builder::{
 };
 pub use context_middleware::ContextMiddleware;
 pub use conventions::{CONTEXT_CONVENTIONS, CONTEXT_CONVENTIONS_INSTRUCTION_ID};
+pub use date_projection::{
+    has_annotations, strip as strip_date_annotations, Session as DateProjectionSession,
+};
 pub use item::{content_hash, ContextBlock, ContextItem, ContextItemPlacement, ContextPurpose};
 pub use learned_windows::{LearnedContextWindows, LearnedWindowMiddleware};
+pub use message_dates::{
+    format_date, freeze_turn_date, is_real_user_message, parse_date, resolve_summary_date_range,
+    resolve_turn_date, DateRange, TURN_DATE_CONTEXT_KEY,
+};
 pub use model_calls::{auxiliary, auxiliary_text};
 pub use policy::{
     ApproximateEstimator, ContextManifest, ContextManifestItem, ContextPolicy,

@@ -245,7 +245,12 @@ impl Middleware for WorkspaceContextMiddleware {
         // The host definitions (`AGENTS.md`, `knowledge/`) are read host-first by
         // `WorkspaceManager`, so what gets frozen is the host copy — a sandbox-side edit can
         // neither be frozen nor leak into the next session (#3388).
-        let session_key = ctx.session_id().map(str::to_string);
+        // The cache key carries the frozen turn date so a session that spans several calendar
+        // days refreshes the date line (mirroring Java `buildTurnDateSection(rc)`), while a
+        // same-day session keeps one byte-identical section (prompt cache preserved).
+        let session_key = ctx
+            .session_id()
+            .map(|key| format!("{key}|{}", crate::agent::context::resolve_turn_date(ctx)));
         let cached = session_key.as_ref().and_then(|key| {
             let guard = self
                 .frozen_section
@@ -694,7 +699,7 @@ fn build_session_context_section(
     agent_name: &str,
     environment_memory: Option<&str>,
 ) -> String {
-    let today = chrono::Local::now().format("%A %b %-d, %Y").to_string();
+    let today = crate::agent::context::format_date(crate::agent::context::resolve_turn_date(rc));
     let platform = platform_description();
     let temp_dir = java_style_temp_dir();
     let dynamic_part = build_session_dynamic_part(rc, environment_memory);
@@ -1039,6 +1044,61 @@ mod tests {
         assert!(!alpha.contains("thread-alpha"), "{alpha}");
         assert!(!beta.contains("thread-beta"), "{beta}");
         assert!(!alpha.contains("AgentStateStore ID"), "{alpha}");
+    }
+
+    #[test]
+    fn session_context_prints_the_frozen_turn_date_in_canonical_form() {
+        let rc = RuntimeContext::new().with_extension_arc(
+            crate::agent::context::TURN_DATE_CONTEXT_KEY,
+            Arc::new(chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()),
+        );
+        let section =
+            build_session_context_section(Path::new("/tmp/ws"), &rc, "HarnessAgent", None);
+        assert!(
+            section.contains("Today's date is 2026-12-08 (Tuesday)."),
+            "{section}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cross_day_session_refreshes_the_date_line_but_a_same_day_session_stays_frozen() {
+        let ws = std::env::temp_dir().join(format!("wctx-date-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("MEMORY.md"), "memory").unwrap();
+        let wm = Arc::new(WorkspaceManager::with_fs(ws.clone(), None));
+        let middleware = WorkspaceContextMiddleware::new(wm);
+        let day1 = RuntimeContext::new()
+            .with_session_id("sess-date")
+            .with_extension_arc(
+                crate::agent::context::TURN_DATE_CONTEXT_KEY,
+                Arc::new(chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()),
+            );
+        let day2 = RuntimeContext::new()
+            .with_session_id("sess-date")
+            .with_extension_arc(
+                crate::agent::context::TURN_DATE_CONTEXT_KEY,
+                Arc::new(chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap()),
+            );
+
+        let first = middleware.on_system_prompt(&day1, String::new()).await;
+        assert!(
+            first.contains("Today's date is 2026-12-08 (Tuesday)"),
+            "{first}"
+        );
+        let again = middleware.on_system_prompt(&day1, String::new()).await;
+        assert_eq!(again, first, "same-day calls keep a byte-identical section");
+
+        // A later turn date rebuilds the section: the date line must not stay stale across days.
+        let next_day = middleware.on_system_prompt(&day2, String::new()).await;
+        assert!(
+            next_day.contains("Today's date is 2026-12-12 (Saturday)"),
+            "{next_day}"
+        );
+        assert!(
+            !next_day.contains("2026-12-08"),
+            "a stale date line would contradict the new turn date: {next_day}"
+        );
+        std::fs::remove_dir_all(ws).ok();
     }
 
     #[test]

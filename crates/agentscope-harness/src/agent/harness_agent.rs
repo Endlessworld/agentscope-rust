@@ -417,13 +417,14 @@ impl HarnessAgent {
         )
         .await;
         let (replacement, metrics) = compactor
-            .compact_if_needed_with_metrics_observed(
+            .compact_if_needed_with_metrics_observed_at(
                 history,
                 &forced,
                 &self.agent_id,
                 &session_id,
                 None,
                 observed,
+                Some(crate::agent::context::resolve_turn_date(&ctx)),
             )
             .await?;
         let summary = replacement
