@@ -6,12 +6,11 @@
 use agentscope_core::error::{Error, Result};
 use rust_mcp_sdk::mcp_client::{client_runtime, ClientHandler, McpClientOptions};
 use rust_mcp_sdk::schema::{
-    ClientCapabilities, Implementation, InitializeRequestParams, LATEST_PROTOCOL_VERSION,
+    ClientCapabilities, Implementation, RequestMetaObject, LATEST_PROTOCOL_VERSION,
 };
-use rust_mcp_sdk::{McpClient, StdioTransport, ToMcpClientHandler, TransportOptions};
-use rust_mcp_transport::{
-    ClientSseTransport, ClientSseTransportOptions, ClientStreamableTransport, RequestOptions,
-    StreamableTransportOptions,
+use rust_mcp_sdk::{
+    ClientDetails, ClientSseTransport, ClientSseTransportOptions, McpClient, RequestOptions,
+    StdioTransport, StreamableTransportOptions, ToMcpClientHandler, TransportOptions,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -164,17 +163,6 @@ pub struct McpServerConfig {
     /// servers advertising the same tool name cannot overwrite each other. Mirrors Java
     /// `McpServerConfig.prefixToolNames` (default `false`).
     pub prefix_tool_names: bool,
-    /// Whether connecting opens the streamable-HTTP server-to-client stream (a
-    /// standalone `GET` to the MCP endpoint) up front.
-    ///
-    /// The transport used to open that stream unconditionally. A server that does not
-    /// implement it answers `405`, and the failure happened *before* the initialization
-    /// handshake, so a perfectly usable server could not be registered at all (#2003).
-    /// With the default `false` messages travel over the `POST` responses, which every
-    /// streamable-HTTP server supports; enable it for servers that push notifications
-    /// between calls (`notifications/tools/list_changed`, resource updates, ...).
-    /// Ignored by the stdio and SSE transports.
-    pub open_connection_on_startup: bool,
 }
 
 impl McpServerConfig {
@@ -187,7 +175,6 @@ impl McpServerConfig {
             propagate_meta: true,
             transport: None,
             prefix_tool_names: false,
-            open_connection_on_startup: false,
         }
     }
 
@@ -226,15 +213,6 @@ impl McpServerConfig {
     /// `McpServerConfig.setPrefixToolNames`.
     pub fn prefix_tool_names(mut self, prefix: bool) -> Self {
         self.prefix_tool_names = prefix;
-        self
-    }
-
-    /// Opens the streamable-HTTP server-to-client stream at connect time.
-    ///
-    /// Off by default so servers without a standalone stream (they answer `405` to the
-    /// `GET`) can still be registered; see the field documentation above.
-    pub fn open_connection_on_startup(mut self, open: bool) -> Self {
-        self.open_connection_on_startup = open;
         self
     }
 }
@@ -281,13 +259,13 @@ impl McpClientManager {
 
     /// Connects to an MCP server using the specified client ID.
     ///
-    /// This method establishes the connection to the MCP server and
-    /// performs the initialization handshake.
+    /// MCP 2026-07-28 has no initialize handshake: the client identity and
+    /// capabilities ride on every request's `_meta`, so connecting only builds
+    /// the transport and discovers the server's tools.
     pub async fn connect(&self, client_id: &str) -> Result<()> {
-        // Snapshot the configuration, then drop the registry lock: the handshake and the
-        // tool discovery await the network, and holding the lock across them stalled
-        // every other operation on every other server (a slow `initialize` on one server
-        // blocked `list_tools`/`call_tool` for all of them).
+        // Snapshot the configuration, then drop the registry lock: transport
+        // startup and the tool discovery await the network, and holding the lock
+        // across them stalled every other operation on every other server.
         let config = {
             let clients = self.clients.lock().await;
             let client = clients
@@ -300,8 +278,9 @@ impl McpClientManager {
             client.config.clone()
         };
 
-        // Create client details
-        let client_details = InitializeRequestParams {
+        // Create client details. 2.x has no initialize handshake: capabilities and
+        // client identity ride on every request's `_meta`.
+        let client_details = ClientDetails {
             capabilities: ClientCapabilities::default(),
             client_info: Implementation {
                 name: "agentscope-harness-mcp-client".into(),
@@ -311,8 +290,6 @@ impl McpClientManager {
                 icons: vec![],
                 website_url: None,
             },
-            protocol_version: LATEST_PROTOCOL_VERSION.into(),
-            meta: None,
         };
 
         // Create handler
@@ -349,14 +326,11 @@ impl McpClientManager {
                     TransportOptions::default(),
                 )
                 .map_err(|e| Error::Other(format!("Failed to create stdio transport: {}", e)))?;
-                client_runtime::create_client(McpClientOptions {
+                client_runtime::create_client(McpClientOptions::new(
                     client_details,
                     transport,
-                    handler: handler.to_mcp_client_handler(),
-                    task_store: None,
-                    server_task_store: None,
-                    message_observer: None,
-                })
+                    handler.to_mcp_client_handler(),
+                ))
             }
             PlannedTransport::Sse { url } => {
                 // Legacy SSE transport.
@@ -366,17 +340,14 @@ impl McpClientManager {
                 };
                 let transport = ClientSseTransport::new(url, sse_options)
                     .map_err(|e| Error::Other(format!("Failed to create SSE transport: {}", e)))?;
-                client_runtime::create_client(McpClientOptions {
+                client_runtime::create_client(McpClientOptions::new(
                     client_details,
                     transport,
-                    handler: handler.to_mcp_client_handler(),
-                    task_store: None,
-                    server_task_store: None,
-                    message_observer: None,
-                })
+                    handler.to_mcp_client_handler(),
+                ))
             }
             PlannedTransport::StreamableHttp { url } => {
-                // Streamable HTTP transport.
+                // Streamable HTTP transport: each request opens its own stream.
                 let transport_options = StreamableTransportOptions {
                     mcp_url: url.clone(),
                     request_options: RequestOptions {
@@ -384,27 +355,12 @@ impl McpClientManager {
                         ..RequestOptions::default()
                     },
                 };
-                // `standalone` makes the transport open the server-to-client SSE stream
-                // with a `GET` as soon as it starts. A server that does not implement it
-                // answers `405`, which fails the whole connection *before* the
-                // initialization handshake even though plain `POST` would have worked, so
-                // it is opt-in rather than hardcoded (#2003).
-                let transport = ClientStreamableTransport::new(
-                    &transport_options,
-                    None,
-                    config.open_connection_on_startup,
-                )
-                .map_err(|e| {
-                    Error::Other(format!("Failed to create streamable HTTP transport: {}", e))
-                })?;
-                client_runtime::create_client(McpClientOptions {
+                client_runtime::with_transport_options(
                     client_details,
-                    transport,
-                    handler: handler.to_mcp_client_handler(),
-                    task_store: None,
-                    server_task_store: None,
-                    message_observer: None,
-                })
+                    transport_options,
+                    handler,
+                    None,
+                )
             }
         };
 
@@ -563,9 +519,9 @@ impl McpClientManager {
 
     /// Calls a tool on the specified client with request metadata.
     ///
-    /// `meta` becomes the MCP request's `_meta` field; `None` omits the field
-    /// entirely (fail-closed), mirroring Java `McpClientWrapper.callTool` when
-    /// propagation is disabled.
+    /// `meta` entries are merged into the MCP request's `_meta` (`extra` on the
+    /// protocol's mandatory `RequestMetaObject`); `None` adds no caller entries,
+    /// mirroring Java `McpClientWrapper.callTool` when propagation is disabled.
     pub async fn call_tool_with_meta(
         &self,
         client_id: &str,
@@ -597,22 +553,20 @@ impl McpClientManager {
 
         // The connection-level switch is authoritative and read live on every call,
         // so a caller cannot leak metadata to a server configured as untrusted: the
-        // meta is dropped here, before it reaches the SDK. `None` omits `_meta`.
+        // meta is dropped here, before it reaches the SDK.
         let meta = if propagate_meta { meta } else { None };
-        // Convert arguments to MCP tool call params
-        let params = rust_mcp_sdk::schema::CallToolRequestParams {
-            name: tool_name.to_string(),
-            arguments: Some(arguments.as_object().cloned().unwrap_or_default()),
-            meta: meta.map(|extra| rust_mcp_sdk::schema::CallToolMeta {
-                progress_token: None,
-                extra: Some(extra),
-            }),
-            task: None,
-        };
+        // MCP 2026-07-28 requires `_meta` on every request (protocol version, client
+        // capabilities, client info); caller entries ride in `extra`.
+        let details = mcp_client.client_details();
+        let mut request_meta =
+            RequestMetaObject::new(LATEST_PROTOCOL_VERSION, details.capabilities.clone())
+                .with_client_info(details.client_info.clone());
+        request_meta.extra = meta;
+        let params = rust_mcp_sdk::schema::CallToolRequestParams::new(tool_name, request_meta)
+            .with_arguments(arguments.as_object().cloned().unwrap_or_default());
 
         // Call the tool
-        let result = mcp_client
-            .request_tool_call(params)
+        let result = call_tool_with_request_meta(mcp_client.as_ref(), params)
             .await
             .map_err(|e| Error::Other(format!("Tool call failed: {}", e)))?;
 
@@ -701,9 +655,40 @@ impl McpClientManager {
     }
 }
 
+/// Sends a `tools/call` request with the caller's `_meta` (the protocol-required fields
+/// plus any propagated entries).
+///
+/// `McpClient::request` stamps its own connection-level `_meta` via `with_meta` and
+/// would drop the propagated entries, so the request is sent directly and the response
+/// decoded here.
+async fn call_tool_with_request_meta(
+    mcp_client: &dyn McpClient,
+    params: rust_mcp_sdk::schema::CallToolRequestParams,
+) -> rust_mcp_sdk::error::SdkResult<rust_mcp_sdk::schema::CallToolResult> {
+    use rust_mcp_sdk::schema::{
+        schema_utils::{McpMessage, MessageFromClient, RequestFromClient},
+        RpcError, ServerResult,
+    };
+    let response = mcp_client
+        .send(
+            MessageFromClient::RequestFromClient(RequestFromClient::CallToolRequest(params)),
+            None,
+            None,
+        )
+        .await?;
+    let message = response.ok_or_else(|| {
+        RpcError::internal_error()
+            .with_message("An empty response was received from the server.".to_string())
+    })?;
+    if message.is_error() {
+        return Err(message.as_error()?.error.into());
+    }
+    let result: ServerResult = message.as_response()?.result;
+    Ok(result.try_into()?)
+}
+
 /// Default client handler for MCP client.
 struct DefaultClientHandler;
-
 #[async_trait::async_trait]
 impl ClientHandler for DefaultClientHandler {
     // Use default implementations for all methods
@@ -983,7 +968,7 @@ mod tests {
 
     /// A stand-in MCP client that records every tool call it would have sent.
     struct RecordingClient {
-        client_info: InitializeRequestParams,
+        client_details: ClientDetails,
         calls: std::sync::Mutex<Vec<rust_mcp_sdk::schema::CallToolRequestParams>>,
         /// How long a `request_tool_call` pretends to take, for concurrency tests.
         delay: Option<std::time::Duration>,
@@ -992,7 +977,7 @@ mod tests {
     impl RecordingClient {
         fn new() -> Self {
             Self {
-                client_info: InitializeRequestParams {
+                client_details: ClientDetails {
                     capabilities: ClientCapabilities::default(),
                     client_info: Implementation {
                         name: "recording".into(),
@@ -1002,8 +987,6 @@ mod tests {
                         icons: vec![],
                         website_url: None,
                     },
-                    protocol_version: LATEST_PROTOCOL_VERSION.into(),
-                    meta: None,
                 },
                 calls: std::sync::Mutex::new(Vec::new()),
                 delay: None,
@@ -1016,12 +999,14 @@ mod tests {
             self
         }
 
-        fn last_meta(&self) -> Option<rust_mcp_sdk::schema::CallToolMeta> {
+        /// The caller-propagated `_meta` entries of the last call (`None` when the
+        /// connection is disabled, i.e. only the protocol-required fields are sent).
+        fn last_meta(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
             self.calls
                 .lock()
                 .unwrap()
                 .last()
-                .and_then(|p| p.meta.clone())
+                .and_then(|p| p.meta.extra.clone())
         }
 
         fn call_count(&self) -> usize {
@@ -1035,22 +1020,7 @@ mod tests {
             Ok(())
         }
 
-        fn set_server_details(
-            &self,
-            _server_details: rust_mcp_sdk::schema::InitializeResult,
-        ) -> SdkResult<()> {
-            Ok(())
-        }
-
         async fn terminate_session(&self) {}
-
-        fn task_store(&self) -> Option<Arc<rust_mcp_sdk::task_store::ClientTaskStore>> {
-            None
-        }
-
-        fn server_task_store(&self) -> Option<Arc<rust_mcp_sdk::task_store::ServerTaskStore>> {
-            None
-        }
 
         async fn shut_down(&self) -> SdkResult<()> {
             Ok(())
@@ -1060,50 +1030,39 @@ mod tests {
             true
         }
 
-        fn client_info(&self) -> &InitializeRequestParams {
-            &self.client_info
+        fn client_details(&self) -> &ClientDetails {
+            &self.client_details
         }
 
-        fn server_info(&self) -> Option<rust_mcp_sdk::schema::InitializeResult> {
-            None
-        }
-
-        async fn session_id(&self) -> Option<rust_mcp_transport::SessionId> {
+        async fn session_id(&self) -> Option<rust_mcp_sdk::SessionId> {
             None
         }
 
         async fn send(
             &self,
-            _message: rust_mcp_sdk::schema::MessageFromClient,
-            _request_id: Option<rust_mcp_sdk::schema::RequestId>,
+            message: rust_mcp_sdk::schema::MessageFromClient,
+            request_id: Option<rust_mcp_sdk::schema::RequestId>,
             _request_timeout: Option<std::time::Duration>,
         ) -> SdkResult<Option<rust_mcp_sdk::schema::ServerMessage>> {
-            Ok(None)
-        }
-
-        async fn send_batch(
-            &self,
-            _messages: Vec<rust_mcp_sdk::schema::ClientMessage>,
-            _timeout: Option<std::time::Duration>,
-        ) -> SdkResult<Option<Vec<rust_mcp_sdk::schema::ServerMessage>>> {
-            Ok(None)
-        }
-
-        async fn request_tool_call(
-            &self,
-            params: rust_mcp_sdk::schema::CallToolRequestParams,
-        ) -> SdkResult<rust_mcp_sdk::schema::CallToolResult> {
+            use rust_mcp_sdk::schema::schema_utils::RequestFromClient;
+            use rust_mcp_sdk::schema::{MessageFromClient, ServerJsonrpcResponse, ServerResult};
+            let MessageFromClient::RequestFromClient(RequestFromClient::CallToolRequest(params)) =
+                message
+            else {
+                return Ok(None);
+            };
             // The real call awaits the server; the registry lock must not be held meanwhile.
             if let Some(delay) = self.delay {
                 tokio::time::sleep(delay).await;
             }
             self.calls.lock().unwrap().push(params);
-            Ok(rust_mcp_sdk::schema::CallToolResult {
-                content: Vec::new(),
-                is_error: None,
-                meta: None,
-                structured_content: None,
-            })
+            let result = rust_mcp_sdk::schema::CallToolResult::from_content(Vec::new());
+            Ok(Some(rust_mcp_sdk::schema::ServerMessage::Response(
+                ServerJsonrpcResponse::new(
+                    request_id.unwrap_or(rust_mcp_sdk::schema::RequestId::Integer(0)),
+                    ServerResult::CallToolResult(result),
+                ),
+            )))
         }
     }
 
@@ -1192,18 +1151,11 @@ mod tests {
     }
 
     #[test]
-    fn the_startup_stream_is_opt_in() {
-        // The streamable transport used to open the server-to-client stream
-        // unconditionally, which fails `initialize` on servers that answer 405 to it
-        // (#2003).
+    fn config_keeps_the_documented_defaults() {
         let config = McpServerConfig::new("srv").url("http://mcp.example.com/mcp");
-        assert!(!config.open_connection_on_startup);
-        assert!(
-            McpServerConfig::new("srv")
-                .url("http://mcp.example.com/mcp")
-                .open_connection_on_startup(true)
-                .open_connection_on_startup
-        );
+        assert!(config.propagate_meta);
+        assert!(!config.prefix_tool_names);
+        assert_eq!(config.transport, None);
     }
 
     #[tokio::test]
@@ -1248,8 +1200,7 @@ mod tests {
             .await
             .unwrap();
 
-        let meta = recorder.last_meta().expect("meta must reach the SDK");
-        let extra = meta.extra.expect("caller-provided entries are kept");
+        let extra = recorder.last_meta().expect("meta must reach the SDK");
         assert_eq!(
             extra["io.agentscope/toolCallId"],
             serde_json::json!("call-1")

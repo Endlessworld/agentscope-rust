@@ -576,7 +576,7 @@ Round 2 §3.3.6「剩余 P1/P2」清单整体顺延（MODEL-05~08/10、SANDBOX-0
 | `ToolSearchMiddleware` 宿主装配 | **不接线**（维持 Round 5 决定；宿主可 `builder.middleware(...)` 自注册） | Java harness 模块无对应装配点（全仓只见 `agentscope-examples/.../ToolSearchExample.java` 与 core 测试），`HarnessAgent.Builder` 无旋钮 |
 | JDK SPI 方言自动注册 | **已完成（设计决定，不迁移）**，与 JDBC tracker §3.4 口径统一 | Rust 无运行时类路径扫描；第三方方言经 `detect_dialect` / `JdbcDialectBuilder` / 构造参数 `Arc<dyn AbstractJdbcDialect>` 显式注入已覆盖需求，残余仅「零配置自动发现」 |
 | SKILLS P1-09 测试覆盖 | **关为基线记录**（93，不与 Java 192 追数） | Rust 以表驱动 + 集成用例为主，粒度不同，数字不可比 |
-| HIGRESS 原始 schema | **不改 harness** | `rust-mcp-sdk` 的 `ToolInputSchema` 为封闭类型，未建模根级关键字在反序列化即丢，harness 侧无原始 JSON 可取（非取舍问题）；需要者各自旁路 |
+| HIGRESS 原始 schema | **不改 harness**（历史裁定；2026-12-31 SDK 2.4.0 后前提已变） | `rust-mcp-sdk` 1.0.1 的 `ToolInputSchema` 为封闭类型，未建模根级关键字在反序列化即丢，harness 侧无原始 JSON 可取（非取舍问题）；需要者各自旁路。**2026-12-31 更正**：`rust-mcp-sdk` 2.4.0（`rust-mcp-schema` 2.1.0）改 `$schema` + `type` + `extra` 全量扁平转发，根级关键字不再丢失；当前 harness 与 higress 均已迁到 2.4.0，HIGRESS 的 `list_tool_specs` 旁路保留但不再是必需 |
 | AP wire 双键（snake_case + camelCase） | **保留，不设淘汰期** | 成本 0，同时兼容 Java 端与 Rust 端消费者 |
 | CORE-30（历史 32 条上限）/ MODEL-10（缺 encrypted 软跳过） | **保留（有意偏离）** | 均已文档化，差异理由明确 |
 

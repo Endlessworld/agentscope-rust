@@ -139,7 +139,9 @@ http = "1"
 bytes = "1"
 
 # MCP 客户端 SDK：harness 与 higress 共用，版本必须一致，故上提 workspace（2026-10-29）。
-rust-mcp-sdk = { version = "1.0.1", default-features = false }
+# 2.x 对应 MCP 2026-07-28 协议（无 initialize 握手、stateless）。HTTP 传输以显式 client
+# feature 打开（避免 sdk 的 `sse`/`streamable-http` 连带编译 server 侧）。
+rust-mcp-sdk = { version = "2.4.0", default-features = false }
 # skill 包 zip（NACOS 的 skill 资源上传/下载）。
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 

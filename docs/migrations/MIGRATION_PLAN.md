@@ -84,9 +84,9 @@
 20+ 事件类映射为一个带 payload 的 enum，用 serde tag 保持 JSON 兼容，与 Java 端字段对齐以保证跨语言状态文件可读。已实现 31/31 变体。
 
 ### 4.5 MCP 集成（使用 rust-mcp-sdk）
-- 客户端：`rust_mcp_sdk::mcp_client::{ClientRuntime, McpClientOptions, ClientHandler}`。
-- `rust_mcp_transport` 提供 stdio/sse 传输；`rust_mcp_macros::MCPToolSchema` 生成 schema；`rust_mcp_extra` 提供 SessionStore/EventStore。
-- 依赖：`rust-mcp-sdk = { version = "1.0.1", default-features = false }`（crates.io；**不用 path 依赖**，与 `async-openai` 同一约定）。
+- 客户端：`rust_mcp_sdk::mcp_client::{ClientRuntime, McpClientOptions, ClientHandler}`，streamable HTTP 走 `client_runtime::with_transport_options`。
+- `rust_mcp_sdk` 重新导出 stdio/SSE/streamable 传输（显式 client feature：`transport-streamable-http-client-reqwest` 等）；`rust_mcp_macros::MCPToolSchema` 生成 schema。
+- 依赖：`rust-mcp-sdk = { version = "2.4.0", default-features = false }`（crates.io；**不用 path 依赖**，与 `async-openai` 同一约定）。2.x 对应 MCP 2026-07-28 无状态协议：无 `initialize` 握手，客户端身份/能力随每请求 `_meta`（`RequestMetaObject`）。
 
 ### 4.6 沙箱与文件系统
 - `kubernetes-client`/docker → Rust `kube` / `bollard`；tar 解压 → `tar` + `flate2`（zip-slip 防护）；本地 fs → `tokio::fs` / `walkdir` / `glob`。

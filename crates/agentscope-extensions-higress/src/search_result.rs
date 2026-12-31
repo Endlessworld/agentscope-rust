@@ -102,12 +102,13 @@ impl HigressToolSearchResult {
         Self::error("No content in tool search result")
     }
 
-    /// Parses from the MCP `structuredContent` map.
+    /// Parses from the MCP `structuredContent` value.
     fn parse_from_structured_content(
-        structured_content: &serde_json::Map<String, Value>,
+        structured_content: &Value,
     ) -> std::result::Result<Self, String> {
         let tools_value = structured_content
-            .get("tools")
+            .as_object()
+            .and_then(|map| map.get("tools"))
             .ok_or_else(|| "Invalid structuredContent format".to_string())?;
         let tools_array = tools_value
             .as_array()
@@ -210,6 +211,13 @@ mod tests {
     use super::*;
 
     fn call_result(json: Value) -> CallToolResult {
+        let mut json = json;
+        if let Some(object) = json.as_object_mut() {
+            // MCP 2026-07-28 servers stamp `resultType` on every result.
+            object
+                .entry("resultType".to_string())
+                .or_insert_with(|| serde_json::json!("complete"));
+        }
         serde_json::from_value(json).expect("valid CallToolResult")
     }
 

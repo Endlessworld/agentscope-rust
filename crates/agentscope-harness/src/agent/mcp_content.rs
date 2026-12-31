@@ -56,8 +56,7 @@ pub fn convert_call_tool_result(tool_name: &str, result: &CallToolResult) -> Too
 
     if blocks.is_empty() {
         if let Some(structured) = &result.structured_content {
-            let text = serde_json::to_string_pretty(&serde_json::Value::Object(structured.clone()))
-                .unwrap_or_default();
+            let text = serde_json::to_string_pretty(structured).unwrap_or_default();
             blocks.push(ContentBlock::Text(TextBlock::new(text)));
         }
     }
@@ -74,6 +73,23 @@ pub fn convert_call_tool_result(tool_name: &str, result: &CallToolResult) -> Too
     ToolResultBlock::new("", tool_name, blocks)
 }
 
+/// Decodes a JSON `CallToolResult`, defaulting an absent `resultType` to `complete`.
+///
+/// MCP 2026-07-28 servers must stamp `resultType`, but earlier servers (and older
+/// proxied responses) omit it; the SDK applies the same `complete` fallback when
+/// parsing `ServerResult`, so the JSON decode path mirrors it.
+pub fn call_tool_result_from_value(
+    value: serde_json::Value,
+) -> std::result::Result<CallToolResult, serde_json::Error> {
+    let mut value = value;
+    if let Some(object) = value.as_object_mut() {
+        object
+            .entry("resultType".to_string())
+            .or_insert_with(|| serde_json::Value::String("complete".to_string()));
+    }
+    serde_json::from_value(value)
+}
+
 /// Converts the JSON form a [`McpClientManager`](super::mcp_client_manager::McpClientManager)
 /// tool call returns, falling back to a text rendering of the raw payload when it is not
 /// a valid `CallToolResult`.
@@ -84,7 +100,7 @@ pub fn convert_call_tool_result_value(
     tool_name: &str,
     value: &serde_json::Value,
 ) -> ToolResultBlock {
-    match serde_json::from_value::<CallToolResult>(value.clone()) {
+    match call_tool_result_from_value(value.clone()) {
         Ok(result) => convert_call_tool_result(tool_name, &result),
         Err(_) => {
             let text = match value {
@@ -151,7 +167,11 @@ pub fn customized_result_metadata(
         tool_name,
         remote_tool_name,
         arguments,
-        result_meta: result.meta.as_ref().unwrap_or(&empty),
+        result_meta: result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.extra.as_ref())
+            .unwrap_or(&empty),
         result,
     };
     let mut customized = JsonMap::new();
@@ -229,7 +249,7 @@ mod tests {
     use agentscope_core::message::ToolResultState;
 
     fn result_from(value: serde_json::Value) -> CallToolResult {
-        serde_json::from_value(value).expect("valid CallToolResult")
+        call_tool_result_from_value(value).expect("valid CallToolResult")
     }
 
     fn text_of(block: &ToolResultBlock) -> String {

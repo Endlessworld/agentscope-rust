@@ -795,11 +795,13 @@ impl HigressMcpClientWrapper {
     /// Lists the gateway's tools together with each tool's **raw** input schema.
     ///
     /// The typed [`Tool`] is exactly what [`list_tools`](Self::list_tools)
-    /// returns; the raw schema is the gateway's own JSON value, which the shared
-    /// `McpToolSource` port cannot carry because `rust_mcp_sdk`'s
-    /// `ToolInputSchema` is a closed struct (HIGRESS-01). Registration uses it so
-    /// root keywords (`$defs`, `additionalProperties`, boolean sub-schemas) still
-    /// reach the model, as they do in Java (raw schema map, `putAll`).
+    /// returns; the raw schema is the gateway's own JSON value. Since
+    /// `rust-mcp-sdk` 2.x (`rust_mcp_schema` 2.x) the typed `ToolInputSchema`
+    /// forwards the whole map in `extra`, so this is now belt-and-braces rather
+    /// than the only way to keep root keywords (HIGRESS-01). Registration uses
+    /// it so root keywords (`$defs`, `additionalProperties`, boolean
+    /// sub-schemas) still reach the model, as they do in Java (raw schema map,
+    /// `putAll`).
     pub async fn list_tool_specs(&self) -> Result<Vec<(Tool, Value)>> {
         if self.enable_tool_search {
             let query = self.tool_search_query.as_deref().unwrap_or_default();
@@ -909,7 +911,7 @@ impl HigressMcpClientWrapper {
                     .call_tool_by_server(&self.name, tool_name, arguments, meta),
             )
             .await?;
-        let result: CallToolResult = serde_json::from_value(raw)
+        let result: CallToolResult = agentscope_harness::agent::call_tool_result_from_value(raw)
             .map_err(|e| Error::Other(format!("Failed to decode tool call result: {}", e)))?;
         if result.is_error == Some(true) {
             tracing::warn!(
@@ -1000,7 +1002,7 @@ pub fn convert_to_mcp_tool(tool_info: &HigressToolInfo) -> Tool {
         .input_schema
         .as_ref()
         .and_then(build_input_schema)
-        .unwrap_or_else(|| ToolInputSchema::new(Vec::new(), None, None));
+        .unwrap_or_else(|| ToolInputSchema::new(None, None));
     // Java `HigressMcpClientWrapper.java:223-225` forwards `outputSchema` whenever
     // the gateway supplied one.
     let output_schema = tool_info
@@ -1016,7 +1018,6 @@ pub fn convert_to_mcp_tool(tool_info: &HigressToolInfo) -> Tool {
         output_schema,
         annotations: None,
         meta: None,
-        execution: None,
         icons: Vec::new(),
     }
 }
@@ -1083,71 +1084,36 @@ fn encode_query_component(raw: &str) -> String {
 
 /// Builds a [`ToolInputSchema`] from a raw JSON schema value.
 ///
-/// DESIGN: `rust-mcp-schema` 0.10.3 models the MCP input schema as a closed
-/// struct (`type: "object"` + `properties` + `required` only,
-/// `rust-mcp-schema-0.10.3/src/generated_schema/2025_06_18/mcp_schema.rs`
-/// `pub struct ToolInputSchema`), so keys such as `$schema`,
-/// `additionalProperties` or `$defs` have no representation and cannot be
-/// forwarded. Java passes the gateway map through verbatim because its
-/// `McpSchema.Tool` keeps the schema as an untyped map. This is a type-system
-/// limitation, not a dropped conversion: `properties`/`required` are preserved
-/// and each property is kept as its raw schema object.
+/// `rust-mcp-schema` 2.x models the input schema as `$schema` + a mandatory
+/// `type: object` + a flattened catch-all map, so the gateway map is forwarded
+/// verbatim (like Java `McpSchema.Tool`) instead of being rebuilt from
+/// `properties`/`required`. Non-object values have no schema to carry and
+/// degrade to `None`.
 fn build_input_schema(schema: &Value) -> Option<ToolInputSchema> {
     let object = schema.as_object()?;
-    let properties = object
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .map(|p| {
-            p.iter()
-                .filter_map(|(k, v)| v.as_object().map(|m| (k.clone(), m.clone())))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        });
-    let required = object
-        .get("required")
-        .and_then(|r| r.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    Some(ToolInputSchema::new(required, properties, None))
+    let mut extra = object.clone();
+    let schema_uri = extra
+        .remove("$schema")
+        .and_then(|value| value.as_str().map(str::to_string));
+    extra.remove("type");
+    Some(ToolInputSchema::new(schema_uri, Some(extra)))
 }
 
 /// Builds a [`ToolOutputSchema`] from a raw JSON schema value.
 ///
-/// Java passes the gateway's `outputSchema` map through verbatim. Rust's typed
-/// [`ToolOutputSchema`] can only describe `type: "object"` results, so a
-/// non-object schema (for example a top-level array) cannot be represented and
-/// degrades to `None` instead of silently claiming an object shape.
+/// `rust-mcp-schema` 2.x's [`ToolOutputSchema`] is `$schema` + a flattened
+/// catch-all map, so the gateway's `outputSchema` is forwarded verbatim (like
+/// Java, which passes the map through). Non-object values degrade to `None`.
 fn build_output_schema(schema: &Value) -> Option<rust_mcp_sdk::schema::ToolOutputSchema> {
     let object = schema.as_object()?;
-    // `ToolOutputSchema` hard-codes `type: "object"`, so only object (or
-    // untyped) results can be represented faithfully.
-    match object.get("type").and_then(|t| t.as_str()) {
-        None | Some("object") => {}
-        Some(_) => return None,
-    }
-    let properties = object
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .map(|p| {
-            p.iter()
-                .filter_map(|(k, v)| v.as_object().map(|m| (k.clone(), m.clone())))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        });
-    let required = object
-        .get("required")
-        .and_then(|r| r.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    Some(rust_mcp_sdk::schema::ToolOutputSchema::new(
-        required, properties, None,
-    ))
+    let mut extra = object.clone();
+    let schema_uri = extra
+        .remove("$schema")
+        .and_then(|value| value.as_str().map(str::to_string));
+    Some(rust_mcp_sdk::schema::ToolOutputSchema {
+        schema: schema_uri,
+        extra: Some(extra),
+    })
 }
 
 /// Converts a harness-discovered [`McpToolInfo`] into an MCP [`Tool`].
@@ -1158,8 +1124,8 @@ fn build_output_schema(schema: &Value) -> Option<rust_mcp_sdk::schema::ToolOutpu
 ///
 /// [`McpToolInfo`]: agentscope_harness::agent::McpToolInfo
 fn mcp_tool_info_to_tool(info: &agentscope_harness::agent::McpToolInfo) -> Tool {
-    let input_schema = build_input_schema(&info.parameters)
-        .unwrap_or_else(|| ToolInputSchema::new(Vec::new(), None, None));
+    let input_schema =
+        build_input_schema(&info.parameters).unwrap_or_else(|| ToolInputSchema::new(None, None));
     Tool {
         name: info.name.clone(),
         title: info.title.clone(),
@@ -1168,7 +1134,6 @@ fn mcp_tool_info_to_tool(info: &agentscope_harness::agent::McpToolInfo) -> Tool 
         output_schema: info.output_schema.as_ref().and_then(build_output_schema),
         annotations: None,
         meta: None,
-        execution: None,
         icons: Vec::new(),
     }
 }
@@ -1485,7 +1450,10 @@ mod tests {
             vec!["echo", "add"]
         );
         assert_eq!(tools[0].description.as_deref(), Some("echo tool"));
-        assert_eq!(tools[0].input_schema.required, vec!["q".to_string()]);
+        assert_eq!(
+            tools[0].input_schema.extra.as_ref().unwrap()["required"],
+            serde_json::json!(["q"])
+        );
         assert!(wrapper.get_cached_tool("echo").is_some());
     }
 
@@ -1819,16 +1787,16 @@ mod tests {
         assert_eq!(tool.name, "n");
         assert_eq!(tool.title.as_deref(), Some("t"));
         assert_eq!(tool.description.as_deref(), Some("d"));
-        assert_eq!(tool.input_schema.required, vec!["a".to_string()]);
-        let props = tool.input_schema.properties.as_ref().unwrap();
-        assert!(props.contains_key("a"));
+        let extra = tool.input_schema.extra.as_ref().unwrap();
+        assert_eq!(extra["required"], serde_json::json!(["a"]));
+        assert!(extra["properties"].as_object().unwrap().contains_key("a"));
     }
 
     #[test]
     fn convert_to_mcp_tool_without_schema_yields_empty_schema() {
         let tool = convert_to_mcp_tool(&HigressToolInfo::new("only"));
         assert_eq!(tool.name, "only");
-        assert!(tool.input_schema.required.is_empty());
+        assert!(tool.input_schema.extra.is_none());
     }
 
     #[test]
@@ -1841,8 +1809,7 @@ mod tests {
             output_schema: None,
         };
         let tool = convert_to_mcp_tool(&info);
-        assert!(tool.input_schema.required.is_empty());
-        assert!(tool.input_schema.properties.is_none());
+        assert!(tool.input_schema.extra.is_none());
     }
 
     #[test]
@@ -1961,12 +1928,19 @@ mod tests {
         assert_eq!(tools[0].name, "map___maps_weather");
         assert_eq!(tools[0].title.as_deref(), Some("maps_weather"));
         assert_eq!(tools[0].description.as_deref(), Some("Weather by city"));
-        assert_eq!(tools[0].input_schema.required, vec!["city".to_string()]);
+        assert_eq!(
+            tools[0].input_schema.extra.as_ref().unwrap()["required"],
+            serde_json::json!(["city"])
+        );
         // P1-2: `outputSchema` must survive the ToolInfo -> Tool conversion
         // (Java `HigressMcpClientWrapper.java:223-225`).
         let output = tools[0].output_schema.as_ref().unwrap();
-        assert_eq!(output.required, vec!["temp".to_string()]);
-        assert!(output.properties.as_ref().unwrap().contains_key("temp"));
+        let output_extra = output.extra.as_ref().unwrap();
+        assert_eq!(output_extra["required"], serde_json::json!(["temp"]));
+        assert!(output_extra["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("temp"));
 
         // Request body: exactly one call to the tool-search tool, carrying the
         // configured query and `topK` (Java `HigressMcpClientWrapper.java:164`
@@ -2051,10 +2025,10 @@ mod tests {
             .output_schema
             .as_ref()
             .expect("outputSchema must survive the plain list path");
-        assert_eq!(output_schema.required, vec!["temp".to_string()]);
-        assert!(output_schema
-            .properties
-            .as_ref()
+        let output_extra = output_schema.extra.as_ref().unwrap();
+        assert_eq!(output_extra["required"], serde_json::json!(["temp"]));
+        assert!(output_extra["properties"]
+            .as_object()
             .unwrap()
             .contains_key("temp"));
         // The cache stores the same metadata, not a stripped copy.
@@ -2193,14 +2167,18 @@ mod tests {
         let tool = convert_to_mcp_tool(&info);
 
         let output = tool.output_schema.unwrap();
-        assert_eq!(output.required, vec!["result".to_string()]);
-        assert!(output.properties.unwrap().contains_key("result"));
+        let extra = output.extra.unwrap();
+        assert_eq!(extra["required"], serde_json::json!(["result"]));
+        assert!(extra["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("result"));
     }
 
     #[test]
-    fn convert_to_mcp_tool_drops_non_object_output_schema() {
-        // Rust's typed `ToolOutputSchema` can only describe object results; an
-        // array schema must not be reported as an object shape.
+    fn convert_to_mcp_tool_forwards_array_output_schema() {
+        // 2.x's `ToolOutputSchema` is an open map (`extra`), so a non-object
+        // schema is forwarded verbatim like Java instead of being dropped.
         let info = HigressToolInfo {
             name: "n".into(),
             description: None,
@@ -2211,7 +2189,8 @@ mod tests {
 
         let tool = convert_to_mcp_tool(&info);
 
-        assert!(tool.output_schema.is_none());
+        let output = tool.output_schema.unwrap();
+        assert_eq!(output.extra.unwrap()["type"], serde_json::json!("array"));
     }
 
     #[test]
@@ -2229,7 +2208,8 @@ mod tests {
         let tool = convert_to_mcp_tool(&info);
 
         let output = tool.output_schema.unwrap();
-        assert!(output.properties.unwrap().contains_key("ok"));
-        assert!(output.required.is_empty());
+        let extra = output.extra.unwrap();
+        assert!(extra["properties"].as_object().unwrap().contains_key("ok"));
+        assert!(extra.get("required").is_none());
     }
 }

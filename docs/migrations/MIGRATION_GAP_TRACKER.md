@@ -54,7 +54,7 @@
 | harness.acp | — | `crates/agentscope-extensions-acp/`（2026-10-22 从 harness 抽出） | 新增模块 | AcpCodingAgent 包装 core ReActAgent（镜像 Kotlin AgiAgent/AgiAgentSession）；AcpAgentSession 权限确认/取消/流式/动态模型切换/per-session headers 全套落地 |
 | harness.middleware | 18+ | 11 文件 | 高 | 3 系统提示转换 + Inbox + AsyncTool + MemoryFlush + MemoryMaintenance + ToolResultEviction + SubagentsMiddleware + DynamicSubagentsMiddleware + **AgentTraceMiddleware（本轮）** + 配套 TaskTool/SubagentEntry/DefaultAgentManager/AgentSpecLoader；**WorkspaceContext/SandboxLifecycle 已接** |
 | harness.subagent | — | subagent/task/ 目录 | task 仓库已建 | BackgroundTask/TaskRepository/WorkspaceTaskRepository 完整；Local/Adopted 动态 spawn 已实现；**Remote（agent-protocol）任务 + 维护循环（heartbeat/sweep）已接线（见 §3.14 D6）** |
-| harness.mcp | — | mcp.rs + mcp_client_manager.rs | 高 | McpClientManager（rust-mcp-sdk v1.0.1 stdio）+ McpServerRegistrar 已实现；**SSE + Streamable HTTP 已接（WS 未做）** |
+| harness.mcp | — | mcp.rs + mcp_client_manager.rs | 高 | McpClientManager（rust-mcp-sdk v2.4.0 stdio，2026-12-31 由 1.0.1 升级）+ McpServerRegistrar 已实现；**SSE + Streamable HTTP 已接（WS 未做）** |
 | harness.skill | — | 7 文件 | 高 | curator/runtime/stager/prompt 完整，LLM 模式待接 |
 | harness.workspace | — | 7 文件 | 高 | constants/path_normalizer/plan/manager/index/namespace 已实现；**完整版 WorkspaceManager（两层次读写 + 命名空间 + SQLite 索引 + session/task/memory/skill 操作）本轮完成** |
 
@@ -196,10 +196,10 @@
 |---|---|---|---|
 | McpTool（handler 注入 + not_connected fallback） | — | ✅ 已完成 | tool/mcp.rs |
 | harness McpServerConfig/Registrar 声明 | — | ✅ 已完成 | agent/mcp.rs（注册为 stub） |
-| **rust-mcp-sdk 依赖接入** | McpClientManager | ✅ 已完成 | 已接入 `rust-mcp-sdk` v1.0.1（**crates.io**，根 `Cargo.toml` `rust-mcp-sdk = { version = "1.0.1", default-features = false }`，**非 path 依赖**）；`McpClientManager` 实现客户端生命周期管理（create/connect/disconnect/list_tools/call_tool）；`McpClientInstance` 管理连接状态和工具列表 |
+| **rust-mcp-sdk 依赖接入** | McpClientManager | ✅ 已完成 | 已接入 `rust-mcp-sdk`（**crates.io**，根 `Cargo.toml` `rust-mcp-sdk = { version = "2.4.0", default-features = false }`，**非 path 依赖**；2026-12-31 由 1.0.1 升到 2.4.0，对应 MCP 2026-07-28 无状态协议，无 `initialize` 握手）；`McpClientManager` 实现客户端生命周期管理（create/connect/disconnect/list_tools/call_tool）；`McpClientInstance` 管理连接状态和工具列表 |
 | **McpServerRegistrar 真实实现** | harness Registrar | ✅ 已完成 | `McpServerRegistrar` 已实现：使用 `McpClientManager` 管理连接；`register()` 方法异步创建客户端并连接；新增 `disconnect_all()`、`registered_servers()` 辅助方法；**#2877 注册结果上报已加（McpServerRegistrationListener + Success/Failed/Skipped 结果，with_listener 注入）** |
 | **McpTool e2e 接入 ReActAgent** | McpTool 被 agent 调用 | ✅ 已完成 | `McpClientManager::connect()` 现会在握手后调用 `request_tool_list()` 填充 `client.tools`（此前空列表）；新增 `find_client_id_by_server`/`call_tool_by_server` 辅助；`bridge_mcp_tools_to_toolkit()` 把已连接 server 的工具注册为 core `McpTool`（**core `McpTool` 新增 `async_handler`（`with_async_handler`）**，handler 直接 await `call_tool_by_server`，避免在 tokio 运行时内 `block_on` panic）；ACP 会话经 `AcpAgentSession::apply_mcp_servers` 桥接。**真实 e2e 通过**：`harness_mcp_bridge_test` 拉起 Node stdio MCP server → 发现 → 桥接 → 调用，输出回显验证（2 测试） |
-| **MCP SSE/HTTP 传输** | McpClientManager 传输层 | ✅ 已完成 | stdio 已通；新增 SSE（`ClientSseTransport`，URL 含 `/sse`）与 Streamable HTTP（`ClientStreamableTransport`，其余 URL）双传输，支持自定义 headers；依赖改为直接引入 `rust-mcp-transport` 的 `sse`/`streamable-http` feature（避开 rust-mcp-sdk 1.0.1 的 `sse`/`streamable-http` 会编译损坏的 server 侧 `mcp_http` 模块）；`McpServerConfig` 增 `headers`；ACP `apply_mcp_servers` 递归匹配 `McpServer::Http`/`Sse`，capabilities 声明 http/sse=true；2 单测（URL 路由 + config builder） |
+| **MCP SSE/HTTP 传输** | McpClientManager 传输层 | ✅ 已完成 | stdio 已通；新增 SSE（`ClientSseTransport`，URL 含 `/sse`）与 Streamable HTTP（其余 URL）双传输，支持自定义 headers；**2026-12-31（SDK 2.4.0）**：依赖改为 `rust-mcp-sdk` 的 `transport-sse-client-reqwest`/`transport-streamable-http-client-reqwest` feature（删除独立 `rust-mcp-transport` 依赖，2.4.0 已重新导出）；streamable 走 `client_runtime::with_transport_options`（每请求独立 `POST`，无 standalone 长连接；`McpServerConfig.open_connection_on_startup` 已删除）；`McpServerConfig` 增 `headers`；ACP `apply_mcp_servers` 递归匹配 `McpServer::Http`/`Sse`，capabilities 声明 http/sse=true；2 单测（URL 路由 + config builder） |
 
 ### 2.15 其余 core 缺失模块（优先级 P2）
 | 缺口项 | Java 参考 | 执行状态 | 交接信息/说明 |
@@ -533,7 +533,7 @@
 - **clippy 基线**：core 16 条既有警告；harness 既有若干；**本轮新增文件 0 条**（已逐项修正 unused import / div_ceil / &Path / redundant closure 等）
 - **磁盘注意**：E: 盘紧张（本轮曾出现 link.exe exit 1180/1318）；全量 `cargo test` 前若报 os error 112/链接失败，先 `Remove-Item -Recurse -Force target/debug/incremental`，并可用 `-j 2` 降低并发
 - **关键文件**：`MIGRATION_PLAN.md`（方案）、`MIGRATION_GAP_TRACKER.md`（本文件）
-- **依赖说明**：`async-openai` v0.41.3、`rust-mcp-sdk` v1.0.1（远程 crates.io）、`rusqlite` v0.31（bundled，lite feature 可去）
+- **依赖说明**：`async-openai` v0.41.3、`rust-mcp-sdk` v2.4.0（远程 crates.io）、`rusqlite` v0.31（bundled，lite feature 可去）
 - **已验证功能**：async-openai 自定义 base URL 生效（chat_demo 使用 https://opencode.ai/zen/go/v1 成功）；ACP 权限确认/取消/动态模型切换全套 + 对话压缩 + 批量文件读写已通过测试
 
 ### 4.2 下一步建议（按优先级）

@@ -27,6 +27,11 @@ function handle(method, params, id) {
       send({
         jsonrpc: '2.0', id,
         result: {
+          // MCP 2026-07-28: every result carries `resultType`, and
+          // `tools/list` also carries the caching hints.
+          resultType: 'complete',
+          cacheScope: 'private',
+          ttlMs: 0,
           tools: [
             {
               name: 'echo_message',
@@ -52,6 +57,7 @@ function handle(method, params, id) {
       send({
         jsonrpc: '2.0', id,
         result: {
+          resultType: 'complete',
           content: [{ type: 'text', text }],
         },
       });

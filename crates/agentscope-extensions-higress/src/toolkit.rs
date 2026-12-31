@@ -508,24 +508,31 @@ fn should_register_tool(
 /// core's `ToolRegistration` merges presets at call time only.
 fn tool_parameters(tool: &McpSchemaTool, raw_schema: &Value, presets: &JsonMap) -> Value {
     let mut schema = raw_schema.as_object().cloned().unwrap_or_default();
-    // A source that cannot hand back a raw schema (the shared port's closed
-    // `ToolInputSchema`) still carries `properties`/`required` (HIGRESS-X08).
+    // A source that cannot hand back a raw schema still carries the schema's
+    // flattened catch-all map (HIGRESS-X08).
+    let extra = tool.input_schema.extra.clone().unwrap_or_default();
     let mut properties = match schema.get("properties").and_then(Value::as_object) {
         Some(props) => props.clone(),
-        None => tool
-            .input_schema
-            .properties
-            .iter()
-            .flatten()
-            .map(|(key, value)| (key.clone(), Value::Object(value.clone())))
-            .collect(),
+        None => extra
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
     };
     let mut required = match schema.get("required").and_then(Value::as_array) {
         Some(list) => list
             .iter()
             .filter_map(|value| value.as_str().map(String::from))
             .collect::<Vec<_>>(),
-        None => tool.input_schema.required.clone(),
+        None => extra
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|value| value.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
     };
     properties.retain(|key, _| !presets.contains_key(key));
     required.retain(|name| !presets.contains_key(name));
@@ -567,50 +574,50 @@ mod tests {
 
     /// An MCP tool as the gateway would advertise it.
     fn schema_tool(name: &str) -> McpSchemaTool {
-        let mut properties = BTreeMap::new();
+        let mut properties = serde_json::Map::new();
         let mut city = serde_json::Map::new();
         city.insert("type".to_string(), Value::String("string".to_string()));
-        properties.insert("city".to_string(), city);
+        properties.insert("city".to_string(), Value::Object(city));
         let mut token = serde_json::Map::new();
         token.insert("type".to_string(), Value::String("string".to_string()));
-        properties.insert("token".to_string(), token);
+        properties.insert("token".to_string(), Value::Object(token));
+        let mut extra = serde_json::Map::new();
+        extra.insert("properties".to_string(), Value::Object(properties));
+        extra.insert("required".to_string(), serde_json::json!(["city", "token"]));
         McpSchemaTool {
             name: name.to_string(),
             title: Some(format!("{name} title")),
             description: Some(format!("{name} description")),
-            input_schema: ToolInputSchema::new(
-                vec!["city".to_string(), "token".to_string()],
-                Some(properties),
-                None,
-            ),
+            input_schema: ToolInputSchema::new(None, Some(extra)),
             output_schema: None,
             annotations: None,
             meta: None,
-            execution: None,
             icons: Vec::new(),
         }
     }
 
     /// A `search` tool with one `scope` parameter, required only when asked.
     fn search_tool(required: bool) -> McpSchemaTool {
-        let mut properties = BTreeMap::new();
+        let mut properties = serde_json::Map::new();
         let mut scope = serde_json::Map::new();
         scope.insert("type".to_string(), Value::String("string".to_string()));
-        properties.insert("scope".to_string(), scope);
+        properties.insert("scope".to_string(), Value::Object(scope));
         let required = if required {
-            vec!["scope".to_string()]
+            serde_json::json!(["scope"])
         } else {
-            Vec::new()
+            serde_json::json!([])
         };
+        let mut extra = serde_json::Map::new();
+        extra.insert("properties".to_string(), Value::Object(properties));
+        extra.insert("required".to_string(), required);
         McpSchemaTool {
             name: "search".to_string(),
             title: None,
             description: Some("search description".to_string()),
-            input_schema: ToolInputSchema::new(required, Some(properties), None),
+            input_schema: ToolInputSchema::new(None, Some(extra)),
             output_schema: None,
             annotations: None,
             meta: None,
-            execution: None,
             icons: Vec::new(),
         }
     }
@@ -710,11 +717,13 @@ mod tests {
             if let Some(error) = self.call_error.lock().unwrap().clone() {
                 return Err(Error::Other(error));
             }
-            Ok(serde_json::from_value(serde_json::json!({
-                "content": [{ "type": "text", "text": "ok" }],
-                "isError": false
-            }))
-            .unwrap())
+            Ok(
+                agentscope_harness::agent::call_tool_result_from_value(serde_json::json!({
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "isError": false
+                }))
+                .unwrap(),
+            )
         }
     }
 
@@ -835,14 +844,15 @@ mod tests {
     fn render_call_result_keeps_image_blocks() {
         use agentscope_core::message::{ContentBlock, Source, ToolResultState};
 
-        let result: CallToolResult = serde_json::from_value(serde_json::json!({
-            "content": [
-                { "type": "text", "text": "chart follows" },
-                { "type": "image", "data": "aGk=", "mimeType": "image/png" }
-            ],
-            "isError": false
-        }))
-        .unwrap();
+        let result: CallToolResult =
+            agentscope_harness::agent::call_tool_result_from_value(serde_json::json!({
+                "content": [
+                    { "type": "text", "text": "chart follows" },
+                    { "type": "image", "data": "aGk=", "mimeType": "image/png" }
+                ],
+                "isError": false
+            }))
+            .unwrap();
 
         let block = render_call_result("chart", &result);
 
@@ -865,11 +875,12 @@ mod tests {
 
         // `isError` keeps its old semantics: the text still reaches the model,
         // only the state changes.
-        let error_result: CallToolResult = serde_json::from_value(serde_json::json!({
-            "content": [{ "type": "text", "text": "boom" }],
-            "isError": true
-        }))
-        .unwrap();
+        let error_result: CallToolResult =
+            agentscope_harness::agent::call_tool_result_from_value(serde_json::json!({
+                "content": [{ "type": "text", "text": "boom" }],
+                "isError": true
+            }))
+            .unwrap();
         let error = render_call_result("chart", &error_result);
         assert_eq!(error.state, ToolResultState::Error);
         match &error.output[..] {

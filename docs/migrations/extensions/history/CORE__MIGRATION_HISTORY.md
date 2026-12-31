@@ -210,7 +210,13 @@
 
 ### CORE-54：无状态 Streamable HTTP MCP 客户端（Java `61d0115a1`，#5050）
 
-- **裁定**：待办（登记差异）。Java 新增 `StatelessMcpClientWrapper` / `SharedHttpClientBuilder`（约 690 行）与 `McpClientBuilder` 无状态开关；Rust MCP 客户端走 `rust-mcp-sdk` 1.0.1 `ClientStreamableTransport`（`agentscope-harness/src/agent/mcp_client_manager.rs`），SDK 无该无状态模式。
+- **初裁（2026-12-31，后被取代）**：待办（登记差异）。Java 新增 `StatelessMcpClientWrapper` / `SharedHttpClientBuilder`（约 690 行）与 `McpClientBuilder` 无状态开关；Rust MCP 客户端走 `rust-mcp-sdk` 1.0.1 `ClientStreamableTransport`（`agentscope-harness/src/agent/mcp_client_manager.rs`），SDK 无该无状态模式。
+- **落地（2026-12-31，`rust-mcp-sdk` 1.0.1 → 2.4.0）**：2.x 迁到 MCP 2026-07-28 stateless 协议（无 `initialize` 握手；客户端身份/能力随每请求 `_meta` 走 `RequestMetaObject`；`ClientStreamableTransport` 每次请求独立 `POST`、无 session 粘滞），无状态 Streamable HTTP 已原生可用。
+  - `crates/agentscope-harness/src/agent/mcp_client_manager.rs::connect`：streamable 分支改 `client_runtime::with_transport_options(client_details, transport_options, handler, None)`；`ClientDetails { client_info, capabilities }` 替代 `InitializeRequestParams`；**删除 `McpServerConfig.open_connection_on_startup`**（2.x 无 standalone 开关，服务器禁 SSE 也可用）。
+  - `call_tool_with_meta`：`RequestMetaObject::new(LATEST_PROTOCOL_VERSION, caps).with_client_info(info)` + `request_meta.extra = meta`；经 `send()` 直发 `CallToolRequestParams`（绕开 `McpClient::request` 的 `_meta` 覆写）后 `ServerResult` → `CallToolResult`。
+  - 依赖：根 `Cargo.toml` `rust-mcp-sdk = { version = "2.4.0", default-features = false }`；harness features 改 `["client","stdio","macros","transport-sse-client-reqwest","transport-streamable-http-client-reqwest"]`，删除独立 `rust-mcp-transport` 依赖（2.4.0 重新导出）。
+  - 测试 fixture `crates/agentscope-harness/tests/fixtures/echo_mcp_server.js` 补 `resultType: "complete"` 与 `tools/list` 的 `cacheScope`/`ttlMs`（MCP 2026-07-28 必需）；3 个 MCP 集成测试（bridge 3 / meta 6 / tool_source 2）全绿。
+  - **差异**：Java 的 `SharedHttpClientBuilder`（共享 HttpClient）与 `StatelessMcpClientWrapper`（每调用独立 transport + 工具发现单飞共享）由 SDK 内建单请求流替代；`McpClientBuilder.stateless` 开关未暴露（当前 streamable HTTP 恒无状态）。
 
 ### CORE-55：协议标识与 JVM locale 无关（Java `fe5e05285`，#4788）
 

@@ -606,41 +606,27 @@ fn mcp_tool_info_to_schema_tool(info: &McpToolInfo) -> rust_mcp_sdk::schema::Too
             .and_then(|schema| serde_json::from_value(schema.clone()).ok()),
         annotations: None,
         meta: None,
-        execution: None,
         icons: Vec::new(),
     }
 }
 
 /// Builds an MCP [`ToolInputSchema`] from a raw JSON schema value.
 ///
-/// `rust-mcp-schema` models the input schema as a closed struct (`type: "object"` +
-/// `properties` + `required`), so keys such as `$schema` or `additionalProperties` have no
-/// representation; `properties`/`required` are preserved and each property keeps its raw
-/// schema object. This is the same projection the Higress adapter applies.
+/// `rust-mcp-schema` 2.x models the input schema as `$schema` + a mandatory `type: object`
+/// plus a flattened catch-all map, so the whole object is forwarded: `properties`,
+/// `required` and any other JSON-Schema keyword survive verbatim.
 ///
 /// [`ToolInputSchema`]: rust_mcp_sdk::schema::ToolInputSchema
 fn build_tool_input_schema(schema: &serde_json::Value) -> rust_mcp_sdk::schema::ToolInputSchema {
     let Some(object) = schema.as_object() else {
-        return rust_mcp_sdk::schema::ToolInputSchema::new(Vec::new(), None, None);
+        return rust_mcp_sdk::schema::ToolInputSchema::new(None, None);
     };
-    let properties = object
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .map(|p| {
-            p.iter()
-                .filter_map(|(k, v)| v.as_object().map(|m| (k.clone(), m.clone())))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        });
-    let required = object
-        .get("required")
-        .and_then(|r| r.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    rust_mcp_sdk::schema::ToolInputSchema::new(required, properties, None)
+    let mut extra = object.clone();
+    let schema_uri = extra
+        .remove("$schema")
+        .and_then(|value| value.as_str().map(str::to_string));
+    extra.remove("type");
+    rust_mcp_sdk::schema::ToolInputSchema::new(schema_uri, Some(extra))
 }
 
 #[async_trait::async_trait]

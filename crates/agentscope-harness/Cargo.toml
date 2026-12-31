@@ -32,12 +32,13 @@ regex = "1"
 globset = "0.4"
 ignore.workspace = true
 rusqlite = { workspace = true, optional = true }
-rust-mcp-sdk = { workspace = true, features = ["client", "stdio", "macros"] }
-# Client-side SSE/Streamable-HTTP transports. Pulled directly (not via the sdk's
-# `sse`/`streamable-http` features) because those features also compile a broken
-# server-side `mcp_http` module in rust-mcp-sdk 1.0.1.
-rust-mcp-transport = { version = "1.0.0", default-features = false, features = ["sse", "streamable-http"] }
-
+rust-mcp-sdk = { workspace = true, features = [
+    "client",
+    "stdio",
+    "macros",
+    "transport-sse-client-reqwest",
+    "transport-streamable-http-client-reqwest",
+] }
 [target.'cfg(unix)'.dependencies]
 # `killpg` so a timeout / cancel reaches the whole process group, not just the shell.
 libc = "0.2"

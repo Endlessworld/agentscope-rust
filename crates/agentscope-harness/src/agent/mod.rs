@@ -59,7 +59,9 @@ pub use mcp_client_manager::{
     plan_transport, McpClientInstance, McpClientManager, McpToolInfo, McpTransport,
     PlannedTransport,
 };
-pub use mcp_content::{convert_call_tool_result, convert_call_tool_result_value};
+pub use mcp_content::{
+    call_tool_result_from_value, convert_call_tool_result, convert_call_tool_result_value,
+};
 pub use memory::{
     compaction::{
         build_summary_message, calculate_token, filter_summary_messages,

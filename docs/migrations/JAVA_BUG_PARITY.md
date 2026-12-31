@@ -474,7 +474,7 @@
 | #2169 | 技能激活但工具无权限 | 部分存在 | `core/src/agent/capability.rs:112-150` |
 | #2091 | RemoteFilesystem 下 session 仍写本地 | **存在** | `core/src/agent/thread_key.rs:41-48` |
 | #2065 | 回退 user.dir 泄露进程工作目录 | **存在** | `harness/src/agent/harness_agent.rs:2140-2172` |
-| #2003 | streamableHttp 不暴露 resumableStreams | **存在** | `harness/.../mcp_client_manager.rs:350-366` |
+| #2003 | streamableHttp 不暴露 resumableStreams | 不存在（2026-12-31 起，SDK 2.4.0） | `harness/.../mcp_client_manager.rs`（streamable 走 `with_transport_options`，无 standalone GET） |
 | #1906 | skill 目录存在其他文件时出问题 | 部分存在 | `harness/src/agent/skill/repository.rs:180-207` |
 | #1898 | 智能体能 execute 删除 workspace/他用户文件 | **存在** | `core/src/tool/dangerous.rs:44-51` |
 | #1896 | 多用户不安全 & 后台任务空 ctx | 部分存在 | `harness/src/agent/bus/workspace_message_bus.rs:43-62` |
@@ -484,7 +484,8 @@
 - **#1898（最严重，安全）** `DANGEROUS_COMMANDS` 已被**置空**（`core/src/tool/dangerous.rs:44-51`，注释称改由人工审批保障），`is_dangerous_command` 恒 false；默认 `LocalFsMode::Unrestricted` + 默认 `PermissionContextState` trivial 直接 allow（`react_agent.rs:4906-4912`）→ `execute` 可 `rm -rf .agentscope/workspace`、`rm -rf ../other-user`，文件工具也能写任意绝对路径。
 - **#2065** 未配置 filesystem 时 `cwd = self.cwd.or(std::env::current_dir())` 并 `LocalFilesystem::new(cwd)`（`harness_agent.rs:2140-2172`），而 `LocalFilesystem::new` = `Unrestricted`（`local.rs:194`）→ agent 可读 `C:\Users\...`、IDE 模块目录、部署目录。与 #3258 同一根因（默认模式），区别是这里连 spec 都没配。
 - **#2091** 与 #2918 同根：journal 写 `.agentscope/sessions/{agent}/{user}/{session}`（`thread_key.rs:41-48`），`RemoteFilesystemSpec` 前缀只有 `memory/ skills/ subagents/ knowledge/ plans/` + 遗留 `agents/{id}/sessions|tasks/` → 落 Pod 本地盘；spec 测试注释直接写着 “Everything outside the shared routes stays on local disk”。叠加问题：`WorkspaceJournalStorage` 每个读写都用 `RuntimeContext::new()`（`session/storage.rs:208/232/266/295/313`），`ThreadJournalStore::open` 干脆忽略 `_context`（`:412`）→ 即便补路由也只会进 `_default` 匿名命名空间。
-- **#2003** `ClientStreamableTransport::new(&transport_options, None, true)`（`mcp_client_manager.rs:350-366`）第三参数是 SDK 的 `standalone`，为 true 时 `start()` 立刻 GET 建 SSE 流；SSE 被禁的服务器返回 405 → `FailedToOpenSSEStream` → `Failed to start MCP client`。`McpServerEntry`/`McpServerConfig` 都没有 `resumableStreams`/`openConnectionOnStartup` 字段。
+- **#2003（2026-12-31 已关闭，SDK 1.0.1 → 2.4.0）**：原缺陷是 `ClientStreamableTransport::new(&transport_options, None, true)` 以 `standalone=true` 在 `start()` 立刻 GET 建 SSE 流，服务器禁 SSE 返回 405 → 连接失败。`rust-mcp-sdk` 2.4.0 的 streamable HTTP 改由 `client_runtime::with_transport_options` 构造，每次请求独立 `POST`（无 standalone 长连接、无 405 前置 GET），`McpServerConfig.open_connection_on_startup` 字段随之删除；`resumableStreams` 选项由 SDK 内部按 SEP-1699 处理，无需暴露。原证据（`mcp_client_manager.rs:350-366`）不再成立。
+
 - **#1700** `run_subagent(&self, subagent_id, messages)` 签名无上下文参数，内部硬编码 `msg_context: MsgContext::default_context()` + `user_id: None`（`harness_gateway.rs:396-403`），而同文件 `run_with_outbound` 会完整构造（`:292-299`）；`ChatUiChannel` 两处调用（`chatui.rs:265,275`）→ 调用方上下文全丢。
 - **#1578** `SubagentBlueprint` 字段里**没有** middleware/hook（`harness_agent.rs:2749-2797`），`LeafFactory::build` 用 `HarnessAgent::builder()` 从零起链（`materialize.rs:407`）→ 父 agent 的 `.middleware(chain)`（`:1411`）不传下去，工具治理/HITL/审计/预算对子 agent 全失效；只保留权限路由用的 `subagent_runtime_hook`。
 - **#1577** spawn 一律进独立 `tokio::spawn`（`agent_spawn.rs:571-583`），父 `interrupt()` 只 interrupt 内嵌 ReActAgent（`harness_agent.rs:730`），碰不到 `spawn_tool.live/active_local`；ACP `Session::cancel()` 只 `cancel_epoch.fetch_add`（`session.rs:2336`），`cancel_subagents()` 仅在 `close()` 调用（`:2345`）。
