@@ -108,6 +108,14 @@ const UNKNOWN_OUTCOME: &str = "The turn cannot report success because a tool cal
 /// which is how the next tick knows the model was shown them.
 const UNKNOWN_OUTCOME_NOTICE_KEY: &str = "agentscope.unknownToolOutcomeNotice";
 
+/// Why a recorded call that never left the runtime is concluded `Cancelled` when a turn ends.
+const UNDISPATCHED_OUTCOME_MESSAGE: &str =
+    "The call was recorded but never dispatched; nothing was executed.";
+
+/// Why a dispatched call with no reported outcome is concluded `Unknown` when a turn ends.
+const UNSETTLED_OUTCOME_MESSAGE: &str = "The turn ended before this call reported an outcome; \
+     it may or may not have happened.";
+
 /// Runs turns of one harness definition by building the agent that executes them.
 ///
 /// The factory is called once per tick: an invocation runs over the committed state and never
@@ -766,6 +774,16 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         let frame = resolve_offloaded_effects(ctx).await?;
         let cancelled = frame.turn.cancellation_requested || invocation_cancelled;
         let paused = frame.turn.status == TurnStatus::Pausing || yielded || interrupted;
+        // A turn that is about to end cannot keep an effect in flight: a terminal commit is
+        // refused while any tool record is unsettled, and that refusal ("External operations
+        // are not settled") used to fail the whole turn and stop the conversation until the
+        // user sent another message. Whatever no executor could confirm is concluded here so
+        // the ending is written and the conversation keeps going.
+        let frame = if cancelled || paused {
+            frame
+        } else {
+            conclude_unsettled_effects(ctx, frame).await?
+        };
 
         // Unknown outcomes are not a reason to refuse a finished answer when the model has
         // seen them: the turn reports success with warnings naming the calls. An outcome the
@@ -1017,6 +1035,59 @@ async fn resolve_offloaded_effects(ctx: &HarnessContext) -> Result<agentscope_du
         frame = ctx.backend.frame(&ctx.lease).await?;
     }
     Ok(frame)
+}
+
+/// Concludes every effect the turn still holds in flight so its ending can be written.
+///
+/// A terminal commit is refused while a tool record is unsettled: a `PENDING`/`RUNNING`
+/// result no executor could confirm, an intent that never left the runtime, or a dispatch
+/// without a result. That refusal used to fail the whole turn with `External operations are
+/// not settled`, and the conversation stopped until the user sent another message. What is
+/// left is concluded here instead: a call that was never dispatched is `Cancelled` (nothing
+/// ran), a dispatched call whose outcome is unknown is `Unknown` (it may or may not have
+/// happened), which the ordinary unknown-outcome path then reports to the model.
+async fn conclude_unsettled_effects(
+    ctx: &HarnessContext,
+    frame: agentscope_durable::Frame,
+) -> Result<agentscope_durable::Frame> {
+    let mut accepted = false;
+    for tool in frame.tools.iter() {
+        if tool
+            .result
+            .as_ref()
+            .is_some_and(|result| result.state.concluded())
+        {
+            continue;
+        }
+        let result = if tool.dispatch_attempted {
+            ExecutionResult::unknown(UNSETTLED_OUTCOME_MESSAGE)
+        } else {
+            ExecutionResult {
+                state: ExecutionState::Cancelled,
+                handle: None,
+                result: Value::Null,
+                error: Some(UNDISPATCHED_OUTCOME_MESSAGE.to_string()),
+            }
+        };
+        match ctx
+            .backend
+            .accept_result(&ctx.lease.thread, &tool.request.execution_id, result)
+            .await
+        {
+            Ok(_) => accepted = true,
+            // Losing the race to another writer is not a reason to fail the ending.
+            Err(error) => tracing::debug!(
+                execution = %tool.request.execution_id,
+                %error,
+                "cannot conclude the unsettled effect"
+            ),
+        }
+    }
+    if accepted {
+        ctx.backend.frame(&ctx.lease).await
+    } else {
+        Ok(frame)
+    }
 }
 
 /// Settles the effects a cancelled turn still holds in flight.
@@ -1498,10 +1569,10 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{
-        answer_known_tool_results, append_unknown_outcome_notice, has_dispatched_in_flight,
-        resolve_offloaded_effects, resume_interrupted_output, run_delegations,
-        settle_cancelled_effects, unknown_outcomes_seen, HarnessContext, INTERRUPTED_CALL_KEY,
-        STATE_VERSION,
+        answer_known_tool_results, append_unknown_outcome_notice, conclude_unsettled_effects,
+        has_dispatched_in_flight, resolve_offloaded_effects, resume_interrupted_output,
+        run_delegations, settle_cancelled_effects, unknown_outcomes_seen, HarnessContext,
+        INTERRUPTED_CALL_KEY, STATE_VERSION,
     };
 
     fn state_with_tool_call(call_id: &str) -> AgentState {
@@ -2039,6 +2110,119 @@ mod tests {
             .await
             .expect("turn");
         assert_eq!(turn.status, TurnStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_intent_that_never_left_the_runtime_is_concluded_cancelled() {
+        let (backend, lease) = bare_turn().await;
+        let frame = backend.frame(&lease).await.expect("frame");
+        let call = ToolCall::new("call-1", "local", "shell_execute", json!({ "cmd": "ls" }))
+            .expect("call");
+        let mut intent = Commit::new("intent", frame.turn.revision, TurnStatus::Running);
+        intent.checkpoint = crate::checkpoint::encode(&AgentState::default()).expect("checkpoint");
+        intent.tools = vec![call];
+        backend.commit(&lease, intent).await.expect("tool intent");
+
+        let executor = Arc::new(FixedExecutor {
+            answer: ExecutionResult::unknown("not dispatched here"),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let ctx = context(&backend, &lease, Arc::clone(&executor) as Arc<dyn Executor>).await;
+        let frame = conclude_unsettled_effects(&ctx, ctx.frame.clone())
+            .await
+            .expect("conclude");
+        assert_eq!(
+            frame.tools[0].result.as_ref().map(|result| result.state),
+            Some(ExecutionState::Cancelled),
+            "an intent that never left the runtime is cancelled"
+        );
+        settle_turn(
+            backend.as_ref(),
+            &lease,
+            TurnStatus::Succeeded,
+            json!({ "reply": "done" }),
+            None,
+        )
+        .await
+        .expect("the ending is written");
+    }
+
+    #[tokio::test]
+    async fn a_dispatched_call_without_result_is_concluded_unknown() {
+        let (backend, lease) = bare_turn().await;
+        let frame = backend.frame(&lease).await.expect("frame");
+        let call = ToolCall::new("call-1", "local", "shell_execute", json!({ "cmd": "ls" }))
+            .expect("call");
+        let mut intent = Commit::new("intent", frame.turn.revision, TurnStatus::Running);
+        intent.checkpoint = crate::checkpoint::encode(&AgentState::default()).expect("checkpoint");
+        intent.tools = vec![call];
+        backend.commit(&lease, intent).await.expect("tool intent");
+        let execution_id = format!("{}:call-1", lease.turn_id);
+        backend
+            .begin_dispatch(&lease, &execution_id)
+            .await
+            .expect("dispatch");
+
+        let executor = Arc::new(FixedExecutor {
+            answer: ExecutionResult::unknown("no answer"),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let ctx = context(&backend, &lease, Arc::clone(&executor) as Arc<dyn Executor>).await;
+        let frame = conclude_unsettled_effects(&ctx, ctx.frame.clone())
+            .await
+            .expect("conclude");
+        assert_eq!(
+            frame.tools[0].result.as_ref().map(|result| result.state),
+            Some(ExecutionState::Unknown),
+            "a dispatched call that never reported its outcome is unknown"
+        );
+        settle_turn(
+            backend.as_ref(),
+            &lease,
+            TurnStatus::Failed,
+            Value::Null,
+            Some("the invocation failed".to_string()),
+        )
+        .await
+        .expect("the failed ending is written");
+    }
+
+    #[tokio::test]
+    async fn a_still_running_offload_is_concluded_unknown() {
+        let (backend, lease) = offloaded_turn(ExecutionState::Pending).await;
+        let executor = Arc::new(FixedExecutor {
+            answer: ExecutionResult {
+                state: ExecutionState::Pending,
+                handle: None,
+                result: Value::Null,
+                error: None,
+            },
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let ctx = context(&backend, &lease, Arc::clone(&executor) as Arc<dyn Executor>).await;
+        let frame = resolve_offloaded_effects(&ctx).await.expect("resolve");
+        assert_eq!(
+            frame.tools[0].result.as_ref().map(|result| result.state),
+            Some(ExecutionState::Pending),
+            "an executor that still reports it running leaves the placeholder"
+        );
+        let frame = conclude_unsettled_effects(&ctx, frame)
+            .await
+            .expect("conclude");
+        assert_eq!(
+            frame.tools[0].result.as_ref().map(|result| result.state),
+            Some(ExecutionState::Unknown),
+            "a still-running effect is concluded unknown rather than blocking the ending"
+        );
+        settle_turn(
+            backend.as_ref(),
+            &lease,
+            TurnStatus::Failed,
+            Value::Null,
+            Some("the invocation failed".to_string()),
+        )
+        .await
+        .expect("the failed ending is written");
     }
 
     #[tokio::test]

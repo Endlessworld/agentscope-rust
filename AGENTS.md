@@ -3,6 +3,19 @@
 本文件是仓库的**最高优先级约束**，优先于任何模块文档、迁移笔记、tracker 与个人偏好。
 任何改动若与之冲突，一律以本文件为准。
 
+## 对话连续性：最大错误容忍与自我恢复（最高）
+
+**智能体对话运行中，任何情况（除非遇到绝对无法实现自我恢复的灾难性致命错误，例如进程/系统崩溃、硬件损坏），
+都应该支持最大程度的错误容忍和自我恢复，优先保证对话持续进行。**
+
+- 运行中的错误（工具结果未知/未结算、外部效果未确认、存储或模型瞬时故障、状态不一致……）必须被收敛为可继续的状态：
+  结算未决的外部效果（记 `Unknown`/`Cancelled`）、把未确认的结果告知模型后继续、让出 tick 由下一步续跑等，
+  不能把 turn 落成 `Failed` 停在 `Agent error: ...` 上、等用户手动再发一条消息才能恢复对话。
+- 判据：一次改动如果让「出错后会话停住、必须用户手动再发一条消息才能继续」成为可能结果，就是违规。
+- 落地位置：`crates/agentscope-durable-adapter-agentscope/src/harness_adapter.rs` 的
+  `conclude_unsettled_effects`（终态结算前把未结算的外部效果收敛为 `Unknown`/`Cancelled`，
+  避免 `External operations are not settled` 拒绝结算并中断对话）。
+
 ## KV cache 不可破坏（最高，不可豁免）
 
 **任意 `Middleware` 在任何情况下都不得破坏 provider 的 prompt cache。**
