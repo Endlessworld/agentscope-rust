@@ -46,6 +46,33 @@ pub fn resolve(snapshot: &CatalogSnapshot, request: &ResolveRequest<'_>) -> Reso
         return resolution;
     }
 
+    // 5.5) OpenRouter variant suffixes (`model:floor`, `model:free:nitro`, ...): the decorated
+    //      id is not a catalog entry. Strip the suffixes and retry: routing variants only pick
+    //      a provider, so the base model's metadata applies; a catalog variant (`:free`, ...)
+    //      keeps its own entry when the catalog lists it and falls back to the base otherwise.
+    if let Some(variant) = strip_variant_suffixes(raw) {
+        if let Some(catalog_id) = variant.catalog_id {
+            let relaxed = ResolveRequest {
+                model_id: catalog_id.as_str(),
+                ..*request
+            };
+            let result = resolve(snapshot, &relaxed);
+            if result.descriptor.is_some() {
+                return result;
+            }
+        }
+        let relaxed = ResolveRequest {
+            model_id: variant.base,
+            ..*request
+        };
+        let result = resolve(snapshot, &relaxed);
+        if let Some(descriptor) = &result.descriptor {
+            if !(variant.stripped_free && descriptor.context_window > DEFAULT_CONTEXT_WINDOW) {
+                return result;
+            }
+        }
+    }
+
     // 6) Unknown gateway namespace: `workbuddy/deepseek-v4.1-flash` names a provider the catalog
     //    does not know, so `strip_namespace` left it on the id and every step above missed. Drop
     //    the unknown leading segment and retry on the tail; only when nothing matches there
@@ -384,6 +411,63 @@ fn normalize_for_match(model_id: &str, provider_key: Option<&str>) -> (String, b
     (id, stripped_free)
 }
 
+/// OpenRouter appends `:<variant>` suffixes to a model id. Routing variants (`:floor`, `:nitro`,
+/// `:exacto`, `:online`) only choose the provider that serves the request: they are never
+/// catalog entries and the model's metadata is the base entry's. Catalog variants (`:free`,
+/// `:batch`, `:tee`, `:thinking`, `:extended`) are separate catalog entries when models.dev
+/// lists them.
+const OPENROUTER_ROUTING_VARIANTS: &[&str] = &["nitro", "floor", "exacto", "online"];
+const OPENROUTER_CATALOG_VARIANTS: &[&str] = &["free", "batch", "tee", "thinking", "extended"];
+
+/// Undecorated ids an OpenRouter `model:variant` id resolves as.
+struct VariantFallback<'a> {
+    /// `base:catalog` -- the id that keeps the catalog variant, when routing suffixes were
+    /// dropped from around it (`model:free:nitro` -> `model:free`).
+    catalog_id: Option<String>,
+    /// The id with every variant suffix removed (`model:free:nitro` -> `model`).
+    base: &'a str,
+    /// Whether a `:free` catalog variant was removed on the way to `base`. A free variant must
+    /// not borrow a large paid window (the same rule the `-free` normalization follows).
+    stripped_free: bool,
+}
+
+/// Splits the OpenRouter variant suffixes (`:floor`, `:free:nitro`, ...) off `model_id`.
+///
+/// Returns `None` when the id carries no known variant suffix: an unknown `:token` belongs to the
+/// model name (Bedrock revisions `:0`, Ollama tags `:8b`, ...). Suffixes are compared
+/// case-insensitively, the way OpenRouter lowercases the slugs it accepts.
+fn strip_variant_suffixes(model_id: &str) -> Option<VariantFallback<'_>> {
+    let mut base = model_id;
+    let mut catalog: Option<&str> = None;
+    let mut routing_stripped = false;
+    while let Some((head, suffix)) = base.rsplit_once(':') {
+        if head.is_empty() {
+            break;
+        }
+        let lower = suffix.to_ascii_lowercase();
+        if OPENROUTER_ROUTING_VARIANTS.contains(&lower.as_str()) {
+            routing_stripped = true;
+        } else if OPENROUTER_CATALOG_VARIANTS.contains(&lower.as_str()) {
+            // A model id carries at most one catalog variant; the rightmost one is kept.
+            catalog.get_or_insert(suffix);
+        } else {
+            break;
+        }
+        base = head;
+    }
+    if base == model_id {
+        return None;
+    }
+    let catalog_id = catalog
+        .filter(|_| routing_stripped)
+        .map(|suffix| format!("{base}:{}", suffix.to_ascii_lowercase()));
+    Some(VariantFallback {
+        catalog_id,
+        base,
+        stripped_free: catalog.is_some_and(|suffix| suffix.eq_ignore_ascii_case("free")),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +786,125 @@ mod tests {
         assert!(snapshot
             .modalities_by_model_id("workbuddy/never-heard-of-it")
             .is_none());
+    }
+
+    #[test]
+    fn openrouter_routing_variant_resolves_the_base_model() {
+        let snapshot = snapshot_from(
+            r#"{
+                "anthropic/claude-sonnet-4-5": {"limit": {"context": 200000}},
+                "openrouter/anthropic/claude-sonnet-4.5": {
+                    "limit": {"context": 1000000, "output": 64000},
+                    "reasoning": true,
+                    "reasoning_options": [{"type": "toggle"}]
+                }
+            }"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("openrouter"),
+            model_id: "anthropic/claude-sonnet-4.5:floor",
+            base_url: Some("https://openrouter.ai/api/v1"),
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        let descriptor = result
+            .descriptor
+            .expect("routing variant resolves the base model");
+        assert_eq!(descriptor.key, "openrouter/anthropic/claude-sonnet-4.5");
+        assert_eq!(descriptor.context_window, 1_000_000);
+        assert!(descriptor.reasoning);
+    }
+
+    #[test]
+    fn combined_routing_suffixes_resolve_the_base_model() {
+        let snapshot = snapshot_from(
+            r#"{"openrouter/openai/gpt-5.2": {"limit": {"context": 400000, "output": 128000}}}"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("openrouter"),
+            model_id: "openai/gpt-5.2:nitro:exacto",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        let descriptor = result.descriptor.expect("combined suffixes resolve");
+        assert_eq!(descriptor.context_window, 400_000);
+    }
+
+    #[test]
+    fn openrouter_routing_suffix_keeps_the_catalog_variant_entry() {
+        let snapshot = snapshot_from(
+            r#"{
+                "openrouter/z-ai/glm-5.3": {"limit": {"context": 1048576, "output": 131072}},
+                "openrouter/z-ai/glm-5.3:free": {"limit": {"context": 262144, "output": 65536}}
+            }"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("openrouter"),
+            model_id: "z-ai/glm-5.3:free:nitro",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        let descriptor = result.descriptor.expect("catalog variant resolved");
+        assert_eq!(descriptor.key, "openrouter/z-ai/glm-5.3:free");
+        assert_eq!(descriptor.context_window, 262_144);
+    }
+
+    #[test]
+    fn stripped_colon_free_variant_never_borrows_a_large_window() {
+        let snapshot = snapshot_from(
+            r#"{"openrouter/p/model": {"limit": {"context": 1000000}}}"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("openrouter"),
+            model_id: "p/model:free",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        assert_eq!(result.kind, MatchKind::Default);
+        assert!(result.descriptor.is_none());
+    }
+
+    #[test]
+    fn stripped_colon_free_variant_may_borrow_a_small_window() {
+        let snapshot = snapshot_from(
+            r#"{"openrouter/p/model": {"limit": {"context": 128000}}}"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("openrouter"),
+            model_id: "p/model:free",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        let descriptor = result
+            .descriptor
+            .expect("free variant falls back to the base model");
+        assert_eq!(descriptor.context_window, 128_000);
+    }
+
+    #[test]
+    fn an_unknown_colon_suffix_is_part_of_the_model_id() {
+        let snapshot = snapshot_from(
+            r#"{"openrouter/p/model": {"limit": {"context": 128000}}}"#,
+            None,
+        );
+        let request = ResolveRequest {
+            provider_key: Some("openrouter"),
+            model_id: "p/model:latest",
+            base_url: None,
+            local_models: &[],
+        };
+        let result = resolve(&snapshot, &request);
+        assert_eq!(result.kind, MatchKind::Default);
+        assert!(result.descriptor.is_none());
     }
 
     #[test]

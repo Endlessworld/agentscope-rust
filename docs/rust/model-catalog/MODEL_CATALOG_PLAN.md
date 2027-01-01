@@ -371,6 +371,14 @@ miss 之后参与，且候选窗口不一致时按共识规则放弃，绝不能
 若必须去掉 `-free` 才能命中，且候选 `context > 256k`，直接视为 miss（free 变体不应
 借用大窗口）；候选 ≤256k 时可接受并标记 `Normalized`。
 
+**OpenRouter 变体后缀不是模型名的一部分**：OpenRouter 用 `:` 追加变体后缀——路由变体
+（`:floor` / `:nitro` / `:exacto` / `:online`）只改请求的路由，从不进目录，元数据取基础模型；
+目录变体（`:free` / `:batch` / `:tee` / `:thinking` / `:extended`）在 models.dev 有对应条目时
+用其自身条目。后缀可任意组合（`model:free:nitro`，保留目录变体、丢弃路由变体）。精确匹配
+全部 miss 后按顺序回退：去掉路由后缀保留目录变体（`model:free`）→ 去掉全部后缀（`model`）。
+`:free` 回退到基础模型时沿用上面的 `-free` 规则（候选 context > 256k 视为 miss）。未知的
+`:` 后缀（Ollama tag `:8b`、Bedrock revision `:0` 等）不剥离，它是模型名的一部分。
+
 #### 5.2.3 解析结果
 
 ```rust
