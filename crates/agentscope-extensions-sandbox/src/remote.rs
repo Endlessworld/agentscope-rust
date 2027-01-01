@@ -460,6 +460,24 @@ pub trait RemoteBackend: Send + Sync + std::fmt::Debug {
         matches!(err, SandboxExtensionError::Http { status: 404, .. })
     }
 
+    /// Hook run after a **successful** [`connect_sandbox`](Self::connect_sandbox) of an owned
+    /// sandbox (a reconnect on `start()`/`resume()`). Backends whose provider requires a fresh
+    /// lifetime window on every acquisition renew it here (Java
+    /// `OpenSandbox#ensureSandbox`: `connected.renew(Duration.ofSeconds(state`
+    /// `sandboxTimeoutSeconds))`, owned state only).
+    ///
+    /// Returning an error discards the connected handle (`RemoteSandbox` drops it and reports
+    /// the error) — the sandbox itself is never killed and never recreated by this failure.
+    /// `create_sandbox` is **not** followed by this hook: a new sandbox already receives its
+    /// creation timeout. Defaults to a no-op.
+    async fn on_reconnected(
+        &self,
+        _handle: &RemoteSandboxHandle,
+        _data: &RemoteSandboxStateData,
+    ) -> SandboxResult<()> {
+        Ok(())
+    }
+
     /// Post-stop maintenance under `Retain` (Java `Sandbox#onRetained`), for example pruning
     /// snapshots that dropped out of the retention window. Must not destroy the retained instance.
     /// Defaults to a no-op.
@@ -722,9 +740,39 @@ impl RemoteSandbox {
                 .unwrap_or_default();
             match self.backend.connect_sandbox(&current).await {
                 Ok(handle) => {
+                    // Keep the pre-connect handle so a failed reconnect hook can restore it: the
+                    // sandbox id stays connectable (the next start connects again) instead of
+                    // falling through to `create_sandbox`.
+                    let previous = self.handle.clone();
                     // Adopt the connected handle's refreshed fields (domain, tokens, mount
                     // flags) like Java `applySandboxFields` after connect.
                     self.adopt_handle(handle);
+                    if self.core.data.sandbox_owned {
+                        // Java `OpenSandbox#ensureSandbox`: a retained sandbox is reused across
+                        // calls, so give it a fresh lifetime window on every acquisition. A
+                        // failed renew closes the connected handle and surfaces the error; the
+                        // sandbox is neither killed nor recreated (Java wraps `connected.close()`
+                        // around the renew failure).
+                        if let Err(e) = self
+                            .backend
+                            .on_reconnected(
+                                self.handle.as_ref().expect("handle established"),
+                                &self.core.data,
+                            )
+                            .await
+                        {
+                            // The connected handle is discarded and the previous id-only handle
+                            // restored (Java leaves `handle` unassigned while `state.sandboxId`
+                            // stays): the next start reconnects to the same sandbox. The sandbox
+                            // itself is neither killed nor recreated by this failure.
+                            if let Some(transfer) = self.transfer.take() {
+                                transfer.close();
+                            }
+                            self.handle = previous;
+                            self.core.sync();
+                            return Err(e.into());
+                        }
+                    }
                 }
                 // Only a definite not-found (HTTP 404) proves the instance is gone; a transport
                 // failure keeps the existing instance and surfaces the error (Java E2B #3413).

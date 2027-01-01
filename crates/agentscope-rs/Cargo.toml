@@ -25,6 +25,7 @@ agentscope-extensions-chat-completions-web = { workspace = true, optional = true
 agentscope-extensions-acp = { workspace = true, optional = true }
 agentscope-extensions-rag = { workspace = true, optional = true }
 agentscope-extensions-sandbox = { workspace = true, optional = true }
+agentscope-extensions-sandbox-opensandbox = { workspace = true, optional = true }
 agentscope-extensions-channel = { workspace = true, optional = true }
 agentscope-extensions-mem = { workspace = true, optional = true }
 agentscope-extensions-jdbc = { workspace = true, optional = true }
@@ -73,6 +74,7 @@ chat-completions-web = ["core", "dep:agentscope-extensions-chat-completions-web"
 acp = ["harness", "dep:agentscope-extensions-acp"]
 rag = ["harness", "dep:agentscope-extensions-rag"]
 sandbox = ["harness", "dep:agentscope-extensions-sandbox"]
+sandbox-opensandbox = ["sandbox", "dep:agentscope-extensions-sandbox-opensandbox"]
 channel = ["harness", "dep:agentscope-extensions-channel"]
 mem = ["harness", "dep:agentscope-extensions-mem"]
 studio = ["harness", "dep:agentscope-extensions-studio"]
@@ -115,6 +117,7 @@ full = [
     "acp",
     "rag",
     "sandbox",
+    "sandbox-opensandbox",
     "channel",
     "mem",
     "studio",

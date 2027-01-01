@@ -31,6 +31,7 @@ members = [
     "crates/agentscope-extensions-acp",
     "crates/agentscope-extensions-rag",
     "crates/agentscope-extensions-sandbox",
+    "crates/agentscope-extensions-sandbox-opensandbox",
     "crates/agentscope-extensions-channel",
     "crates/agentscope-extensions-mem",
     "crates/agentscope-extensions-jdbc",
@@ -83,6 +84,7 @@ agentscope-extensions-chat-completions-web = { version = "0.4.0", path = "crates
 agentscope-extensions-acp = { version = "0.4.0", path = "crates/agentscope-extensions-acp" }
 agentscope-extensions-rag = { version = "0.4.0", path = "crates/agentscope-extensions-rag" }
 agentscope-extensions-sandbox = { version = "0.4.0", path = "crates/agentscope-extensions-sandbox" }
+agentscope-extensions-sandbox-opensandbox = { version = "0.4.0", path = "crates/agentscope-extensions-sandbox-opensandbox" }
 agentscope-extensions-channel = { version = "0.4.0", path = "crates/agentscope-extensions-channel" }
 agentscope-extensions-mem = { version = "0.4.0", path = "crates/agentscope-extensions-mem" }
 agentscope-extensions-jdbc = { version = "0.4.0", path = "crates/agentscope-extensions-jdbc" }

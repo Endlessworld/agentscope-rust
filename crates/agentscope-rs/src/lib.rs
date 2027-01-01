@@ -22,6 +22,7 @@
 //! | `acp` | [`acp`] | `agentscope-extensions-acp` |
 //! | `rag` | [`rag`] | `agentscope-extensions-rag` |
 //! | `sandbox` | [`sandbox`] | `agentscope-extensions-sandbox` |
+//! | `sandbox-opensandbox` | [`sandbox_opensandbox`] | `agentscope-extensions-sandbox-opensandbox` |
 //! | `channel` | [`channel`] | `agentscope-extensions-channel` |
 //! | `mem` | [`mem`] | `agentscope-extensions-mem` |
 //! | `studio` | [`studio`] | `agentscope-extensions-studio` |
@@ -118,6 +119,8 @@ pub use agentscope_extensions_nacos as nacos;
 pub use agentscope_extensions_rag as rag;
 #[cfg(feature = "sandbox")]
 pub use agentscope_extensions_sandbox as sandbox;
+#[cfg(feature = "sandbox-opensandbox")]
+pub use agentscope_extensions_sandbox_opensandbox as sandbox_opensandbox;
 #[cfg(feature = "scheduler")]
 pub use agentscope_extensions_scheduler as scheduler;
 #[cfg(feature = "skills")]

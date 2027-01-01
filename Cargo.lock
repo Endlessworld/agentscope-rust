@@ -702,10 +702,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentscope-extensions-sandbox-opensandbox"
+version = "0.4.0"
+dependencies = [
+ "agentscope-core",
+ "agentscope-extensions-sandbox",
+ "agentscope-harness",
+ "async-trait",
+ "chrono",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "agentscope-extensions-scheduler"
 version = "0.4.0"
 dependencies = [
  "agentscope-core",
+ "agentscope-harness",
  "async-trait",
  "chrono",
  "futures",
@@ -855,6 +873,7 @@ dependencies = [
  "agentscope-extensions-rag",
  "agentscope-extensions-redis",
  "agentscope-extensions-sandbox",
+ "agentscope-extensions-sandbox-opensandbox",
  "agentscope-extensions-scheduler",
  "agentscope-extensions-script",
  "agentscope-extensions-skills",

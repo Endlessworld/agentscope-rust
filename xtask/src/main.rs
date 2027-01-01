@@ -453,7 +453,7 @@ const PUBLISH_ORDER: &[&str] = &[
     "agentscope-extensions-rag",
     "agentscope-extensions-redis",
     "agentscope-extensions-sandbox",
-    "agentscope-extensions-skills",
+    "agentscope-extensions-sandbox-opensandbox",
     "agentscope-extensions-studio",
     "agentscope-extensions-training",
     "agentscope-extensions-script",
