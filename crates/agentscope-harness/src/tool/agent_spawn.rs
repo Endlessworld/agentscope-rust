@@ -195,6 +195,8 @@ pub struct SubagentExposure {
     /// The session that spawned the child, when it is known (a nested spawn names the
     /// intermediate subagent, not the root: a card belongs to the transcript that spawned it).
     pub parent_session: Option<String>,
+    /// The prompt the child was spawned with (`_meta.prompt`), shown in the detail panel.
+    pub prompt: Option<String>,
 }
 
 impl SubagentExposure {
@@ -218,6 +220,9 @@ impl SubagentExposure {
         }
         if let Some(parent) = self.parent_session {
             fields.insert("parentSessionId".to_string(), serde_json::json!(parent));
+        }
+        if let Some(prompt) = self.prompt {
+            fields.insert("prompt".to_string(), serde_json::json!(prompt));
         }
         agentscope_core::event::AgentEvent::with_fields(
             agentscope_core::event::AgentEventType::SubagentExposed,
@@ -875,6 +880,7 @@ impl AgentSpawnTool {
         label: Option<&str>,
         model: Option<String>,
         parent: Option<&str>,
+        prompt: Option<&str>,
     ) {
         let exposure = SubagentExposure {
             subagent_id: key.to_string(),
@@ -884,6 +890,7 @@ impl AgentSpawnTool {
             model,
             role: Some(agent_id.to_string()),
             parent_session: parent.map(str::to_string),
+            prompt: prompt.map(str::to_string),
         };
         if let Some(sink) = &self.exposure_sink {
             sink.record(exposure.clone());
@@ -957,6 +964,7 @@ impl AgentSpawnTool {
                 resume.spec.label.as_deref(),
                 agent.model_name(),
                 parent.as_deref(),
+                Some(resume.spec.prompt.as_str()),
             );
             let replayed_prompt = matches!(resume.status, TaskStatus::Pending);
             let prompt = if replayed_prompt {
@@ -1350,6 +1358,7 @@ impl Tool for AgentSpawnTool {
                 label.as_deref(),
                 exec_agent.model_name(),
                 parent.as_deref(),
+                Some(prompt.as_str()),
             );
             header = format!("{}\n", spawn_header(&key, &agent_id, &child_session));
             let turn_lock = self.turn_lock(&key);

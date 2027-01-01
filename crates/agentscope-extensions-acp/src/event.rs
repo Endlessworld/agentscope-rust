@@ -1047,6 +1047,8 @@ pub struct SubagentMeta {
     /// ACP has no `interrupted` idle reason, so the frame answers `cancelled`; this flag is the
     /// part that tells a resumable stop from a real cancellation.
     pub interrupted: Option<bool>,
+    /// The prompt the child was spawned with (`_meta.prompt`), shown in the detail panel.
+    pub prompt: Option<String>,
 }
 
 impl SubagentMeta {
@@ -1057,6 +1059,7 @@ impl SubagentMeta {
             && self.model.is_none()
             && self.role.is_none()
             && self.interrupted.is_none()
+            && self.prompt.is_none()
         {
             return None;
         }
@@ -1075,6 +1078,9 @@ impl SubagentMeta {
         }
         if let Some(value) = self.interrupted {
             meta.insert("interrupted".to_string(), serde_json::json!(value));
+        }
+        if let Some(value) = &self.prompt {
+            meta.insert("prompt".to_string(), serde_json::json!(value));
         }
         Some(meta)
     }
@@ -1382,6 +1388,10 @@ pub fn subagent_notifications(
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             interrupted: None,
+            prompt: fields
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         };
         tracker.metas.insert(child.to_string(), meta.clone());
         tracker.announced.insert(child.to_string());

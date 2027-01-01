@@ -346,6 +346,7 @@ impl WorkspaceTaskRepository {
         // The live client knew this run as `sub-<uuid>`; a replay that renames it cannot be
         // matched to the card the user already saw (and would draw a second card).
         task.set_sub_session_id(rec.sub_session_id.clone());
+        task.set_prompt(rec.prompt.clone());
         if rec.resumable {
             task.mark_resumable();
         }
@@ -967,6 +968,7 @@ impl TaskRepository for WorkspaceTaskRepository {
         if record.status.is_terminal() {
             return;
         }
+        let prompt_for_task = spec.prompt.clone();
         record.prompt = Some(spec.prompt);
         // A send/resume does not always know the label or the pinned model; keeping the
         // recorded value is what lets a resumed card keep its name.
@@ -986,6 +988,7 @@ impl TaskRepository for WorkspaceTaskRepository {
         let key = local_key(&self.state, ctx, session_id, task_id);
         if let Some(task) = self.state.local_tasks.lock().unwrap().get(&key).cloned() {
             task.mark_described();
+            task.set_prompt(Some(prompt_for_task));
             if spec.resumable {
                 task.mark_resumable();
             }

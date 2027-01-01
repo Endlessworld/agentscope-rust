@@ -5470,6 +5470,7 @@ impl AcpAgentSession {
                         model: None,
                         role: Some(card.title.clone()),
                         interrupted: (card.status == TaskStatus::Interrupted).then_some(true),
+                        prompt: card.prompt.clone(),
                     };
                     notifications.push(event::subagent_started(
                         &SessionId::new(owner.clone()),
@@ -6026,6 +6027,8 @@ struct ReplayCard {
     last_seen: u64,
     status: TaskStatus,
     error: Option<String>,
+    /// The prompt of the latest turn, shown as `_meta.prompt` on the replayed card.
+    prompt: Option<String>,
 }
 
 /// Folds terminal task records into one card per child session.
@@ -6060,6 +6063,7 @@ fn fold_replay_cards(tasks: Vec<Arc<BackgroundTask>>) -> Vec<ReplayCard> {
                     last_seen: created_at,
                     status,
                     error: task.get_error(),
+                    prompt: task.prompt(),
                 });
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
@@ -6070,6 +6074,7 @@ fn fold_replay_cards(tasks: Vec<Arc<BackgroundTask>>) -> Vec<ReplayCard> {
                     card.last_seen = created_at;
                     card.status = status;
                     card.error = task.get_error();
+                    card.prompt = task.prompt();
                 }
             }
         }

@@ -47,6 +47,8 @@ pub struct BackgroundTask {
     /// declaration + parent session; a rebuilt child must keep using that derivation or it
     /// would open a fresh journal and lose the conversation it already had.
     described: AtomicBool,
+    /// The prompt the task's latest turn was given, when a record carried one (`_meta.prompt`).
+    prompt: Mutex<Option<String>>,
     state: Arc<TaskState>,
 }
 
@@ -76,6 +78,7 @@ impl BackgroundTask {
             sub_session_id: Mutex::new(None),
             resumable: AtomicBool::new(false),
             described: AtomicBool::new(false),
+            prompt: Mutex::new(None),
             state: Arc::new(TaskState {
                 status: Mutex::new(TaskInner::Running),
                 condvar: Condvar::new(),
@@ -199,6 +202,7 @@ impl BackgroundTask {
             sub_session_id: Mutex::new(None),
             resumable: AtomicBool::new(false),
             described: AtomicBool::new(false),
+            prompt: Mutex::new(None),
             state,
         })
     }
@@ -236,6 +240,7 @@ impl BackgroundTask {
             sub_session_id: Mutex::new(None),
             resumable: AtomicBool::new(false),
             described: AtomicBool::new(false),
+            prompt: Mutex::new(None),
             state,
         })
     }
@@ -262,6 +267,22 @@ impl BackgroundTask {
             .sub_session_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = session_id;
+    }
+
+    /// The prompt the task's latest turn was given, when the record carries one.
+    pub fn prompt(&self) -> Option<String> {
+        self.prompt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Restores the prompt recorded for a task (shown on replayed cards as `_meta.prompt`).
+    pub fn set_prompt(&self, prompt: Option<String>) {
+        *self
+            .prompt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt;
     }
 
     pub fn created_at(&self) -> u64 {
