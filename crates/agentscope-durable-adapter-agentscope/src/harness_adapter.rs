@@ -14,7 +14,7 @@
 //! poll: control lands at the next poll while the invocation yields, and a tool that blocks the
 //! runtime thread is only stopped once it returns.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -33,6 +33,7 @@ use agentscope_core::message::{
     ToolResultState, ToolUseBlock,
 };
 use agentscope_core::state::AgentState;
+use agentscope_core::tool::{ToolExecutionContext, Toolkit};
 use agentscope_durable::harness_adapter::{AdapterCapabilities, HarnessAdapter, HarnessContext};
 use agentscope_durable::{
     DurableError, ExecutionResult, ExecutionState, Lease, Result, SessionBackend, ToolCatalog,
@@ -44,6 +45,7 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use crate::checkpoint::STATE_VERSION;
+use crate::native_recovery::{Dispatch, NativeToolRecovery, Replay};
 use crate::{AgentScopeExecutionHost, BackendThreadJournal};
 
 /// Model calls one tick may start.
@@ -173,11 +175,16 @@ impl AgentScopeHarnessAdapter {
     /// Settles the calls a failed attempt left without an outcome.
     ///
     /// The common case is "nothing stranded"; that answer comes from the incremental view.
-    /// A non-empty view falls back to the full recovery path, which restores the state and
-    /// reconciles in one commit (and is followed by a cache reset).
+    /// A non-empty view first offers each stranded call to native recovery: the replay policy
+    /// frozen into its `tool/dispatch` decides whether the host may run the call again (`Safe`,
+    /// through the agent's toolkit) or must ask the host lookup for evidence (`Never`). Only a
+    /// terminal outcome naming the original call is reconciled. Whatever native recovery cannot
+    /// answer falls back to the full recovery path, which restores the state and records the
+    /// remaining calls as interrupted in one commit (and is followed by a cache reset).
     async fn settle_stranded(
         &self,
         journal: &Arc<BackendThreadJournal>,
+        agent: &HarnessAgent,
     ) -> CoreResult<BTreeSet<String>> {
         let log: &dyn ThreadJournal = journal.as_ref();
         let mut cache = self.projection.lock().await;
@@ -194,19 +201,44 @@ impl AgentScopeHarnessAdapter {
                 JournalProjection::read(log).await?,
             ));
         }
-        if cache
+        let Some(uncertain) = cache
             .as_ref()
-            .is_some_and(|(_, view)| view.uncertain_tool_calls.is_empty())
-        {
+            .filter(|(thread, _)| thread == journal.thread())
+            .map(|(_, view)| view.uncertain_tool_calls.clone())
+        else {
+            return Ok(BTreeSet::new());
+        };
+        if uncertain.is_empty() {
             return Ok(BTreeSet::new());
         }
         *cache = None;
-        agentscope_core::journal::recovery::settle_uncertain_tool_outcomes(
-            Arc::clone(journal) as Arc<dyn ThreadJournal>,
-            STRANDED_OUTCOME_MESSAGE,
-            STRANDED_RECONCILE_REASON,
-        )
-        .await
+        let log: Arc<dyn ThreadJournal> = Arc::clone(journal) as Arc<dyn ThreadJournal>;
+        let mut settled = BTreeSet::new();
+        if let Some(recovery) = &self.native_recovery {
+            settled.extend(
+                recover_native(
+                    &log,
+                    recovery,
+                    &uncertain,
+                    journal.thread(),
+                    agent.toolkit(),
+                )
+                .await?,
+            );
+        }
+        // Whatever native recovery could not answer is recorded as interrupted: never as
+        // success, never re-executed.
+        if settled.len() < uncertain.len() {
+            settled.extend(
+                agentscope_core::journal::recovery::settle_uncertain_tool_outcomes(
+                    log,
+                    STRANDED_OUTCOME_MESSAGE,
+                    STRANDED_RECONCILE_REASON,
+                )
+                .await?,
+            );
+        }
+        Ok(settled)
     }
 
     /// The committed projection as a recorder baseline, when it is exactly the journal head.
@@ -251,6 +283,116 @@ impl AgentScopeHarnessAdapter {
     }
 }
 
+/// Settles what native recovery can prove about the calls a failed attempt left unanswered.
+///
+/// Mirrors Java `AgentScopeAdapter`'s native replay with ruling R6: a `Safe` call is re-run
+/// through the agent's toolkit (a missing or external tool is never replayed), a `Never` call is
+/// answered only by the host lookup and never re-run. A returned result must be terminal and
+/// name the original call before it is reconciled. Every call native recovery cannot prove stays
+/// in the uncertain set, for the caller to record as interrupted.
+///
+async fn recover_native(
+    log: &Arc<dyn ThreadJournal>,
+    recovery: &NativeToolRecovery,
+    uncertain: &BTreeSet<String>,
+    thread: &agentscope_durable::ThreadKey,
+    toolkit: &Toolkit,
+) -> CoreResult<BTreeSet<String>> {
+    let as_of = log.head().await?.seq;
+    let mut dispatches: BTreeMap<String, Dispatch> = BTreeMap::new();
+    // The admitted arguments live in `tool/requested`: the Rust `tool/dispatch` payload names
+    // the call and the tool, but carries no arguments of its own.
+    let mut requested_calls: BTreeMap<String, ToolUseBlock> = BTreeMap::new();
+    for event in log.scan(0, as_of).await? {
+        let data = event.data().unwrap_or(Value::Null);
+        match event.event_type.as_str() {
+            "tool/requested" => {
+                let Some(call) = data
+                    .get("call")
+                    .and_then(|value| serde_json::from_value::<ToolUseBlock>(value.clone()).ok())
+                else {
+                    continue;
+                };
+                if uncertain.contains(&call.id) {
+                    requested_calls.entry(call.id.clone()).or_insert(call);
+                }
+            }
+            "tool/dispatch" => {
+                let id = data
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !uncertain.contains(id) {
+                    continue;
+                }
+                if let Ok(dispatch) = Dispatch::from_event(thread, &event) {
+                    // The last dispatch admitted for a call is the one the frozen policy belongs
+                    // to; an earlier one is superseded by it.
+                    dispatches.insert(dispatch.call.id.clone(), dispatch);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut settled = BTreeSet::new();
+    for (id, mut dispatch) in dispatches {
+        // The Rust `tool/dispatch` payload carries no arguments of its own, so the admitted
+        // arguments come from the `tool/requested` call that named the same id. A payload that
+        // did carry arguments (the Java shape) keeps them.
+        if let Some(requested) = requested_calls.get(&id) {
+            if dispatch.call.input.is_empty() {
+                dispatch.call.input = requested.input.clone();
+            }
+        }
+        let replay_call = dispatch.call.clone();
+        let replay: Box<dyn FnOnce(&ToolUseBlock) -> CoreResult<ToolResultBlock> + Send> =
+            match dispatch.replay {
+                Replay::Safe => {
+                    let call = &replay_call;
+                    // An external tool runs outside this process: replaying it here would be a
+                    // second effect, so it is left to the interrupted fallback.
+                    if toolkit.get_tool(&call.name).is_none()
+                        || toolkit.is_external_tool(&call.name)
+                    {
+                        continue;
+                    }
+                    let result = toolkit
+                        .call_tool(
+                            call,
+                            ToolExecutionContext {
+                                tool_call: Some(call.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    // A replay that could not produce a result proved nothing: the outcome stays
+                    // uncertain and is recorded as interrupted.
+                    let Ok(result) = result else { continue };
+                    let state = result.completed_state();
+                    let result = result
+                        .with_id_and_name(&call.id, &call.name)
+                        .with_state(state);
+                    Box::new(move |_| Ok(result.clone()))
+                }
+                // A `Never` call is never re-run; the lookup, when the host installed one, is
+                // what answers it. The hint is the model's untrusted lookup hint, and this
+                // adapter has no recovery tool to take one from.
+                Replay::Never => Box::new(|_| {
+                    Err(agentscope_core::journal::journal_error(
+                        "A Never dispatch must not be replayed",
+                    ))
+                }),
+            };
+        if let Some(_reason) = recovery
+            .recover_one(Arc::clone(log), &dispatch, "", replay)
+            .await?
+        {
+            settled.insert(id);
+        }
+    }
+    Ok(settled)
+}
+
 #[async_trait]
 impl HarnessAdapter for AgentScopeHarnessAdapter {
     fn capabilities(&self) -> AdapterCapabilities {
@@ -288,17 +430,26 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         // A retry runs over the journal the attempt that just failed left behind, and the
         // recorder refuses to open one that holds a dispatched call without a result. Nothing is
         // dispatched by this invocation yet, so such a call belonged to a run that already
-        // ended: its outcome can never arrive, and recording it as interrupted (never as
-        // success, never re-executed) is what lets the retry run at all.
-        let stranded = self.settle_stranded(&journal).await.map_err(|error| {
-            DurableError::invalid(format!(
-                "The tool calls the failed attempt left unanswered cannot be settled: {error}"
-            ))
-        })?;
+        // ended: native recovery gets the first chance to settle it (a `Safe` call is replayed
+        // through the agent's toolkit, a `Never` call is answered by the host lookup), and what
+        // it cannot answer is recorded as interrupted (never as success, never re-executed),
+        // which is what lets the retry run at all.
+        //
+        // The agent is built before the settlement because a safe replay runs through its
+        // toolkit; the factory is called once per tick and the agent carries no host state yet.
+        let agent = (self.build)();
+        let stranded = self
+            .settle_stranded(&journal, &agent)
+            .await
+            .map_err(|error| {
+                DurableError::invalid(format!(
+                    "The tool calls the failed attempt left unanswered cannot be settled: {error}"
+                ))
+            })?;
         if !stranded.is_empty() {
             tracing::warn!(
                 calls = ?stranded,
-                "recorded the tool calls of the failed attempt as interrupted"
+                "settled the tool calls of the failed attempt before the retry"
             );
         }
 
@@ -357,7 +508,6 @@ impl HarnessAdapter for AgentScopeHarnessAdapter {
         // The committed state *is* the conversation this tick continues. Without seeding it the
         // resumed invocation would ask the model about an empty history and repeat work the
         // previous tick already committed.
-        let agent = (self.build)();
         // Tool calls whose unknown outcome this invocation's model has been (or is about to
         // be) shown: the synthetic answers folded in below, an explicit notice from an
         // earlier tick, and any result block already committed as interrupted. An unknown

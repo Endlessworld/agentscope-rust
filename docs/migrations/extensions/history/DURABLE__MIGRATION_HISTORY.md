@@ -245,3 +245,15 @@
 - **DURABLE-23**（`410b3c5ab`，#5124，无落点/等价）：Java `JdbcRecordStore` 把 PostgreSQL 快照的 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` 移入事务内（原在 `setAutoCommit(false)` 前设置连接级属性，污染池化连接）；Rust `crates/agentscope-durable-jdbc` 的 `PostgresStore` 只实现 `RecordStore`（事务内 `SELECT … FOR UPDATE` + CAS bump），无只读快照事务路径，缺陷路径不存在。
 
 - **测试/验证**：无代码改动，无需执行。
+
+## 2027-01-01 裁定：DURABLE-13 / DURABLE-14（仅文档）
+
+- **DURABLE-13（Durable → AG-UI 事件适配器）→ 设计决定（不迁移）**。Rust 现状核实：AG-UI 适配器 `crates/agentscope-extensions-agui/src/adapter/agent_adapter.rs` 直接消费 `ReActAgent`/`HarnessAgent` 的 `stream_events`（`AgentEvent` 流），AG-UI 宿主不经 durable 事件流取数；durable 侧 live 通道仅 `session_push.rs::CommittedLog`（log-moved，无 delta），`rg -n 'SessionEventPush|SessionEventWatch|CommittedLog' crates` 仅命中 `agentscope-durable` 自身（`lib.rs:53` 再导出、`session_backend.rs:62` 默认 `None`），**无跨层消费者、无互操作需求证据**；Java `SessionStreamEvent::{Committed, PreviewStarted, EventDelta}` 三件套在 Rust 无对应类型。未来出现「AG-UI 宿主从 durable 事件流做有状态映射（preview↔committed 去重对齐）」需求时独立立项。
+- **DURABLE-14（跨语言契约向量 + 公共交互契约文档）→ 保持待办，独立立项（P2），不纳入本轮**。需 Java 侧生成资产（`schema.json`/`vectors.json`/`projection-vector.json`/`user-workflows.json`/`public-interaction-contract.md`），本仓无源资产，无法凭空生成等价夹具；现有 `docs/schema/` 15 份 + `verify.ps1` 只覆盖记录格式自检。此前 tracker §4.2 第 1 条把 DURABLE-14 记为「设计决定（不迁移）」的 2026-12-15 口径**作废**。
+- **测试/验证**：无代码改动，未跑 cargo。
+
+## 2027-01-01 DURABLE-19 收尾：`recover_one` 接入 `settle_stranded`
+
+- **DURABLE-19**：`harness_adapter.rs` 新增 `recover_native`（`AgentScopeHarnessAdapter::settle_stranded` 先调 native recovery，未证明的调用再回退 `settle_uncertain_tool_outcomes` 记为 interrupted）；`execute` 提前构建 agent 以供 SAFE replay 走 agent toolkit；`Replay::Safe` 重放经 `toolkit.call_tool`（工具缺失/external/重放失败 → 不结算，留 interrupted）；`Replay::Never` 只调宿主 `EvidenceLookup`（hint 传空串）；`tool/dispatch` 无 arguments 时 input 从 `tool/requested` 回填；同 id 多次 dispatch 取最后一次。
+- **测试**：`crates/agentscope-durable-adapter-agentscope/tests/harness_adapter_test.rs` 新增 `a_safe_dispatch_is_replayed_and_reconciled_before_the_retry_runs`、`a_never_dispatch_reconciles_the_lookup_evidence_without_replaying`、`a_never_dispatch_without_evidence_stays_unknown_and_never_replays`、`a_mixed_batch_replays_the_safe_call_and_interrupts_the_unproven_one`。
+- **验证（2027-01-01，主线程）**：`cargo test -p agentscope-durable-adapter-agentscope -j 2 --no-fail-fast --config 'http.proxy=""'` → 全目标绿（`--test harness_adapter_test` **19 passed**；lib 32，其余目标 4/5/1/12/2/1/1/6/4/11/8/1）。同步修复（仅测试文件 `tests/harness_adapter_test.rs`，源码未改）：①`strand_a_dispatched_tool` / `strand_dispatched_calls` 种子原用 `AgentState::default()`（无 assistant tool_use），reconcile 追加的 `tool/result` 被 core 剪掉 → 新增 `stranded_state(call_ids)` 种 user + assistant tool_use；②seed 采集 `Msg::text_content` 改为 `seen_text`（text + tool_result 文本）；③`a_retry_settles_the_tool_call_the_failed_attempt_left_unanswered` 与 `a_never_dispatch_without_evidence_stays_unknown_and_never_replays` 对齐 `52d2820` 新语义（模型已见 Unknown → turn `Succeeded` + `output.metadata.agentscope_turn_warnings` 含 `kind: unknown_tool_outcome`），新增 `assert_unknown_acknowledged`；import 增 `MsgRole`。纯 HEAD 上该用例同样失败（既有基线失败，非本轮引入）。

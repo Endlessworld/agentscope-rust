@@ -14,7 +14,7 @@ use agentscope_core::journal::{JournalEvent, ThreadJournal};
 use agentscope_core::message::ChatUsage;
 use agentscope_core::message::JsonMap;
 use agentscope_core::message::{
-    ContentBlock, Msg, TextBlock, ToolResultBlock, ToolResultState, ToolUseBlock,
+    ContentBlock, Msg, MsgRole, TextBlock, ToolResultBlock, ToolResultState, ToolUseBlock,
 };
 use agentscope_core::model::{ChatResponse, GenerateOptions, Model, ToolSchema};
 use agentscope_core::state::AgentState;
@@ -24,7 +24,8 @@ use agentscope_durable::harness_adapter::settle_turn;
 use agentscope_durable::types::*;
 use agentscope_durable::{DurableRuntime, Result as DurableResult, SessionBackend, TickOutcome};
 use agentscope_durable_adapter_agentscope::{
-    AgentScopeHarnessAdapter, BackendThreadJournal, FINALIZATION_STARTED, STATE_VERSION,
+    AgentScopeHarnessAdapter, BackendThreadJournal, Dispatch, Evidence, EvidenceLookup,
+    NativeToolRecovery, FINALIZATION_STARTED, STATE_VERSION,
 };
 use agentscope_harness::HarnessAgent;
 use futures::stream::BoxStream;
@@ -126,7 +127,7 @@ impl Model for ScriptedModel {
         self.seen
             .lock()
             .expect("seen")
-            .push(messages.iter().map(Msg::text_content).collect());
+            .push(messages.iter().map(seen_text).collect());
         let answered: Vec<String> = messages
             .iter()
             .flat_map(Msg::tool_result_blocks)
@@ -158,6 +159,44 @@ impl Model for ScriptedModel {
     }
 }
 
+/// Everything a model reads in one message: plain text and the text of every tool result.
+fn seen_text(message: &Msg) -> String {
+    let mut text = message.text_content();
+    for result in message.tool_result_blocks() {
+        text.push_str(&result.text_content());
+    }
+    text
+}
+
+/// Why the model saw the replayed outcome of an unknown call: the synthetic result and the
+/// acknowledgement of the unknown it carries.
+fn assert_unknown_acknowledged(turn: &TurnView, call_id: &str, execution_suffix: &str) {
+    assert_eq!(turn.status, TurnStatus::Succeeded, "{turn:?}");
+    assert!(
+        turn.error.is_none(),
+        "an acknowledged unknown is not an error: {:?}",
+        turn.error
+    );
+    let warnings = turn
+        .output
+        .get("metadata")
+        .and_then(|metadata| metadata.get("agentscope_turn_warnings"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.get("kind").and_then(Value::as_str) == Some("unknown_tool_outcome")
+                && warning.get("callId").and_then(Value::as_str) == Some(call_id)
+                && warning
+                    .get("executionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.ends_with(execution_suffix))
+        }),
+        "the ending names the acknowledged unknown call: {warnings:?}"
+    );
+}
+
 /// A tool with no parameters whose result is the text `ok`.
 fn mark_tool() -> Arc<dyn Tool> {
     Arc::new(FunctionTool::new(
@@ -178,15 +217,17 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// The factory the adapter calls once per tick.
-fn factory(
+/// The factory the adapter calls once per tick, with the tool the agent's toolkit registers
+/// chosen by the test.
+fn factory_with_tool(
     model: Arc<dyn Model>,
     root: PathBuf,
     max_iters: i32,
+    tool: Arc<dyn Tool>,
 ) -> impl Fn() -> Arc<HarnessAgent> + Send + Sync + 'static {
     move || {
         let toolkit = Toolkit::new();
-        toolkit.register_tool(mark_tool());
+        toolkit.register_tool(Arc::clone(&tool));
         Arc::new(
             HarnessAgent::builder()
                 .name(HARNESS)
@@ -233,17 +274,29 @@ async fn held_fixture() -> Fixture {
 }
 
 async fn fixture_of(model: Arc<ScriptedModel>, max_iters: i32) -> Fixture {
+    fixture_of_with(model, max_iters, mark_tool(), None).await
+}
+
+/// A fixture whose adapter configures native tool recovery and whose toolkit registers `tool`.
+async fn fixture_of_with(
+    model: Arc<ScriptedModel>,
+    max_iters: i32,
+    tool: Arc<dyn Tool>,
+    recovery: Option<Arc<NativeToolRecovery>>,
+) -> Fixture {
     let backend = Arc::new(TxnBackend::in_memory());
+    let mut adapter = AgentScopeHarnessAdapter::new(factory_with_tool(
+        Arc::clone(&model) as Arc<dyn Model>,
+        scratch_dir("agent"),
+        max_iters,
+        tool,
+    ));
+    if let Some(recovery) = recovery {
+        adapter = adapter.with_native_tool_recovery(recovery);
+    }
     let runtime = Arc::new(
         DurableRuntime::new(Arc::clone(&backend) as Arc<dyn SessionBackend>, "runtime")
-            .with_adapter(
-                HARNESS,
-                Arc::new(AgentScopeHarnessAdapter::new(factory(
-                    Arc::clone(&model) as Arc<dyn Model>,
-                    scratch_dir("agent"),
-                    max_iters,
-                ))),
-            )
+            .with_adapter(HARNESS, Arc::new(adapter))
             .with_lease_ttl(LEASE),
     );
     let key = SessionKey::new("ns", SESSION).expect("session key");
@@ -905,6 +958,25 @@ async fn a_cancelled_turn_is_terminal_and_repeating_the_settle_is_a_no_op() {
 // A retry runs over the journal the failed attempt left behind
 // ---------------------------------------------------------------------------
 
+/// The conversation the stranded attempt left behind: one user turn and the assistant message
+/// that asked for `call_ids`. A reconciliation result only realigns with the assistant's
+/// `tool_use`, so a seed without it would make the retry ask the model to call the tool again.
+fn stranded_state(call_ids: &[&str]) -> AgentState {
+    let mut state = AgentState::default();
+    state.context_mut().push(Msg::text(MsgRole::User, "go"));
+    let blocks: Vec<ContentBlock> = call_ids
+        .iter()
+        .map(|id| ContentBlock::ToolUse(ToolUseBlock::new(*id, TOOL, JsonMap::new())))
+        .collect();
+    state.context_mut().push(
+        Msg::builder()
+            .role(MsgRole::Assistant)
+            .content(blocks)
+            .build(),
+    );
+    state
+}
+
 /// Seeds a turn whose previous attempt dispatched `m1` and died before recording its result.
 ///
 /// That is the state a transient store failure leaves: the batch holding the dispatch landed,
@@ -930,7 +1002,7 @@ async fn strand_a_dispatched_tool(fixture: &Fixture) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or_default();
-    let state = AgentState::default();
+    let state = stranded_state(&["m1"]);
 
     let checkpoint = JournalEvent::from_payload(
         "seed-checkpoint",
@@ -990,9 +1062,10 @@ async fn strand_a_dispatched_tool(fixture: &Fixture) {
 /// A retry has to settle what the failed attempt left unanswered before it can run at all.
 ///
 /// The recorder refuses to open a journal holding a dispatched call without a result, so the
-/// retry records that outcome as interrupted — never as success, never re-executed — and then
-/// ends honestly: the effect may or may not have happened, so the turn reports a failure naming
-/// the call instead of claiming work nobody can verify. It stops instead of looping.
+/// retry records that outcome as interrupted — never as success, never re-executed — and runs.
+/// The model then sees the unknown outcome in its context: its reply is settled as success that
+/// names the unconfirmed call as a warning, instead of claiming the effect happened or dying
+/// on the recorder. It stops instead of looping.
 #[tokio::test]
 async fn a_retry_settles_the_tool_call_the_failed_attempt_left_unanswered() {
     let fixture = fixture_of(ScriptedModel::new(&[]), 6).await;
@@ -1013,20 +1086,7 @@ async fn a_retry_settles_the_tool_call_the_failed_attempt_left_unanswered() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     };
 
-    assert_eq!(
-        turn.status,
-        TurnStatus::Failed,
-        "an unknown effect never reports success: {turn:?}"
-    );
-    let error = turn.error.clone().unwrap_or_default();
-    assert!(
-        error.contains("unknown outcome"),
-        "the ending names what is unknown: {error}"
-    );
-    assert!(
-        !error.contains("Explicit reconciliation"),
-        "the retry no longer dies on the recorder refusing to open: {error}"
-    );
+    assert_unknown_acknowledged(&turn, "m1", ":m1");
     assert!(
         fixture.model.calls() >= 1,
         "the retry really ran the invocation"
@@ -1052,4 +1112,387 @@ async fn a_retry_settles_the_tool_call_the_failed_attempt_left_unanswered() {
     assert_eq!(settled.len(), 1, "one synthetic outcome: {settled:?}");
     assert_eq!(settled[0].state, ToolResultState::Interrupted);
     assert_eq!(settled[0].id.as_deref(), Some("m1"));
+}
+
+// ---------------------------------------------------------------------------
+// Native tool recovery
+// ---------------------------------------------------------------------------
+
+fn mark_calls() -> Arc<AtomicUsize> {
+    Arc::new(AtomicUsize::new(0))
+}
+
+/// A `mark` tool that counts how often it ran and answers `ok`.
+fn counting_mark_tool(calls: &Arc<AtomicUsize>) -> Arc<dyn Tool> {
+    let calls = Arc::clone(calls);
+    Arc::new(FunctionTool::new(
+        TOOL,
+        "marks the call",
+        json!({ "type": "object" }),
+        Box::new(move |_args: JsonMap, _ctx: ToolExecutionContext| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResultBlock::success("ok"))
+        }),
+    ))
+}
+
+/// The payloads of every journal event of one type.
+async fn journal_elements(fixture: &Fixture, event_type: &str) -> Vec<Value> {
+    fixture
+        .journal()
+        .await
+        .into_iter()
+        .filter(|event| event.event_type == event_type)
+        .filter_map(|event| event.data().ok())
+        .collect()
+}
+
+async fn journal_tool_results(fixture: &Fixture) -> Vec<ToolResultBlock> {
+    journal_elements(fixture, "tool/result")
+        .await
+        .into_iter()
+        .filter_map(|data| data.get("message").cloned())
+        .filter_map(|message| serde_json::from_value::<Msg>(message).ok())
+        .flat_map(|message| {
+            message
+                .tool_result_blocks()
+                .cloned()
+                .collect::<Vec<ToolResultBlock>>()
+        })
+        .collect()
+}
+
+async fn journal_recovery_reasons(fixture: &Fixture) -> Vec<String> {
+    journal_elements(fixture, "recovery/applied")
+        .await
+        .into_iter()
+        .filter_map(|data| {
+            data.get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+async fn drive_to_terminal(fixture: &Fixture) -> TurnView {
+    let mut ticks = 0;
+    loop {
+        fixture.runtime.tick(&fixture.thread).await.expect("tick");
+        ticks += 1;
+        let turn = fixture.turn().await;
+        if turn.status.terminal() {
+            return turn;
+        }
+        assert!(
+            ticks < 40,
+            "the turn must settle instead of looping: {turn:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/// A lookup that counts every question it is asked and answers with fixed evidence.
+struct RecordingLookup {
+    calls: AtomicUsize,
+    evidence: Option<Evidence>,
+}
+
+impl EvidenceLookup for RecordingLookup {
+    fn verify(&self, _dispatch: &Dispatch, _hint: &str) -> Option<Evidence> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.evidence.clone()
+    }
+}
+
+fn evidence(call_id: &str, tool: &str) -> Evidence {
+    Evidence::new(
+        "ledger-7",
+        ToolResultBlock::new(
+            call_id,
+            tool,
+            vec![ContentBlock::Text(TextBlock::new("verified"))],
+        )
+        .with_state(ToolResultState::Success),
+    )
+    .expect("evidence")
+}
+
+fn ledger_lookup() -> Arc<RecordingLookup> {
+    Arc::new(RecordingLookup {
+        calls: AtomicUsize::new(0),
+        evidence: Some(evidence("m1", TOOL)),
+    })
+}
+
+/// Seeds a turn whose previous attempt dispatched tool calls without results.
+///
+/// `calls` gives each dispatched call id and the `tool/dispatch` payload fields beside the id.
+async fn strand_dispatched_calls(fixture: &Fixture, calls: &[(&str, Value)]) {
+    let lease = fixture
+        .backend
+        .claim(&fixture.thread, "runtime", LEASE)
+        .await
+        .expect("claim")
+        .expect("a claimable turn");
+    let journal = BackendThreadJournal::new(
+        Arc::clone(&fixture.backend) as Arc<dyn SessionBackend>,
+        fixture.thread.clone(),
+    )
+    .attach_lease(lease.clone());
+    let writer = journal
+        .acquire("seed", LEASE)
+        .await
+        .expect("the tick's lease is adopted");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default();
+    let call_ids: Vec<&str> = calls.iter().map(|(id, _)| *id).collect();
+    let state = stranded_state(&call_ids);
+
+    let mut seq = 0u64;
+    let mut events = Vec::new();
+    seq += 1;
+    events.push(
+        JournalEvent::from_payload(
+            "seed-checkpoint",
+            seq,
+            now,
+            "state/checkpoint",
+            None,
+            Some(fixture.turn_id.clone()),
+            true,
+            &json!({ "stateJson": state.to_json().expect("state json") }),
+        )
+        .expect("checkpoint event"),
+    );
+    for (index, (call_id, _fields)) in calls.iter().enumerate() {
+        seq += 1;
+        events.push(
+            JournalEvent::from_payload(
+                &format!("seed-request-{index}"),
+                seq,
+                now,
+                "tool/requested",
+                None,
+                Some(fixture.turn_id.clone()),
+                true,
+                &json!({ "call": ToolUseBlock::new(*call_id, TOOL, JsonMap::new()) }),
+            )
+            .expect("request event"),
+        );
+    }
+    journal
+        .commit(&writer, "seed-1", 0, &events)
+        .await
+        .expect("the state and the tool intents are committed");
+
+    let mut dispatches = Vec::new();
+    for (index, (call_id, fields)) in calls.iter().enumerate() {
+        seq += 1;
+        let mut payload = json!({ "toolCallId": *call_id, "toolName": TOOL });
+        if let Some(object) = fields.as_object() {
+            for (key, value) in object {
+                payload[key] = value.clone();
+            }
+        }
+        dispatches.push(
+            JournalEvent::from_payload(
+                &format!("seed-dispatch-{index}"),
+                seq,
+                now,
+                "tool/dispatch",
+                None,
+                Some(fixture.turn_id.clone()),
+                true,
+                &payload,
+            )
+            .expect("dispatch event"),
+        );
+    }
+    let expected = seq - dispatches.len() as u64;
+    journal
+        .commit(&writer, "seed-2", expected, &dispatches)
+        .await
+        .expect("the dispatches land without their results");
+
+    // The attempt then failed the way a transient store error fails: retryable, ownership
+    // released so the retry can claim the turn again.
+    fixture
+        .backend
+        .record_failure(
+            &lease,
+            Failure::new(true, "transient store failure", RecoveryPolicy::defaults()),
+        )
+        .await
+        .expect("record the retryable failure");
+}
+
+/// A safe dispatch replays the tool through the agent toolkit and reconciles its result, so the
+/// retry continues the turn as if the result had been recorded.
+#[tokio::test]
+async fn a_safe_dispatch_is_replayed_and_reconciled_before_the_retry_runs() {
+    let calls = mark_calls();
+    let fixture = fixture_of_with(
+        ScriptedModel::new(&["m1"]),
+        6,
+        counting_mark_tool(&calls),
+        Some(Arc::new(NativeToolRecovery::new())),
+    )
+    .await;
+    strand_dispatched_calls(&fixture, &[("m1", json!({ "replay": "safe" }))]).await;
+
+    let turn = drive_to_terminal(&fixture).await;
+
+    assert_eq!(turn.status, TurnStatus::Succeeded, "{turn:?}");
+    assert_eq!(
+        journal_recovery_reasons(&fixture).await,
+        vec!["safe replay m1".to_string()]
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the stranded call was replayed exactly once"
+    );
+    let results = journal_tool_results(&fixture).await;
+    assert!(
+        results
+            .iter()
+            .any(|result| result.id.as_deref() == Some("m1")
+                && result.state == ToolResultState::Success),
+        "the replayed outcome is recorded as a success: {results:?}"
+    );
+    assert!(fixture.model.saw("ok"), "the model saw the replayed result");
+}
+
+/// A never dispatch is answered by the host lookup, never re-executed by the adapter.
+#[tokio::test]
+async fn a_never_dispatch_reconciles_the_lookup_evidence_without_replaying() {
+    let calls = mark_calls();
+    let lookup = ledger_lookup();
+    let fixture = fixture_of_with(
+        ScriptedModel::new(&[]),
+        6,
+        counting_mark_tool(&calls),
+        Some(Arc::new(
+            NativeToolRecovery::new().with_lookup(Arc::clone(&lookup) as Arc<dyn EvidenceLookup>),
+        )),
+    )
+    .await;
+    strand_dispatched_calls(&fixture, &[("m1", json!({ "replay": "never" }))]).await;
+
+    let turn = drive_to_terminal(&fixture).await;
+
+    assert_eq!(turn.status, TurnStatus::Succeeded, "{turn:?}");
+    assert_eq!(
+        journal_recovery_reasons(&fixture).await,
+        vec!["verified m1 ledger-7".to_string()]
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a never call is not replayed"
+    );
+    assert_eq!(lookup.calls.load(Ordering::SeqCst), 1);
+    let results = journal_tool_results(&fixture).await;
+    assert!(
+        results
+            .iter()
+            .any(|result| result.id.as_deref() == Some("m1")
+                && result.state == ToolResultState::Success
+                && result.text_content() == "verified"),
+        "the verified outcome is recorded: {results:?}"
+    );
+}
+
+/// Without evidence a never dispatch is recorded as interrupted, exactly like a call no recovery
+/// could prove anything about, and the turn only settles because the model acknowledged it.
+#[tokio::test]
+async fn a_never_dispatch_without_evidence_stays_unknown_and_never_replays() {
+    let calls = mark_calls();
+    let lookup: Arc<RecordingLookup> = Arc::new(RecordingLookup {
+        calls: AtomicUsize::new(0),
+        evidence: None,
+    });
+    let fixture = fixture_of_with(
+        ScriptedModel::new(&[]),
+        6,
+        counting_mark_tool(&calls),
+        Some(Arc::new(
+            NativeToolRecovery::new().with_lookup(Arc::clone(&lookup) as Arc<dyn EvidenceLookup>),
+        )),
+    )
+    .await;
+    strand_dispatched_calls(&fixture, &[("m1", json!({ "replay": "never" }))]).await;
+
+    let turn = drive_to_terminal(&fixture).await;
+
+    assert_unknown_acknowledged(&turn, "m1", ":m1");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a never call is never replayed"
+    );
+    assert_eq!(lookup.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        journal_recovery_reasons(&fixture).await,
+        vec![format!("retry: unsettled tool outcomes of the failed run")]
+    );
+    let results = journal_tool_results(&fixture).await;
+    assert_eq!(results.len(), 1, "one interrupted outcome: {results:?}");
+    assert_eq!(results[0].state, ToolResultState::Interrupted);
+}
+
+/// A mixed batch reconciles the safe call and records the unresolved call as interrupted in the
+/// same settled turn; the safe replay runs once and the turn can still finish.
+#[tokio::test]
+async fn a_mixed_batch_replays_the_safe_call_and_interrupts_the_unproven_one() {
+    let calls = mark_calls();
+    let fixture = fixture_of_with(
+        ScriptedModel::new(&[]),
+        6,
+        counting_mark_tool(&calls),
+        Some(Arc::new(NativeToolRecovery::new())),
+    )
+    .await;
+    strand_dispatched_calls(
+        &fixture,
+        &[
+            ("m1", json!({ "replay": "safe" })),
+            ("m2", json!({ "replay": "never" })),
+        ],
+    )
+    .await;
+
+    let _turn = drive_to_terminal(&fixture).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the safe call of the batch was replayed"
+    );
+    let reasons = journal_recovery_reasons(&fixture).await;
+    assert!(
+        reasons.contains(&"safe replay m1".to_string()),
+        "the safe call was reconciled by replay: {reasons:?}"
+    );
+    assert!(
+        reasons.contains(&"retry: unsettled tool outcomes of the failed run".to_string()),
+        "the unproven call fell back to interrupted: {reasons:?}"
+    );
+    let results = journal_tool_results(&fixture).await;
+    assert!(
+        results
+            .iter()
+            .any(|result| result.id.as_deref() == Some("m1")
+                && result.state == ToolResultState::Success),
+        "{results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result.id.as_deref() == Some("m2")
+                && result.state == ToolResultState::Interrupted),
+        "{results:?}"
+    );
 }
