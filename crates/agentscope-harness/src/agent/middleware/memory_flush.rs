@@ -65,7 +65,10 @@ struct PreCompactionMemory {
 /// Middleware that triggers memory flush + offload after each agent call.
 pub struct MemoryFlushMiddleware {
     fs: Arc<dyn Filesystem>,
-    model: Arc<dyn Model>,
+    /// Dedicated flush model (`MemoryConfig::model`); wins over the per-call model.
+    model: Option<Arc<dyn Model>>,
+    /// Build-time primary model, used when neither a dedicated nor a per-call model exists.
+    default_model: Option<Arc<dyn Model>>,
     flush_prompt: String,
     flush_trigger: FlushTrigger,
     isolation_scope: IsolationScope,
@@ -78,7 +81,7 @@ impl MemoryFlushMiddleware {
     pub fn new(fs: Arc<dyn Filesystem>, model: Arc<dyn Model>) -> Self {
         Self::new_with_config(
             fs,
-            model,
+            Some(model),
             crate::agent::memory::flush::DEFAULT_FLUSH_PROMPT.to_string(),
             FlushTrigger::always(),
             IsolationScope::User,
@@ -86,10 +89,13 @@ impl MemoryFlushMiddleware {
     }
 
     /// Creates a middleware with a custom flush prompt, trigger, and isolation scope.
+    ///
+    /// `model` is the dedicated flush model ([`MemoryConfig::model`]); `None` lets the flush
+    /// follow the model that serves the run (see [`Self::with_default_model`]).
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_config(
         fs: Arc<dyn Filesystem>,
-        model: Arc<dyn Model>,
+        model: Option<Arc<dyn Model>>,
         flush_prompt: String,
         flush_trigger: FlushTrigger,
         isolation_scope: IsolationScope,
@@ -97,11 +103,19 @@ impl MemoryFlushMiddleware {
         Self {
             fs,
             model,
+            default_model: None,
             flush_prompt,
             flush_trigger,
             isolation_scope,
             pre_compaction: None,
         }
+    }
+
+    /// Sets the build-time primary model, the fallback the flush uses when neither a dedicated
+    /// flush model nor a per-call model is present.
+    pub fn with_default_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.default_model = Some(model);
+        self
     }
 
     /// Honors [`CompactionConfig::flush_before_compact`] and
@@ -117,6 +131,18 @@ impl MemoryFlushMiddleware {
     ) -> Self {
         self.pre_compaction = Some(PreCompactionMemory { compactor, config });
         self
+    }
+
+    /// The model that extracts memories for a call.
+    ///
+    /// A dedicated flush model wins; otherwise the run's dedicated/pinned model follows the
+    /// model actually serving the call, and the build-time primary is the last resort (mirrors
+    /// `MemoryFlushMiddleware#effectiveFlushModel`).
+    fn effective_model(&self, ctx: &RuntimeContext) -> Option<Arc<dyn Model>> {
+        self.model
+            .clone()
+            .or_else(|| ctx.pinned_model())
+            .or_else(|| self.default_model.clone())
     }
 }
 
@@ -178,7 +204,7 @@ impl Middleware for MemoryFlushMiddleware {
     ) -> EventStream {
         let ctx = ctx.clone();
         let fs = self.fs.clone();
-        let model = self.model.clone();
+        let model = self.effective_model(&ctx);
         let flush_prompt = self.flush_prompt.clone();
         let should_flush = self.should_flush_now(&ctx);
         let messages = input.messages.clone();
@@ -207,7 +233,7 @@ impl Middleware for MemoryFlushMiddleware {
             if let Some((compactor, config)) = pre_compaction {
                 pre_compaction_memory(
                     &fs,
-                    &model,
+                    model.as_ref(),
                     &flush_prompt,
                     &ctx,
                     &messages,
@@ -225,20 +251,22 @@ impl Middleware for MemoryFlushMiddleware {
                 if messages.is_empty() {
                     return;
                 }
-                let manager = MemoryFlushManager::new_with_prompt(
-                    fs.clone(),
-                    model.clone(),
-                    Some(flush_prompt.clone()),
-                );
                 if should_flush {
-                    // Best-effort: a flush failure must never break the agent call.
-                    if let Err(error) = manager.flush_memories(&ctx, &messages).await {
-                        tracing::warn!(%error, "long-term memory flush failed");
+                    if let Some(model) = &model {
+                        // Best-effort: a flush failure must never break the agent call.
+                        let manager = MemoryFlushManager::new_with_prompt(
+                            fs.clone(),
+                            Arc::clone(model),
+                            Some(flush_prompt.clone()),
+                        );
+                        if let Err(error) = manager.flush_memories(&ctx, &messages).await {
+                            tracing::warn!(%error, "long-term memory flush failed");
+                        }
                     }
                 }
                 // Message offload runs on every call regardless of the flush trigger.
                 if let Err(error) =
-                    offload_messages(&fs, &manager, &ctx, &messages, &agent_id, &session_id).await
+                    offload_messages(&fs, &ctx, &messages, &agent_id, &session_id).await
                 {
                     tracing::warn!(%error, "session message offload failed");
                 }
@@ -292,7 +320,7 @@ impl Middleware for MemoryFlushMiddleware {
 #[allow(clippy::too_many_arguments)]
 async fn pre_compaction_memory(
     fs: &Arc<dyn Filesystem>,
-    model: &Arc<dyn Model>,
+    model: Option<&Arc<dyn Model>>,
     flush_prompt: &str,
     ctx: &RuntimeContext,
     messages: &[Msg],
@@ -304,26 +332,26 @@ async fn pre_compaction_memory(
     if messages.is_empty() || !compactor.needs_compaction(messages, config, None) {
         return;
     }
-    let manager = MemoryFlushManager::new_with_prompt(
-        Arc::clone(fs),
-        Arc::clone(model),
-        Some(flush_prompt.to_string()),
-    );
     if config.flush_before_compact {
-        let flush_input: Vec<Msg> = filter_summary_messages(messages)
-            .into_iter()
-            .filter(|message| !excluded_from_compaction_model_input(message))
-            .collect();
-        if !flush_input.is_empty() {
-            if let Err(error) = manager.flush_memories(ctx, &flush_input).await {
-                tracing::warn!(%error, "pre-compaction memory flush failed");
+        if let Some(model) = model {
+            let manager = MemoryFlushManager::new_with_prompt(
+                Arc::clone(fs),
+                Arc::clone(model),
+                Some(flush_prompt.to_string()),
+            );
+            let flush_input: Vec<Msg> = filter_summary_messages(messages)
+                .into_iter()
+                .filter(|message| !excluded_from_compaction_model_input(message))
+                .collect();
+            if !flush_input.is_empty() {
+                if let Err(error) = manager.flush_memories(ctx, &flush_input).await {
+                    tracing::warn!(%error, "pre-compaction memory flush failed");
+                }
             }
         }
     }
     if config.offload_before_compact {
-        if let Err(error) =
-            offload_messages(fs, &manager, ctx, messages, agent_id, session_id).await
-        {
+        if let Err(error) = offload_messages(fs, ctx, messages, agent_id, session_id).await {
             tracing::warn!(%error, "pre-compaction message offload failed");
         }
     }
@@ -333,13 +361,12 @@ async fn pre_compaction_memory(
 /// Mirrors `MemoryFlushManager#offloadMessages` / `offloadToSessionTree`.
 async fn offload_messages(
     fs: &Arc<dyn Filesystem>,
-    manager: &MemoryFlushManager,
     ctx: &RuntimeContext,
     messages: &[Msg],
     agent_id: &str,
     session_id: &str,
 ) -> agentscope_core::error::Result<()> {
-    let path = manager.resolve_offload_path(agent_id, session_id);
+    let path = crate::agent::memory::flush::offload_path(agent_id, session_id);
     let mut existing = String::new();
     if fs.exists(ctx, &path).await.unwrap_or(false) {
         existing = fs
@@ -404,6 +431,73 @@ mod tests {
         }
     }
 
+    struct NamedModel(&'static str);
+    impl Model for NamedModel {
+        fn stream(
+            &self,
+            _messages: Vec<Msg>,
+            _tools: Vec<agentscope_core::model::ToolSchema>,
+            _options: agentscope_core::model::GenerateOptions,
+        ) -> futures::stream::BoxStream<
+            '_,
+            agentscope_core::error::Result<agentscope_core::model::ChatResponse>,
+        > {
+            Box::pin(futures::stream::empty())
+        }
+        fn model_name(&self) -> &str {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_dedicated_flush_model_wins_over_the_per_call_model() {
+        let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(std::env::temp_dir()));
+        let dedicated: Arc<dyn Model> = Arc::new(NamedModel("dedicated"));
+        let per_call: Arc<dyn Model> = Arc::new(NamedModel("per-call"));
+        let mw = MemoryFlushMiddleware::new(fs, Arc::clone(&dedicated));
+        let mut ctx = RuntimeContext::new();
+        ctx.set_pinned_model(Arc::clone(&per_call));
+        assert_eq!(mw.effective_model(&ctx).unwrap().model_name(), "dedicated");
+    }
+
+    #[test]
+    fn without_a_dedicated_model_the_pinned_per_call_model_is_used() {
+        let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(std::env::temp_dir()));
+        let default: Arc<dyn Model> = Arc::new(NamedModel("build-time"));
+        let per_call: Arc<dyn Model> = Arc::new(NamedModel("per-call"));
+        let mw = MemoryFlushMiddleware::new_with_config(
+            fs,
+            None,
+            "prompt".to_string(),
+            FlushTrigger::always(),
+            IsolationScope::User,
+        )
+        .with_default_model(default);
+        let mut ctx = RuntimeContext::new();
+        ctx.set_pinned_model(Arc::clone(&per_call));
+        assert_eq!(mw.effective_model(&ctx).unwrap().model_name(), "per-call");
+        // Without a pinned model the build-time primary takes over.
+        assert_eq!(
+            mw.effective_model(&RuntimeContext::new())
+                .unwrap()
+                .model_name(),
+            "build-time"
+        );
+    }
+
+    #[test]
+    fn a_model_less_middleware_without_a_run_model_resolves_nothing() {
+        let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::sandboxed(std::env::temp_dir()));
+        let mw = MemoryFlushMiddleware::new_with_config(
+            fs,
+            None,
+            "prompt".to_string(),
+            FlushTrigger::always(),
+            IsolationScope::User,
+        );
+        assert!(mw.effective_model(&RuntimeContext::new()).is_none());
+    }
+
     #[test]
     fn flush_trigger_always_and_never() {
         let ctx = RuntimeContext::new();
@@ -432,10 +526,10 @@ mod tests {
         let manager = MemoryFlushManager::new(fs.clone(), model);
         let ctx = RuntimeContext::new();
         let msgs = vec![Msg::user("hello"), Msg::assistant("hi")];
-        offload_messages(&fs, &manager, &ctx, &msgs, "agent", "sess")
+        offload_messages(&fs, &ctx, &msgs, "agent", "sess")
             .await
             .unwrap();
-        offload_messages(&fs, &manager, &ctx, &msgs, "agent", "sess")
+        offload_messages(&fs, &ctx, &msgs, "agent", "sess")
             .await
             .unwrap();
         let path = manager.resolve_offload_path("agent", "sess");
@@ -452,7 +546,7 @@ mod tests {
         let model: Arc<dyn Model> = Arc::new(DummyModel);
         let mw = MemoryFlushMiddleware::new_with_config(
             fs,
-            model,
+            Some(model),
             "prompt".to_string(),
             FlushTrigger::throttled(chrono::Duration::seconds(600)),
             IsolationScope::Session,
@@ -480,7 +574,15 @@ mod tests {
             .build();
 
         pre_compaction_memory(
-            &fs, &model, "prompt", &ctx, &history, &compactor, &config, "agent", "sess",
+            &fs,
+            Some(&model),
+            "prompt",
+            &ctx,
+            &history,
+            &compactor,
+            &config,
+            "agent",
+            "sess",
         )
         .await;
 
@@ -566,7 +668,7 @@ mod tests {
         // Only excluded messages remain: the flush model must not be invoked at all.
         pre_compaction_memory(
             &fs,
-            &model,
+            Some(&model),
             "prompt",
             &ctx,
             &[excluded_message("private temporary material")],
@@ -584,7 +686,7 @@ mod tests {
         ];
         pre_compaction_memory(
             &fs,
-            &model,
+            Some(&model),
             "prompt",
             &ctx,
             &history,
@@ -621,7 +723,15 @@ mod tests {
         let config = CompactionConfig::builder().trigger_messages(50).build();
 
         pre_compaction_memory(
-            &fs, &model, "prompt", &ctx, &history, &compactor, &config, "agent", "sess",
+            &fs,
+            Some(&model),
+            "prompt",
+            &ctx,
+            &history,
+            &compactor,
+            &config,
+            "agent",
+            "sess",
         )
         .await;
 

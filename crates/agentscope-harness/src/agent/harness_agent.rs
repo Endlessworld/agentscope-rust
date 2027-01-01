@@ -2821,18 +2821,23 @@ impl HarnessAgentBuilder {
         let memory_model = memory_config.model.clone().or_else(|| self.model.clone());
         let memory_hooks = !self.disable_memory_hooks;
         if memory_hooks {
-            if let Some(memory_model) = memory_model.clone() {
+            if let Some(default_model) = memory_model.clone() {
+                // The flush middleware gets the dedicated config model only (may be `None`):
+                // without one it follows the per-call model pinned on the run context, falling
+                // back to the build-time primary (mirrors Java
+                // `HarnessAgent#build`: `new MemoryFlushMiddleware(ws, memoryConfig.model(), ...)`).
                 let flush_prompt = memory_config
                     .flush_prompt
                     .clone()
                     .unwrap_or_else(|| MemoryFlushManager::default_flush_prompt());
                 let mut flush_middleware = MemoryFlushMiddleware::new_with_config(
                     Arc::clone(&filesystem),
-                    Arc::clone(&memory_model),
+                    memory_config.model.clone(),
                     flush_prompt,
                     memory_config.flush_trigger.clone(),
                     IsolationScope::User,
-                );
+                )
+                .with_default_model(default_model);
                 if let Some((compactor, config)) = &compaction_pieces {
                     flush_middleware =
                         flush_middleware.with_pre_compaction(Arc::clone(compactor), config.clone());
@@ -3585,6 +3590,11 @@ impl HarnessAgentBuilder {
                 .model(Arc::clone(model))
                 .toolkit(toolkit.clone())
                 .middleware_chain(middleware.clone());
+            if let Some(resolver) = &self.model_resolver {
+                // Per-call model selection (`RuntimeContext.model_id`, Java `getModel(ctx)`).
+                let resolver = Arc::clone(resolver);
+                agent_builder = agent_builder.model_resolver(move |id: &str| resolver(id));
+            }
             if let Some(state) = &initial_state {
                 agent_builder = agent_builder.state(state.clone());
             }
@@ -3892,6 +3902,36 @@ mod tests {
         fn model_name(&self) -> &str {
             self.0
         }
+    }
+
+    #[tokio::test]
+    async fn a_per_call_model_id_reaches_the_embedded_agent() {
+        // Java `getModel(ctx)`: a run that stamps `RuntimeContext.modelId` is served by the
+        // resolved model, and the harness forwards its resolver to the embedded ReActAgent.
+        let root = temp_root("per_call_model");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let specialist: Arc<dyn Model> = Arc::new(NamedModel("specialist"));
+        let agent = HarnessAgent::builder()
+            .cwd(root.clone())
+            .workspace(workspace)
+            .model(Arc::new(NamedModel("default")))
+            .model_resolver(move |id| (id == "specialist").then(|| Arc::clone(&specialist)))
+            .build();
+        let react = agent.agent().expect("an embedded agent");
+        let ctx = agentscope_core::agent::RuntimeContext::new().with_model_id("specialist");
+        assert_eq!(
+            react.effective_model(&ctx).unwrap().model_name(),
+            "specialist"
+        );
+        assert_eq!(
+            react
+                .effective_model(&agentscope_core::agent::RuntimeContext::new())
+                .unwrap()
+                .model_name(),
+            "default"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

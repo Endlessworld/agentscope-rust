@@ -301,14 +301,8 @@ impl MemoryFlushManager {
     }
 
     /// Resolves the workspace-relative path where a session's full history is offloaded.
-    ///
-    /// `agent_id` stays verbatim: the filesystem routes are registered under it. The session id
-    /// becomes one encoded segment so an id containing `:` or `/` is still writable (#2937).
     pub fn resolve_offload_path(&self, agent_id: &str, session_id: &str) -> String {
-        format!(
-            "agents/{agent_id}/sessions/{}.jsonl",
-            crate::agent::workspace::manager::encode_path_segment(session_id)
-        )
+        offload_path(agent_id, session_id)
     }
 
     /// Runs the memory-extraction auxiliary call and reports its text plus the signals that
@@ -328,6 +322,17 @@ impl MemoryFlushManager {
             Err(_) => ConsolidationOutput::default(),
         }
     }
+}
+
+/// The workspace-relative path where a session's full history is offloaded.
+///
+/// `agent_id` stays verbatim: the filesystem routes are registered under it. The session id
+/// becomes one encoded segment so an id containing `:` or `/` is still writable (#2937).
+pub(crate) fn offload_path(agent_id: &str, session_id: &str) -> String {
+    format!(
+        "agents/{agent_id}/sessions/{}.jsonl",
+        crate::agent::workspace::manager::encode_path_segment(session_id)
+    )
 }
 
 // ---------------------------------------------------------------------------
