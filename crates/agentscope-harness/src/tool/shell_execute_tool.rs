@@ -5,7 +5,8 @@ use std::sync::Arc;
 use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::Result;
 use agentscope_core::message::{
-    JsonMap, ToolExecutionDetails, ToolExecutionOutcome, ToolResultBlock,
+    JsonMap, ToolErrorKind, ToolErrorMetadata, ToolExecutionDetails, ToolExecutionOutcome,
+    ToolResultBlock, ToolResultState,
 };
 use agentscope_core::tool::{
     is_dangerous_command, Tool, ToolExecutionContext, Toolkit, TOOL_CALL_ID_CONTEXT_KEY,
@@ -86,12 +87,20 @@ fn runtime_context(runtime: &JsonMap) -> RuntimeContext {
 ///
 /// Kept separate from [`Tool::call`] so the output shaping (exit-code header,
 /// compaction, truncation notice, metadata counters) is testable without a sandbox.
+///
+/// `exit_code` is `None` when the execution path could not confirm the process outcome
+/// (Java `ExecuteResponse.exitCode` `null`): the header says `Exit code: null`, the execution
+/// details carry `outcome = UNKNOWN` with no exit code, and the result is an `internal_error`.
+/// Mirrors Java `ShellExecuteTool#execute`: a confirmed timeout is a `timeout` error, a
+/// non-zero exit a `command_failed` error whose scope is the best-effort executable name, and a
+/// successful run carries no error metadata at all.
 pub(crate) fn format_execute_output(
-    exit_code: i32,
+    exit_code: Option<i32>,
     output: &str,
     truncated: bool,
     timed_out: bool,
     cancelled: bool,
+    command: &str,
     compact: &CompactConfig,
 ) -> ToolResultBlock {
     // A command can print a binary file (`cat logo.png`, `head -c 200 /dev/zero`), and
@@ -104,7 +113,9 @@ pub(crate) fn format_execute_output(
     let mut text = if cancelled {
         "Command cancelled by the client.\n".to_string()
     } else {
-        format!("Exit code: {exit_code}\n")
+        // Java appends the nullable `Integer` exit code, so an unknown outcome renders `null`.
+        let rendered = exit_code.map_or_else(|| "null".to_string(), |code| code.to_string());
+        format!("Exit code: {rendered}\n")
     };
     if timed_out {
         text.push_str("Timed out: true\n");
@@ -128,22 +139,269 @@ pub(crate) fn format_execute_output(
         // A timeout already implies the output is incomplete; the timeout line says why.
         text.push_str("\n(output was truncated)");
     }
+    // Mirrors Java `ExecuteResponse.isSuccess`: a confirmed timeout is never success, even when
+    // the runtime reported exit code 0 alongside the flag.
+    let is_success = !timed_out && exit_code == Some(0);
     // Producer-supplied execution facts (mirrors Java `ShellExecuteTool`): a successful
     // process is not a verified task, and an exit code is the only process-level evidence.
-    let outcome = if exit_code == 0 {
-        ToolExecutionOutcome::Succeeded
-    } else {
-        ToolExecutionOutcome::Failed
+    // An absent exit code means unknown, never zero.
+    let outcome = match exit_code {
+        None => ToolExecutionOutcome::Unknown,
+        Some(_) if is_success => ToolExecutionOutcome::Succeeded,
+        Some(_) => ToolExecutionOutcome::Failed,
     };
-    let mut block = ToolResultBlock::text(text).with_execution_details(
-        ToolExecutionDetails::new("shell", outcome)
-            .with_exit_code(exit_code)
-            .with_output_truncated(truncated),
-    );
+    let mut details = ToolExecutionDetails::new("shell", outcome).with_output_truncated(truncated);
+    if let Some(code) = exit_code {
+        details = details.with_exit_code(code);
+    }
+    let mut block = ToolResultBlock::text(text)
+        .with_execution_details(details)
+        .with_state(if is_success {
+            ToolResultState::Success
+        } else {
+            ToolResultState::Error
+        });
     // Merge, not replace: the compaction counters and the execution details share the
     // attribute map.
     block.metadata.extend(metadata);
+    if !is_success {
+        let kind = if timed_out {
+            ToolErrorKind::Timeout
+        } else if exit_code.is_none() {
+            ToolErrorKind::InternalError
+        } else {
+            ToolErrorKind::CommandFailed
+        };
+        let scope = executable_scope(command);
+        block.metadata.extend(ToolErrorMetadata::of(
+            kind,
+            scope.as_deref(),
+            Some(kind == ToolErrorKind::Timeout),
+        ));
+    }
     block
+}
+
+/// Best-effort failure classification, not a shell parser or a security boundary.
+///
+/// Mirrors Java `ShellExecuteTool.executableScope`: recognizes simple cd/assignment/launcher
+/// prefixes so a failed command's error scope names the executable without leaking its
+/// arguments; ambiguous shell syntax has no scope.
+pub(crate) fn executable_scope(command: &str) -> Option<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let tokens = shell_tokens(&chars)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut index = 0usize;
+    while index < tokens.len() {
+        while index < tokens.len() && tokens[index].assignment {
+            index += 1;
+        }
+        if index == tokens.len() || tokens[index].separator {
+            return None;
+        }
+        if tokens[index].text != "cd" {
+            break;
+        }
+        let mut separator = index + 1;
+        while separator < tokens.len() && !tokens[separator].separator {
+            separator += 1;
+        }
+        if separator == tokens.len() {
+            return Some("cd".to_string());
+        }
+        let mut directory = index + 1;
+        if directory < separator
+            && ["/d", "--", "-P", "-L"].contains(&tokens[directory].text.as_str())
+        {
+            directory += 1;
+        }
+        if directory + 1 != separator {
+            return None;
+        }
+        let text = &tokens[directory].text;
+        if text.trim().is_empty() || (text.starts_with('-') && text != "-") {
+            return None;
+        }
+        index = separator + 1;
+    }
+    // Other command chains/pipelines cannot be attributed to a single executable.
+    if tokens[index..].iter().any(|token| token.separator) {
+        return None;
+    }
+    while index < tokens.len() {
+        let executable = executable_basename(&tokens[index].text)?;
+        if !["env", "command", "exec"].contains(&executable.as_str()) {
+            return Some(executable);
+        }
+        index = skip_launcher(&tokens, index + 1, &executable)?;
+    }
+    None
+}
+
+/// Advances past the options of a launcher (`env`/`command`/`exec`); `None` when an option
+/// argument may hold data that must not be exposed as scope, or the launcher has no target.
+fn skip_launcher(tokens: &[ShellToken], mut index: usize, launcher: &str) -> Option<usize> {
+    let mut options = true;
+    while index < tokens.len() {
+        let text = tokens[index].text.as_str();
+        if launcher == "env" && is_assignment(text) {
+            // env options precede assignments; after an assignment, a leading '-' is
+            // the executable, not an option whose argument may be exposed as scope.
+            options = false;
+            index += 1;
+        } else if options && text == "--" {
+            options = false;
+            index += 1;
+        } else if options
+            && ((launcher == "env" && ["-i", "--ignore-environment"].contains(&text))
+                || (launcher == "command" && text == "-p")
+                || (launcher == "exec" && ["-c", "-l"].contains(&text)))
+        {
+            index += 1;
+        } else if options
+            && ((launcher == "env" && ["-u", "--unset"].contains(&text))
+                || (launcher == "exec" && text == "-a"))
+        {
+            if index + 1 >= tokens.len() || tokens[index + 1].text.is_empty() {
+                return None;
+            }
+            index += 2;
+        } else if options
+            && launcher == "env"
+            && ((text.starts_with("-u") && text.len() > 2)
+                || (text.starts_with("--unset=") && text.len() > 8))
+        {
+            index += 1;
+        } else {
+            return if text.starts_with('-') {
+                None
+            } else {
+                Some(index)
+            };
+        }
+    }
+    Some(index)
+}
+
+/// Reduces a token to its executable basename, rejecting shell words that are not executable
+/// names (keywords, expansions, assignments-like text).
+fn executable_basename(token: &str) -> Option<String> {
+    const REJECTED_WORDS: [&str; 16] = [
+        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+        "function", "select", "time", "!",
+    ];
+    if token.trim().is_empty()
+        || token.starts_with('-')
+        || token.chars().any(|c| "=$`*?[]{}%!".contains(c))
+        || REJECTED_WORDS.contains(&token)
+    {
+        return None;
+    }
+    let chars: Vec<char> = token.chars().collect();
+    let slash = chars
+        .iter()
+        .rposition(|c| *c == '/' || *c == '\\')
+        .map_or(0, |position| position + 1);
+    let base: String = chars[slash..].iter().collect();
+    if base.trim().is_empty() {
+        None
+    } else {
+        Some(base)
+    }
+}
+
+fn is_assignment(token: &str) -> bool {
+    let Some(equals) = token.find('=') else {
+        return false;
+    };
+    if equals == 0 {
+        return false;
+    }
+    let name = &token[..equals];
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+struct ShellToken {
+    text: String,
+    separator: bool,
+    assignment: bool,
+}
+
+/// Best-effort shell tokenizer kept deliberately conservative: any syntax that could hide the
+/// real executable (redirection, subshell, expansion, multi-line input, unpaired quotes) yields
+/// `None`, so no argument is ever exposed as the error scope.
+fn shell_tokens(command: &[char]) -> Option<Vec<ShellToken>> {
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < command.len() {
+        let c = command[index];
+        if c == '\n' || c == '\r' {
+            return None;
+        }
+        if c.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if c == ';' || (c == '&' && command.get(index + 1) == Some(&'&')) {
+            let separator = if c == ';' { ';' } else { '&' };
+            tokens.push(ShellToken {
+                text: if separator == ';' {
+                    ";".to_string()
+                } else {
+                    "&&".to_string()
+                },
+                separator: true,
+                assignment: false,
+            });
+            index += if separator == ';' { 1 } else { 2 };
+            continue;
+        }
+        let start = index;
+        let mut quote: Option<char> = None;
+        let mut text = String::new();
+        while index < command.len() {
+            let c = command[index];
+            if quote.is_none() && (c.is_whitespace() || c == ';' || c == '&') {
+                break;
+            }
+            if (c == '\'' || c == '"') && (quote.is_none() || quote == Some(c)) {
+                quote = if quote.is_none() { Some(c) } else { None };
+                index += 1;
+                continue;
+            }
+            if c == '\\' && quote != Some('\'') && index + 1 < command.len() {
+                let next = command[index + 1];
+                if (quote.is_none() && (next == '\'' || next == '"' || next.is_whitespace()))
+                    || (quote == Some('"') && next == '"')
+                {
+                    text.push(next);
+                    index += 2;
+                    continue;
+                }
+            }
+            if (quote.is_none() && "|&<>(){}#".contains(c))
+                || (quote != Some('\'') && (c == '$' || c == '`'))
+            {
+                return None;
+            }
+            text.push(c);
+            index += 1;
+        }
+        if quote.is_some() || index == start {
+            return None;
+        }
+        let raw: String = command[start..index].iter().collect();
+        tokens.push(ShellToken {
+            text,
+            separator: false,
+            assignment: is_assignment(&raw),
+        });
+    }
+    Some(tokens)
 }
 
 /// Replaces NUL bytes with `U+FFFD`.
@@ -296,7 +554,7 @@ impl Tool for ShellExecuteTool {
         let effective_command = if let Some(wd) = wd {
             let wd = wd.trim();
             if wd.is_empty() {
-                command
+                command.clone()
             } else if wd.starts_with('/') || wd.starts_with('~') || wd.contains("..") {
                 return Ok(ToolResultBlock::error(
                     "working_directory must be a relative path within the workspace (absolute paths, '~', and '..' are not allowed).",
@@ -305,7 +563,7 @@ impl Tool for ShellExecuteTool {
                 command_with_working_directory(wd, &command)
             }
         } else {
-            command
+            command.clone()
         };
 
         let started = std::time::Instant::now();
@@ -328,6 +586,7 @@ impl Tool for ShellExecuteTool {
             result.truncated,
             result.timed_out(),
             result.cancelled(),
+            &command,
             &self.compact,
         );
         if result.cancelled() {
@@ -386,11 +645,12 @@ mod tests {
         // `String::from_utf8_lossy` keeps; the durable session record cannot store `U+0000`, so
         // the tool result must not carry it.
         let block = format_execute_output(
-            0,
+            Some(0),
             "before\u{0}after\n",
             false,
             false,
             false,
+            "cat logo.png",
             &CompactConfig::default(),
         );
         let text = block
@@ -408,11 +668,12 @@ mod tests {
     #[test]
     fn execute_output_is_compacted_and_counted() {
         let block = format_execute_output(
-            0,
+            Some(0),
             &grep_like_output(),
             false,
             false,
             false,
+            "rg hit src",
             &CompactConfig::default(),
         );
         let text = block
@@ -438,7 +699,15 @@ mod tests {
     #[test]
     fn execute_output_compaction_can_be_switched_off() {
         let raw = grep_like_output();
-        let block = format_execute_output(0, &raw, false, false, false, &CompactConfig::disabled());
+        let block = format_execute_output(
+            Some(0),
+            &raw,
+            false,
+            false,
+            false,
+            "rg hit src",
+            &CompactConfig::disabled(),
+        );
         let text = block
             .output
             .iter()
@@ -467,7 +736,15 @@ mod tests {
             format!("  {path}:111:        \"count\" => {{"),
         ]
         .join("\n");
-        let block = format_execute_output(0, &raw, false, false, false, &CompactConfig::default());
+        let block = format_execute_output(
+            Some(0),
+            &raw,
+            false,
+            false,
+            false,
+            "Select-String pattern",
+            &CompactConfig::default(),
+        );
         let text = block
             .output
             .iter()
@@ -491,11 +768,12 @@ mod tests {
     #[test]
     fn plain_command_output_is_untouched() {
         let block = format_execute_output(
-            0,
+            Some(0),
             "hello\nworld",
             false,
             false,
             false,
+            "echo hello",
             &CompactConfig::default(),
         );
         let text = block
@@ -518,8 +796,15 @@ mod tests {
     fn a_successful_run_carries_shell_execution_details() {
         use agentscope_core::message::{ToolExecutionDetails, ToolExecutionOutcome};
 
-        let block =
-            format_execute_output(0, "hello", false, false, false, &CompactConfig::disabled());
+        let block = format_execute_output(
+            Some(0),
+            "hello",
+            false,
+            false,
+            false,
+            "echo hello",
+            &CompactConfig::disabled(),
+        );
         let details = block.execution_details().expect("shell execution details");
         assert_eq!(details.kind, "shell");
         assert_eq!(details.outcome, ToolExecutionOutcome::Succeeded);
@@ -539,8 +824,15 @@ mod tests {
     fn a_nonzero_exit_code_is_a_failed_execution() {
         use agentscope_core::message::ToolExecutionOutcome;
 
-        let block =
-            format_execute_output(2, "boom", true, false, false, &CompactConfig::disabled());
+        let block = format_execute_output(
+            Some(2),
+            "boom",
+            true,
+            false,
+            false,
+            "test",
+            &CompactConfig::disabled(),
+        );
         let details = block.execution_details().expect("shell execution details");
         assert_eq!(details.kind, "shell");
         assert_eq!(details.outcome, ToolExecutionOutcome::Failed);
@@ -551,11 +843,12 @@ mod tests {
     #[test]
     fn truncation_notice_lands_after_the_compacted_body() {
         let block = format_execute_output(
-            1,
+            Some(1),
             &grep_like_output(),
             true,
             false,
             false,
+            "rg hit src",
             &CompactConfig::default(),
         );
         let text = block
@@ -575,11 +868,12 @@ mod tests {
         use agentscope_core::message::ToolExecutionOutcome;
 
         let block = format_execute_output(
-            124,
+            Some(124),
             "Command timed out after 1 seconds.",
             true,
             true,
             false,
+            "sleep 60",
             &CompactConfig::disabled(),
         );
         let text = block
@@ -604,6 +898,285 @@ mod tests {
         let details = block.execution_details().expect("shell execution details");
         assert_eq!(details.outcome, ToolExecutionOutcome::Failed);
         assert_eq!(details.exit_code, Some(124));
+        // Java `exposesConfirmedTimeoutToTheModel`: the failure is classified as a timeout
+        // whose scope is the executable, retriable, and the result state is an explicit error.
+        use agentscope_core::message::{ToolErrorKind, ToolErrorMetadata, ToolResultState};
+        assert_eq!(block.final_state(), ToolResultState::Error);
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_KIND),
+            Some(&serde_json::json!(ToolErrorKind::Timeout.as_str()))
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_SCOPE),
+            Some(&serde_json::json!("sleep"))
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::RETRIABLE),
+            Some(&serde_json::json!(true))
+        );
+    }
+
+    #[test]
+    fn a_missing_exit_code_is_not_success_and_reports_an_unknown_outcome() {
+        use agentscope_core::message::{
+            ToolErrorKind, ToolErrorMetadata, ToolExecutionOutcome, ToolResultState,
+        };
+
+        let block = format_execute_output(
+            None,
+            "unknown",
+            false,
+            false,
+            false,
+            "test",
+            &CompactConfig::disabled(),
+        );
+        let text = block
+            .output
+            .iter()
+            .filter_map(|b| match b {
+                agentscope_core::message::ContentBlock::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect::<String>();
+        // Java `missingExitCodeIsNotSuccess`: the nullable exit code renders as `null`.
+        assert_eq!(text, "Exit code: null\n\nunknown");
+        assert_eq!(block.final_state(), ToolResultState::Error);
+        let details = block.execution_details().expect("shell execution details");
+        assert_eq!(details.kind, "shell");
+        assert_eq!(details.outcome, ToolExecutionOutcome::Unknown);
+        assert_eq!(details.exit_code, None);
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_KIND),
+            Some(&serde_json::json!(ToolErrorKind::InternalError.as_str()))
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_SCOPE),
+            Some(&serde_json::json!("test"))
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::RETRIABLE),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn a_nonzero_exit_classifies_the_failure_as_command_failed() {
+        use agentscope_core::message::{
+            ToolErrorKind, ToolErrorMetadata, ToolExecutionOutcome, ToolResultState,
+        };
+
+        let block = format_execute_output(
+            Some(2),
+            "failed",
+            true,
+            false,
+            false,
+            "test",
+            &CompactConfig::disabled(),
+        );
+        // Java `preservesFailureAndTruncationAsFacts`.
+        assert_eq!(block.final_state(), ToolResultState::Error);
+        let details = block.execution_details().expect("shell execution details");
+        assert_eq!(details.outcome, ToolExecutionOutcome::Failed);
+        assert_eq!(details.exit_code, Some(2));
+        assert!(details.output_truncated);
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_KIND),
+            Some(&serde_json::json!(ToolErrorKind::CommandFailed.as_str()))
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_SCOPE),
+            Some(&serde_json::json!("test"))
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::RETRIABLE),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn a_timed_out_run_is_not_success_even_when_the_runtime_reported_exit_zero() {
+        use agentscope_core::message::{ToolErrorKind, ToolErrorMetadata, ToolResultState};
+
+        // Java `executeResponseThreeAndFourArgumentConstructorsRemainCompatible`.
+        let block = format_execute_output(
+            Some(0),
+            "partial",
+            false,
+            true,
+            false,
+            "python script.py",
+            &CompactConfig::disabled(),
+        );
+        let text = block
+            .output
+            .iter()
+            .filter_map(|b| match b {
+                agentscope_core::message::ContentBlock::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            text.starts_with("Exit code: 0\nTimed out: true\n"),
+            "{text}"
+        );
+        assert_eq!(block.final_state(), ToolResultState::Error);
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_KIND),
+            Some(&serde_json::json!(ToolErrorKind::Timeout.as_str()))
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_SCOPE),
+            Some(&serde_json::json!("python"))
+        );
+    }
+
+    #[test]
+    fn exit_zero_with_traceback_output_is_an_explicit_success() {
+        use agentscope_core::message::{ToolErrorMetadata, ToolExecutionOutcome, ToolResultState};
+
+        // Java `exitZeroWithTracebackIsStillSuccess`.
+        let block = format_execute_output(
+            Some(0),
+            "Traceback (most recent call last):\nValueError: demonstration",
+            false,
+            false,
+            false,
+            "python example.py",
+            &CompactConfig::disabled(),
+        );
+        assert_eq!(block.final_state(), ToolResultState::Success);
+        let details = block.execution_details().expect("shell execution details");
+        assert_eq!(details.outcome, ToolExecutionOutcome::Succeeded);
+        assert_eq!(details.exit_code, Some(0));
+        assert!(block.metadata.get(ToolErrorMetadata::ERROR_KIND).is_none());
+        assert!(block.metadata.get(ToolErrorMetadata::RETRIABLE).is_none());
+    }
+
+    #[test]
+    fn failure_scope_recognizes_simple_prefixes_without_including_arguments() {
+        use agentscope_core::message::{ToolErrorKind, ToolErrorMetadata};
+
+        // Java `ShellExecuteToolTest.executableScopes` parameter table.
+        let cases: [(&str, &str); 21] = [
+            ("git status --token secret", "git"),
+            ("/usr/bin/git status", "git"),
+            (
+                "\"/opt/tools with spaces/my executable\" --token secret",
+                "my executable",
+            ),
+            ("'C:\\Program Files\\Git\\bin\\git.exe' status", "git.exe"),
+            (
+                "\"C:\\Program Files\\Python\\python.exe\" script.py",
+                "python.exe",
+            ),
+            ("/opt/my\\ tools/git status", "git"),
+            ("cd 'project dir' && git diff", "git"),
+            ("cd project; python -m pytest", "python"),
+            ("cd /d \"C:\\work dir\" && git status", "git"),
+            ("cd -- project && cd nested; command -p git diff", "git"),
+            ("cd 'a; b && c' && git status", "git"),
+            ("cd 'a'\\''b' && git status", "git"),
+            ("VAR=x MODE='secret value' /usr/bin/python -V", "python"),
+            ("env KEY=value python script.py", "python"),
+            ("env -u HOME -i -- TOKEN='top secret' git status", "git"),
+            (
+                "/usr/bin/env --unset=HOME -uPATH VAR=x command -- git status",
+                "git",
+            ),
+            ("command -p -- /bin/git diff", "git"),
+            ("exec -- /bin/python -V", "python"),
+            ("exec -a 'do not leak me' -c /bin/python -V", "python"),
+            ("env -i command -p exec -- /usr/bin/git status", "git"),
+            ("cd", "cd"),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(
+                super::executable_scope(command).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+            let block = format_execute_output(
+                Some(1),
+                "failed",
+                false,
+                false,
+                false,
+                command,
+                &CompactConfig::disabled(),
+            );
+            assert_eq!(
+                block.metadata.get(ToolErrorMetadata::ERROR_KIND),
+                Some(&serde_json::json!(ToolErrorKind::CommandFailed.as_str())),
+                "{command}"
+            );
+            assert_eq!(
+                block.metadata.get(ToolErrorMetadata::ERROR_SCOPE),
+                Some(&serde_json::json!(expected)),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_options_after_assignments_do_not_expose_arguments_in_failure_metadata() {
+        use agentscope_core::message::ToolErrorMetadata;
+
+        assert_eq!(super::executable_scope("env X=1 -u HOME secret"), None);
+        let block = format_execute_output(
+            Some(127),
+            "failed",
+            false,
+            false,
+            false,
+            "env X=1 -u HOME secret",
+            &CompactConfig::disabled(),
+        );
+        assert_eq!(
+            block.metadata.get(ToolErrorMetadata::ERROR_KIND),
+            Some(&serde_json::json!("command_failed"))
+        );
+        assert!(block.metadata.get(ToolErrorMetadata::ERROR_SCOPE).is_none());
+        assert!(!block
+            .metadata
+            .values()
+            .any(|value| value.as_str() == Some("secret")));
+    }
+
+    #[test]
+    fn failure_scope_is_none_for_ambiguous_or_unsupported_syntax() {
+        // Java `ShellExecuteToolTest.ambiguousCommands` parameter table.
+        let commands: [&str; 25] = [
+            "",
+            "  ",
+            "VAR=secret",
+            "\"VAR=secret\" git",
+            "env VAR=secret",
+            "env X=1 -u HOME secret",
+            "env -u",
+            "env -u HOME",
+            "env --unknown secret git",
+            "env -S 'git status'",
+            "command -v git",
+            "exec -a",
+            "cd dir &&",
+            "cd one two && git",
+            "cd -X && git",
+            "cd dir || git",
+            "git status && python script.py",
+            "git status | tee output.txt",
+            "if true; then git; fi",
+            "$(executable) --token secret",
+            "$EXECUTABLE --token secret",
+            "%EXECUTABLE% --token secret",
+            "'unterminated executable",
+            "git status\npython script.py",
+            "git status; python script.py",
+        ];
+        for command in commands {
+            assert_eq!(super::executable_scope(command), None, "{command}");
+        }
     }
 
     async fn call_execute(

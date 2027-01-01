@@ -392,6 +392,13 @@ const MAX_DIAGNOSTIC_CHARS: usize = 1024;
 /// Characters kept from each end of an oversized diagnostic output.
 const PREVIEW_HALF: usize = MAX_DIAGNOSTIC_CHARS / 2;
 
+/// Renders the nullable exit code as Java `ShellExecuteTool` does (`Integer` prints `null`).
+fn rendered_exit_code(response: &ExecuteResponse) -> String {
+    response
+        .exit_code
+        .map_or_else(|| "null".to_string(), |code| code.to_string())
+}
+
 /// Builds the failure message for a sandbox file command response.
 ///
 /// Mirrors the Java `BaseSandboxFilesystem.executeFailureMessage`: a truncated response is
@@ -402,14 +409,14 @@ fn execute_failure_message(response: &ExecuteResponse, operation: &str, target: 
     let mut prefix = format!("Error {operation} '{target}': ");
     if response.truncated {
         prefix.push_str("sandbox output was truncated");
-        if response.exit_code == 0 {
+        if response.exit_code == Some(0) {
             return prefix;
         }
         prefix.push_str("; ");
     }
     let detail = response.output.trim();
     if detail.is_empty() {
-        return format!("{prefix}exit code {}", response.exit_code);
+        return format!("{prefix}exit code {}", rendered_exit_code(response));
     }
     let chars: Vec<char> = detail.chars().collect();
     if chars.len() > MAX_DIAGNOSTIC_CHARS {
@@ -417,10 +424,13 @@ fn execute_failure_message(response: &ExecuteResponse, operation: &str, target: 
         let tail: String = chars[chars.len() - PREVIEW_HALF..].iter().collect();
         return format!(
             "{prefix}exit code {}: {head}\n...\n{tail}",
-            response.exit_code
+            rendered_exit_code(response)
         );
     }
-    format!("{prefix}exit code {}: {detail}", response.exit_code)
+    format!(
+        "{prefix}exit code {}: {detail}",
+        rendered_exit_code(response)
+    )
 }
 
 /// Adapter projecting a live harness [`Sandbox`] onto the harness [`SandboxFilesystem`] trait.
@@ -532,19 +542,64 @@ impl SandboxFilesystemAdapter {
         }
     }
 
+    /// Maps an `exec` error carrying a sandbox runtime code to the execution response the
+    /// harness reads, mirroring the Java `SandboxBackedFilesystem.execute` catches:
+    ///
+    /// * `EXEC_STATUS_UNKNOWN` → `(message, null, false)` — the outcome is unknown, never a
+    ///   failure with a fabricated exit code.
+    /// * `EXEC_TIMEOUT` → the message with the `timeout(1)` exit code and the timeout flag.
+    ///
+    /// Any other error stays an error: it is not a process result.
+    fn exec_error_response(message: &str) -> Option<ExecuteResponse> {
+        let runtime_role_prefix = "sandbox runtime error [";
+        let rest = message.strip_prefix(runtime_role_prefix)?;
+        let end = rest.find(']')?;
+        let code = &rest[..end];
+        if code == SandboxErrorCode::ExecStatusUnknown.as_str() {
+            return Some(ExecuteResponse {
+                output: message.to_string(),
+                exit_code: None,
+                truncated: false,
+                timed_out: false,
+                cancelled: false,
+            });
+        }
+        if code == SandboxErrorCode::ExecTimeout.as_str() {
+            return Some(ExecuteResponse {
+                output: message.to_string(),
+                exit_code: Some(ExecuteResponse::TIMEOUT_EXIT_CODE),
+                truncated: false,
+                timed_out: true,
+                cancelled: false,
+            });
+        }
+        None
+    }
+
     async fn run(&self, command: &str, timeout_seconds: u64) -> Result<ExecuteResponse> {
-        let result = self
+        let result = match self
             .sandbox
             .exec(None, command, Some(timeout_seconds))
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return match Self::exec_error_response(&error.to_string()) {
+                    Some(response) => Ok(response),
+                    None => Err(error),
+                };
+            }
+        };
         Ok(ExecuteResponse {
             output: result.combined_output(),
-            exit_code: result.exit_code,
+            exit_code: Some(result.exit_code),
             truncated: result.truncated,
             // The runtime reports a confirmed timeout with the `timeout(1)` convention (124, see
             // `kubernetes::TIMEOUT_EXIT_CODE`); an `ExecResult` carries no separate flag. Backends
-            // that report a timeout as `None`/`-1` are upgraded separately.
-            timed_out: result.exit_code == 124,
+            // that report a timeout as an `Error` carrying `EXEC_TIMEOUT` are mapped by
+            // `exec_error_response`; a plain exit 124 on this path is still read as the same
+            // convention (documented difference: `ExecResult` has no `timed_out` bit).
+            timed_out: result.exit_code == ExecuteResponse::TIMEOUT_EXIT_CODE,
             // A client cancel surfaces as an error from `exec`, never as an `ExecResult`, so a
             // returned result is never a cancellation.
             cancelled: false,
@@ -559,7 +614,7 @@ impl SandboxFilesystemAdapter {
         timeout_seconds: u64,
     ) -> Result<String> {
         let response = self.run(command, timeout_seconds).await?;
-        if response.exit_code != 0 || response.truncated {
+        if response.exit_code != Some(0) || response.truncated {
             return Err(Error::Tool(execute_failure_message(
                 &response, context, target,
             )));
@@ -1016,8 +1071,9 @@ impl Filesystem for SandboxFilesystemAdapter {
         );
         let response = self.run(&command, 60).await?;
         // grep exits 1 on "no matches" — not an error for the caller; a truncated capture is
-        // incomplete even when it exited cleanly, so it is still a failure.
-        if response.exit_code > 1 || response.truncated {
+        // incomplete even when it exited cleanly, so it is still a failure. An unknown exit
+        // code is not a trustworthy "no matches" answer.
+        if !matches!(response.exit_code, Some(0) | Some(1)) || response.truncated {
             return Err(Error::Tool(execute_failure_message(
                 &response,
                 "grep",
@@ -1036,7 +1092,7 @@ impl Filesystem for SandboxFilesystemAdapter {
         let target = self.resolve_path(path);
         let command = build_glob_command(&target, pattern);
         let response = self.run(&command, 60).await?;
-        if response.exit_code > 1 || response.truncated {
+        if !matches!(response.exit_code, Some(0) | Some(1)) || response.truncated {
             return Err(Error::Tool(execute_failure_message(
                 &response, "glob", path,
             )));
@@ -1083,7 +1139,7 @@ impl Filesystem for SandboxFilesystemAdapter {
         let response = self
             .run(&format!("test -e {}", shell_quote(&absolute)), 30)
             .await?;
-        Ok(response.exit_code == 0)
+        Ok(response.exit_code == Some(0))
     }
 }
 
@@ -1955,6 +2011,8 @@ mod tests {
         exit_code: i32,
         /// Whether every `exec` result reports truncated output.
         truncated: bool,
+        /// When set, every `exec` fails with this runtime error code and message.
+        error: std::sync::Mutex<Option<(SandboxErrorCode, String)>>,
     }
 
     impl Debug for FakeSandbox {
@@ -1984,6 +2042,9 @@ mod tests {
             _timeout: Option<u64>,
         ) -> Result<ExecResult> {
             self.commands.lock().unwrap().push(command.to_string());
+            if let Some((code, message)) = self.error.lock().unwrap().clone() {
+                return Err(SandboxExtensionError::Runtime(code, message).into());
+            }
             Ok(ExecResult {
                 stdout: self.stdout.clone(),
                 stderr: String::new(),
@@ -2005,7 +2066,7 @@ mod tests {
         let fs = SandboxFilesystemAdapter::new(sandbox.clone(), "/workspace", ".");
         let ctx = RuntimeContext::new();
         let response = fs.execute(&ctx, "echo hi", 5).await.unwrap();
-        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.exit_code, Some(0));
         let seen = sandbox.commands.lock().unwrap().clone();
         assert_eq!(seen, vec!["cd /workspace && (\necho hi\n)".to_string()]);
     }
@@ -2023,6 +2084,115 @@ mod tests {
         // The trailing `)` must sit on its own line, never glued to `EOF`.
         assert!(wrapped.ends_with("\n)"), "wrapped: {wrapped:?}");
         assert!(!wrapped.contains("EOF)"), "wrapped: {wrapped:?}");
+    }
+
+    #[tokio::test]
+    async fn adapter_execute_maps_an_unknown_outcome_to_a_null_exit_code() {
+        use crate::error::SandboxErrorCode;
+
+        // Mirrors Java `SandboxBackedFilesystem.execute` catching `ExecStatusUnknownException`:
+        // `ExecuteResponse(message, null, false)` — an unknown outcome, not a failure.
+        let sandbox = Arc::new(FakeSandbox {
+            error: std::sync::Mutex::new(Some((
+                SandboxErrorCode::ExecStatusUnknown,
+                "the remote runtime did not answer".to_string(),
+            ))),
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+        let response = fs.execute(&ctx, "sleep 1", 5).await.unwrap();
+        assert_eq!(response.exit_code, None);
+        assert!(!response.timed_out());
+        assert!(!response.truncated);
+        assert!(!response.is_success());
+        assert!(
+            response.output.contains(
+                "sandbox runtime error [EXEC_STATUS_UNKNOWN]: the remote runtime did not answer"
+            ),
+            "{}",
+            response.output
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_execute_maps_a_runtime_timeout_error_to_the_timeout_response() {
+        use crate::error::SandboxErrorCode;
+
+        // Mirrors Java `SandboxBackedFilesystem.execute` catching `ExecTimeoutException`:
+        // `ExecuteResponse(message, 124, false, true)` — the deadline result reaches the model
+        // as a confirmed timeout instead of a generic tool error.
+        let sandbox = Arc::new(FakeSandbox {
+            error: std::sync::Mutex::new(Some((
+                SandboxErrorCode::ExecTimeout,
+                "timed out after 5 seconds".to_string(),
+            ))),
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+        let response = fs.execute(&ctx, "sleep 60", 5).await.unwrap();
+        assert_eq!(response.exit_code, Some(ExecuteResponse::TIMEOUT_EXIT_CODE));
+        assert!(response.timed_out());
+        assert!(!response.is_success());
+        assert!(
+            response
+                .output
+                .contains("sandbox runtime error [EXEC_TIMEOUT]: timed out after 5 seconds"),
+            "{}",
+            response.output
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_execute_keeps_other_runtime_errors_as_errors() {
+        use crate::error::SandboxErrorCode;
+
+        let sandbox = Arc::new(FakeSandbox {
+            error: std::sync::Mutex::new(Some((
+                SandboxErrorCode::CommandExecutionError,
+                "command execution failed".to_string(),
+            ))),
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+        let error = fs.execute(&ctx, "echo hi", 5).await.unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "sandbox runtime error [COMMAND_EXECUTION_ERROR]: command execution failed"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn execute_failure_message_renders_an_unknown_exit_code_as_null() {
+        let response = ExecuteResponse {
+            output: "no exit code".to_string(),
+            exit_code: None,
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+        };
+        assert_eq!(
+            execute_failure_message(&response, "ls", "/w"),
+            "Error ls '/w': exit code null: no exit code"
+        );
+    }
+
+    #[tokio::test]
+    async fn exists_answers_false_when_the_exit_code_is_unknown() {
+        let sandbox = Arc::new(FakeSandbox {
+            error: std::sync::Mutex::new(Some((
+                SandboxErrorCode::ExecStatusUnknown,
+                "uncertain".to_string(),
+            ))),
+            ..Default::default()
+        });
+        let fs = SandboxFilesystemAdapter::new(sandbox, "/workspace", ".");
+        let ctx = RuntimeContext::new();
+        assert!(!Filesystem::exists(&fs, &ctx, "a.txt").await.unwrap());
     }
 
     #[tokio::test]
@@ -2232,7 +2402,7 @@ mod tests {
     fn response(exit_code: i32, output: &str, truncated: bool) -> ExecuteResponse {
         ExecuteResponse {
             output: output.to_string(),
-            exit_code,
+            exit_code: Some(exit_code),
             truncated,
             timed_out: false,
             cancelled: false,

@@ -513,7 +513,7 @@ impl SandboxBackedFilesystem {
                     ),
                     // A confirmed timeout, not a process result: the flag is what the shell tool
                     // reports to the model, the exit code only mirrors `timeout(1)`'s convention.
-                    exit_code: ExecuteResponse::TIMEOUT_EXIT_CODE,
+                    exit_code: Some(ExecuteResponse::TIMEOUT_EXIT_CODE),
                     truncated: true,
                     timed_out: true,
                     cancelled: false,
@@ -549,7 +549,9 @@ impl SandboxBackedFilesystem {
         }
         Ok(ExecuteResponse {
             output,
-            exit_code: exit_status.code().unwrap_or(-1),
+            // A process killed by a signal has no exit code; report it as unknown rather than
+            // inventing `-1` (mirrors Java `ExecuteResponse.exitCode` being nullable).
+            exit_code: exit_status.code(),
             truncated,
             timed_out: false,
             cancelled,
@@ -1187,7 +1189,7 @@ mod tests {
         // execution path's deadline may set the timeout flag.
         let response = ExecuteResponse {
             output: "done".to_string(),
-            exit_code: ExecuteResponse::TIMEOUT_EXIT_CODE,
+            exit_code: Some(ExecuteResponse::TIMEOUT_EXIT_CODE),
             truncated: false,
             timed_out: false,
             cancelled: false,
@@ -1275,7 +1277,7 @@ mod tests {
             .await
             .expect("execute");
 
-        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.exit_code, Some(0));
         assert!(response.truncated, "oversized output must be flagged");
         assert!(
             response.output.starts_with(&"x".repeat(OUTPUT_HEAD_BYTES)),
@@ -1437,7 +1439,8 @@ mod tests {
             .expect("execute");
 
         assert_ne!(
-            response.exit_code, 0,
+            response.exit_code,
+            Some(0),
             "a command that never ran must not report success: {}",
             response.output
         );

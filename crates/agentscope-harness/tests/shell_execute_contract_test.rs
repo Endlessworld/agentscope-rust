@@ -156,7 +156,7 @@ async fn exit_codes_are_propagated_and_an_abnormal_exit_does_not_poison_the_next
         .execute(&ctx(), "Write-Output 'before-exit'; exit 7", 15)
         .await
         .expect("command runs");
-    assert_eq!(failed.exit_code, 7, "{failed:?}");
+    assert_eq!(failed.exit_code, Some(7), "{failed:?}");
     assert!(!failed.is_success());
     assert!(failed.output.contains("before-exit"), "{failed:?}");
 
@@ -393,7 +393,7 @@ async fn timeout_kills_the_process_and_reports_the_timeout_flag() {
     .expect("timeout is a normal ExecuteResponse");
 
     assert!(result.timed_out(), "{result:?}");
-    assert_eq!(result.exit_code, 124, "{result:?}");
+    assert_eq!(result.exit_code, Some(124), "{result:?}");
     assert!(!result.cancelled(), "{result:?}");
     assert!(result.output.contains("timed out"), "{result:?}");
     assert!(
@@ -806,7 +806,7 @@ async fn a_warm_command_times_out_like_the_cold_path() {
         .await
         .expect("warm timeout returns");
     assert!(result.timed_out(), "{result:?}");
-    assert_eq!(result.exit_code, 124, "{result:?}");
+    assert_eq!(result.exit_code, Some(124), "{result:?}");
     assert!(result.output.contains("timed out"), "{result:?}");
     pool.shutdown();
     let _ = std::fs::remove_dir_all(&root);

@@ -102,7 +102,12 @@ pub struct GrepMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecuteResponse {
     pub output: String,
-    pub exit_code: i32,
+    /// Process exit code; `None` means the outcome is unknown, never zero.
+    ///
+    /// Mirrors Java `ExecuteResponse.exitCode` (`Integer`, nullable): the remote runtime can
+    /// report a command it could not confirm the result of (`EXEC_STATUS_UNKNOWN`), and that
+    /// must not be read as success — or as a specific failure exit code.
+    pub exit_code: Option<i32>,
     pub truncated: bool,
     /// Whether the execution path killed the command at its deadline.
     ///
@@ -119,7 +124,9 @@ impl ExecuteResponse {
     pub const TIMEOUT_EXIT_CODE: i32 = 124;
 
     pub fn is_success(&self) -> bool {
-        self.exit_code == 0
+        // Mirrors Java `ExecuteResponse.isSuccess`: a confirmed timeout is never success, even
+        // when the runtime reported exit code 0 alongside the flag.
+        !self.timed_out && self.exit_code == Some(0)
     }
 
     /// Whether execution was cut short at its deadline.

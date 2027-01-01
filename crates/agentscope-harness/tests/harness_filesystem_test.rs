@@ -382,7 +382,7 @@ async fn a_command_that_exceeds_its_timeout_is_killed_and_returns() {
     .await
     .expect("a timed-out command must not hang the caller")
     .unwrap();
-    assert_eq!(result.exit_code, ExecuteResponse::TIMEOUT_EXIT_CODE);
+    assert_eq!(result.exit_code, Some(ExecuteResponse::TIMEOUT_EXIT_CODE));
     assert!(
         result.timed_out(),
         "a timeout must be identifiable: {result:?}"
