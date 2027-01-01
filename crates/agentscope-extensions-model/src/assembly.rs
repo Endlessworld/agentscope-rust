@@ -48,6 +48,7 @@ use crate::anthropic_async::{AnthropicMessagesModel, AnthropicMessagesProvider};
 use crate::common::{ReqwestTransport, SharedTransport};
 use crate::dashscope::DashScopeModelProvider;
 use crate::gemini::GeminiModelProvider;
+use crate::gemini_interactions::GeminiInteractionsModelProvider;
 use crate::ollama::OllamaModelProvider;
 use crate::openai::{
     OpenAiChatModel, OpenAiProvider, OpenRouterProvider, SiliconFlowProvider, VolcengineProvider,
@@ -233,6 +234,7 @@ pub fn full_registry(impls: ProtocolImplementations) -> ModelRegistry {
     registry.register(Arc::new(OpenAIOfficialModelProvider::new()));
     registry.register(Arc::new(OpenAiResponsesProvider));
     registry.register(Arc::new(GeminiModelProvider::new()));
+    registry.register(Arc::new(GeminiInteractionsModelProvider::new()));
     registry.register(Arc::new(DashScopeModelProvider::new()));
     registry.register(Arc::new(OllamaModelProvider::new()));
     registry.register(Arc::new(XAiProvider::new()));
@@ -408,7 +410,7 @@ mod tests {
     #[test]
     fn full_registry_registers_every_provider() {
         let registry = full_registry(ProtocolImplementations::full_capability());
-        assert_eq!(registry.len(), 11);
+        assert_eq!(registry.len(), 12);
         for id in [
             "anthropic:claude-sonnet-4-5",
             "openai-official:gpt-5",
@@ -421,9 +423,9 @@ mod tests {
         ] {
             assert!(registry.can_resolve(id), "registry cannot resolve {id}");
         }
-        // SiliconFlow / OpenRouter / Volcengine claim only their prefixed ids, and
-        // `can_resolve` probes `supports` with the bare model part (MODEL-48/49/50),
-        // so they are routed through `resolve_with` instead.
+        // SiliconFlow / OpenRouter / Volcengine / gemini-interactions claim only their
+        // prefixed ids, and `can_resolve` probes `supports` with the bare model part
+        // (MODEL-48/49/50/51), so they are routed through `resolve_with` instead.
         for (id, model) in [
             ("siliconflow:Qwen/Qwen3-8B", "Qwen/Qwen3-8B"),
             (
@@ -440,5 +442,12 @@ mod tests {
                 .unwrap_or_else(|error| panic!("registry cannot resolve {id}: {error}"));
             assert_eq!(resolved.model_name(), model);
         }
+        let resolved = registry
+            .resolve_with(
+                "gemini-interactions:gemini-2.5-flash",
+                ModelCreationContext::new("gemini-interactions", "gemini-2.5-flash").api_key("k"),
+            )
+            .unwrap_or_else(|error| panic!("registry cannot resolve gemini-interactions: {error}"));
+        assert_eq!(resolved.model_name(), "gemini-2.5-flash");
     }
 }

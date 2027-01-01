@@ -50,6 +50,7 @@ pub mod assembly;
 pub mod common;
 pub mod dashscope;
 pub mod gemini;
+pub mod gemini_interactions;
 pub mod ollama;
 pub mod openai;
 pub mod openai_official;
@@ -79,6 +80,7 @@ pub use dashscope::{
     EncryptionConfig, EncryptionContext, EndpointType, UnavailableCryptoProvider,
 };
 pub use gemini::{GeminiChatModel, GeminiModelProvider};
+pub use gemini_interactions::{GeminiInteractionsChatModel, GeminiInteractionsModelProvider};
 pub use ollama::{OllamaChatModel, OllamaModelProvider, OllamaOptions};
 pub use openai::{
     default_registry, OpenAiChatModel, OpenAiProvider, OpenRouterProvider, SiliconFlowProvider,
