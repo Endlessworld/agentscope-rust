@@ -5,13 +5,14 @@
 //! through the configured filesystem (`MEMORY.md` and `memory/*.md`).
 use std::sync::Arc;
 
-use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::Result;
 use agentscope_core::message::{JsonMap, ToolResultBlock};
 use agentscope_core::tool::{Tool, ToolExecutionContext};
 use async_trait::async_trait;
 
 use crate::agent::workspace::WorkspaceManager;
+
+use super::runtime_from_ctx;
 
 /// Default number of matches returned when the caller passes no `maxResults`.
 const DEFAULT_MAX_RESULTS: usize = 30;
@@ -119,13 +120,14 @@ impl Tool for MemorySearchTool {
         })
     }
 
-    async fn call(&self, args: JsonMap, _ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
+    async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
         let query = match args.get("query").and_then(|v| v.as_str()) {
             Some(q) if !q.trim().is_empty() => q.to_string(),
             _ => return Ok(ToolResultBlock::text("No query provided")),
         };
         let max_results = max_results(&args);
-        let rc = RuntimeContext::default();
+        // The caller's identity drives the memory namespace (see `runtime_from_ctx`).
+        let rc = runtime_from_ctx(&ctx);
 
         // Case-insensitive literal substring match (Java `Pattern.quote` + CASE_INSENSITIVE).
         let needle = query.to_lowercase();
@@ -133,10 +135,7 @@ impl Tool for MemorySearchTool {
         let mut match_count = 0usize;
 
         for rel in self.workspace.list_memory_file_paths(&rc).await {
-            let content = self
-                .workspace
-                .read_managed_workspace_file_utf8(&rc, &rel)
-                .await;
+            let content = self.workspace.read_memory_file_utf8(&rc, &rel).await;
             if content.is_empty() {
                 continue;
             }

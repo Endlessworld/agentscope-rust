@@ -2,7 +2,6 @@
 //! `io.agentscope.harness.agent.tool.MemoryGetTool`.
 use std::sync::Arc;
 
-use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::Result;
 use agentscope_core::message::{JsonMap, ToolResultBlock};
 use agentscope_core::tool::{Tool, ToolExecutionContext};
@@ -10,6 +9,8 @@ use async_trait::async_trait;
 
 use crate::agent::workspace::WorkspaceManager;
 use crate::filesystem::validate_path;
+
+use super::runtime_from_ctx;
 
 /// Reads specific lines from a memory file (`MEMORY.md` or `memory/*.md`).
 ///
@@ -64,7 +65,7 @@ impl Tool for MemoryGetTool {
         })
     }
 
-    async fn call(&self, args: JsonMap, _ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
+    async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
         use agentscope_core::message::{ToolErrorKind, ToolResultBlock as Rb};
 
         let path = match args.get("path").and_then(|v| v.as_str()) {
@@ -92,11 +93,10 @@ impl Tool for MemoryGetTool {
         }
         let path = safe_path;
 
-        let rc = RuntimeContext::default();
-        let text = self
-            .workspace
-            .read_managed_workspace_file_utf8(&rc, &path)
-            .await;
+        // The caller's identity drives the runtime-data namespace; a hand-built
+        // `RuntimeContext::default()` resolved every path on the shared root.
+        let rc = runtime_from_ctx(&ctx);
+        let text = self.workspace.read_memory_file_utf8(&rc, &path).await;
         if text.trim().is_empty() {
             return Ok(Rb::error(format!(
                 "Memory file not found or empty: {path}. Paths are relative to your memory \

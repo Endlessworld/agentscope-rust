@@ -1,11 +1,31 @@
 //! Tests for the memory tools (memory_save / memory_get / memory_search).
 use std::sync::Arc;
 
+use agentscope_core::agent::RuntimeContext;
 use agentscope_core::message::JsonMap;
 use agentscope_core::tool::{Tool, ToolExecutionContext};
 
-use agentscope_harness::filesystem::{Filesystem, LocalFilesystem};
-use agentscope_harness::{MemoryGetTool, MemorySaveTool, MemorySearchTool, WorkspaceManager};
+use agentscope_harness::agent::workspace::NamespaceFactory;
+use agentscope_harness::filesystem::remote::store::InMemoryStore;
+use agentscope_harness::filesystem::{
+    BaseStore, Filesystem, LocalFilesystem, NamespaceFactory as StoreNamespace, RemoteFilesystem,
+};
+use agentscope_harness::{
+    IsolationScope, MemoryGetTool, MemorySaveTool, MemorySearchTool, WorkspaceManager,
+};
+
+/// The store-side namespace rule of the default `User` isolation scope.
+struct UserStoreNamespace;
+
+impl StoreNamespace for UserStoreNamespace {
+    fn get_namespace(&self, ctx: &RuntimeContext) -> Vec<String> {
+        IsolationScope::User.namespace(ctx.user_id(), ctx.session_id())
+    }
+}
+
+fn str_arg(v: &str) -> serde_json::Value {
+    serde_json::Value::String(v.to_string())
+}
 
 fn tool_args(pairs: &[(&str, serde_json::Value)]) -> JsonMap {
     let mut m = JsonMap::new();
@@ -15,8 +35,24 @@ fn tool_args(pairs: &[(&str, serde_json::Value)]) -> JsonMap {
     m
 }
 
-fn str_arg(v: &str) -> serde_json::Value {
-    serde_json::Value::String(v.to_string())
+/// The runtime map the agent funnel attaches to a tool call for this caller.
+fn ctx_for(user: Option<&str>, session: Option<&str>) -> ToolExecutionContext {
+    let mut runtime = JsonMap::new();
+    if let Some(user) = user {
+        runtime.insert("userId".to_string(), str_arg(user));
+    }
+    if let Some(session) = session {
+        runtime.insert("sessionId".to_string(), str_arg(session));
+    }
+    ToolExecutionContext {
+        runtime,
+        ..Default::default()
+    }
+}
+
+async fn run_in(tool: &dyn Tool, args: JsonMap, ctx: ToolExecutionContext) -> String {
+    let block = tool.call(args, ctx).await.expect("call ok");
+    block.text_content()
 }
 
 async fn run(tool: &dyn Tool, args: JsonMap) -> String {
@@ -216,7 +252,138 @@ async fn memory_search_finds_across_memory_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #3266: results are bounded per call and each preview line is truncated.
+/// The caller's identity in the tool call's runtime map drives the memory namespace: a
+/// sibling never sees another user's saved memory, and the caller reads back its own.
+#[tokio::test]
+async fn memory_tools_anchor_on_the_callers_namespace() {
+    let dir = std::env::temp_dir().join(format!("as_mem_ns_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store: Arc<dyn BaseStore> = Arc::new(InMemoryStore::new());
+    let fs: Arc<dyn Filesystem> =
+        Arc::new(RemoteFilesystem::new(store, Arc::new(UserStoreNamespace)));
+    let factory: Arc<dyn NamespaceFactory> = Arc::new(IsolationScope::User);
+    let wm = Arc::new(WorkspaceManager::with_namespace(
+        dir.clone(),
+        Some(fs),
+        Some(factory),
+    ));
+    let save = MemorySaveTool::new(Arc::clone(&wm));
+    let get = MemoryGetTool::new(Arc::clone(&wm));
+    let search = MemorySearchTool::new(Arc::clone(&wm));
+    let alice = ctx_for(Some("alice"), None);
+    let bob = ctx_for(Some("bob"), None);
+
+    let saved = run_in(
+        &save,
+        tool_args(&[("content", str_arg("- alice prefers tea"))]),
+        alice.clone(),
+    )
+    .await;
+    assert_eq!(saved, "Saved 1 memory to MEMORY.md");
+
+    let alice_get = run_in(
+        &get,
+        tool_args(&[
+            ("path", str_arg("MEMORY.md")),
+            ("startLine", serde_json::json!(1)),
+            ("endLine", serde_json::json!(2)),
+        ]),
+        alice.clone(),
+    )
+    .await;
+    assert!(alice_get.contains("alice prefers tea"), "got: {alice_get}");
+
+    // Bob's namespace holds nothing: a sibling's memory must not leak through the root.
+    let bob_get = run_in(
+        &get,
+        tool_args(&[
+            ("path", str_arg("MEMORY.md")),
+            ("startLine", serde_json::json!(1)),
+            ("endLine", serde_json::json!(2)),
+        ]),
+        bob.clone(),
+    )
+    .await;
+    assert!(bob_get.contains("file not found"), "got: {bob_get}");
+
+    let alice_search = run_in(
+        &search,
+        tool_args(&[("query", str_arg("prefers tea"))]),
+        alice,
+    )
+    .await;
+    assert!(
+        alice_search.contains("Source: MEMORY.md#"),
+        "got: {alice_search}"
+    );
+    let bob_search = run_in(
+        &search,
+        tool_args(&[("query", str_arg("prefers tea"))]),
+        bob,
+    )
+    .await;
+    assert_eq!(bob_search, "No matching memories found for: prefers tea");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every identity field the agent funnel publishes reaches the namespace factory: a
+/// session-scoped agent and the agent id itself are not dropped on the way to the tool.
+#[tokio::test]
+async fn memory_tools_forward_the_whole_call_identity_to_the_namespace() {
+    struct RecordingNamespace {
+        seen: std::sync::Mutex<Vec<RuntimeContext>>,
+    }
+    impl NamespaceFactory for RecordingNamespace {
+        fn get_namespace(&self, ctx: &RuntimeContext) -> Vec<String> {
+            self.seen.lock().unwrap().push(ctx.clone());
+            ctx.agent_id()
+                .map(|id| vec![id.to_string()])
+                .unwrap_or_default()
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("as_mem_ns_id_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fs: Arc<dyn Filesystem> = Arc::new(LocalFilesystem::new(dir.clone()));
+    let factory = Arc::new(RecordingNamespace {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let wm = Arc::new(WorkspaceManager::with_namespace(
+        dir.clone(),
+        Some(fs),
+        Some(factory.clone() as Arc<dyn NamespaceFactory>),
+    ));
+    let get = MemoryGetTool::new(Arc::clone(&wm));
+
+    let mut ctx = ctx_for(Some("alice"), Some("s1"));
+    ctx.runtime
+        .insert("agentId".to_string(), str_arg("agent-x"));
+    // The local filesystem copy is empty, so the read falls back to the workspace namespace
+    // and consults the factory with the identity rebuilt from the tool call's runtime map.
+    run_in(
+        &get,
+        tool_args(&[
+            ("path", str_arg("MEMORY.md")),
+            ("startLine", serde_json::json!(1)),
+            ("endLine", serde_json::json!(1)),
+        ]),
+        ctx,
+    )
+    .await;
+
+    let seen = factory.seen.lock().unwrap();
+    assert!(
+        !seen.is_empty(),
+        "the namespace factory was never consulted"
+    );
+    assert!(seen.iter().all(|rc| rc.user_id() == Some("alice")
+        && rc.session_id() == Some("s1")
+        && rc.agent_id() == Some("agent-x")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[tokio::test]
 async fn memory_search_caps_results_and_truncates_previews() {
     let (dir, wm) = make_workspace("search_cap");

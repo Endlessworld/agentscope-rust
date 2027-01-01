@@ -57,3 +57,14 @@ impl NamespaceFactory for UserSessionNamespace {
         out
     }
 }
+
+/// An [`IsolationScope`] is itself the workspace-side namespace rule: `User` is the Java
+/// default (`IsolationScope.USER.toNamespaceFactory()`), prefixing runtime data with the
+/// caller's user id (or session id when no user), while `Agent` / `Global` leave it shared.
+///
+/// [`IsolationScope`]: crate::agent::isolation_scope::IsolationScope
+impl NamespaceFactory for crate::agent::isolation_scope::IsolationScope {
+    fn get_namespace(&self, ctx: &RuntimeContext) -> Vec<String> {
+        self.namespace(ctx.user_id(), ctx.session_id())
+    }
+}

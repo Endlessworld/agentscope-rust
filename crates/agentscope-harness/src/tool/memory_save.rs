@@ -6,7 +6,6 @@
 //! `MemoryConsolidator`.
 use std::sync::Arc;
 
-use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::Result;
 use agentscope_core::message::{JsonMap, ToolResultBlock};
 use agentscope_core::tool::{Tool, ToolExecutionContext};
@@ -14,6 +13,8 @@ use async_trait::async_trait;
 
 use crate::agent::workspace::constants::{MEMORY_DIR, MEMORY_MD};
 use crate::agent::workspace::WorkspaceManager;
+
+use super::runtime_from_ctx;
 
 /// Persists memories to both `MEMORY.md` and `memory/YYYY-MM-DD.md`.
 pub struct MemorySaveTool {
@@ -58,12 +59,14 @@ impl Tool for MemorySaveTool {
         })
     }
 
-    async fn call(&self, args: JsonMap, _ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
+    async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
         let content = match args.get("content").and_then(|v| v.as_str()) {
             Some(c) if !c.trim().is_empty() => c.trim().to_string(),
             _ => return Ok(ToolResultBlock::text("Error: content is required")),
         };
-        let rc = RuntimeContext::default();
+        // Identity from the tool call's runtime map: memory reads are anchored on the same
+        // caller namespace (see `runtime_from_ctx`).
+        let rc = runtime_from_ctx(&ctx);
 
         let section = format!("\n{content}\n");
         self.workspace

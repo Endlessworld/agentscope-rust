@@ -219,7 +219,24 @@ impl WorkspaceManager {
 
     /// Reads MEMORY.md content (two-layer: filesystem override, caller-namespace fallback).
     pub async fn read_memory_md(&self, ctx: &RuntimeContext) -> String {
-        self.read_namespaced_runtime_data(ctx, MEMORY_MD).await
+        self.read_memory_file_utf8(ctx, MEMORY_MD).await
+    }
+
+    /// Reads a memory-family UTF-8 file (`MEMORY.md`, `memory/<date>.md`) anchored on the
+    /// caller's runtime-data namespace. Mirrors Java `readMemoryFileUtf8` (non-sandbox branch):
+    /// the path is validated first, then served by [`read_namespaced_runtime_data`] — filesystem
+    /// first, caller namespace next, never the shared workspace root for an identified caller.
+    ///
+    /// [`read_namespaced_runtime_data`]: WorkspaceManager::read_namespaced_runtime_data
+    pub async fn read_memory_file_utf8(&self, ctx: &RuntimeContext, relative_path: &str) -> String {
+        let normalized = match require_safe_relative_path(relative_path) {
+            Ok(n) => n,
+            Err(_) => return String::new(),
+        };
+        if normalized.is_empty() {
+            return String::new();
+        }
+        self.read_namespaced_runtime_data(ctx, &normalized).await
     }
 
     /// Reads a UTF-8 file under the workspace using the two-layer pattern.
@@ -581,9 +598,15 @@ impl WorkspaceManager {
             .replace('\\', "/")
     }
 
-    /// Two-layer read: filesystem first (namespaced), local disk fallback — except for the
-    /// host-authoritative definition paths, where the host copy wins and the filesystem is
-    /// only the fallback (see [`HOST_AUTHORITATIVE_ROOTS`]).
+    /// Two-layer read for shared content: filesystem first (a per-caller copy wins), then the
+    /// workspace-root copy. Per-identity data uses [`read_namespaced_runtime_data`] instead
+    /// (e.g. through [`read_memory_file_utf8`]).
+    ///
+    /// [`read_namespaced_runtime_data`]: WorkspaceManager::read_namespaced_runtime_data
+    /// [`read_memory_file_utf8`]: WorkspaceManager::read_memory_file_utf8
+    ///
+    /// Also `AGENTS.md` and `knowledge/` take the host copy first (see
+    /// [`HOST_AUTHORITATIVE_ROOTS`]).
     async fn read_with_override(&self, ctx: &RuntimeContext, relative_path: &str) -> String {
         if is_host_authoritative(relative_path) {
             // `join` with an absolute-looking path would escape the workspace, so the host
@@ -1042,5 +1065,88 @@ mod tests {
         assert_eq!(mgr.read_memory_md(&bob).await, "");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&fs_root);
+    }
+
+    #[tokio::test]
+    async fn memory_file_reads_anchor_on_the_callers_namespace() {
+        let root = temp_dir("memfile");
+        let fs_root = temp_dir("memfilefs");
+        std::fs::create_dir_all(root.join(MEMORY_DIR)).unwrap();
+        std::fs::write(root.join("memory/2026-01-01.md"), "root ledger").unwrap();
+        let factory: Arc<dyn NamespaceFactory> =
+            Arc::new(crate::agent::isolation_scope::IsolationScope::User);
+        let fs: Arc<dyn Filesystem> = Arc::new(crate::filesystem::LocalFilesystem::sandboxed(
+            fs_root.clone(),
+        ));
+        let mgr = WorkspaceManager::with_namespace(root.clone(), Some(fs), Some(factory));
+        let alice = RuntimeContext::new().with_user_id("alice");
+        let bob = RuntimeContext::new().with_user_id("bob");
+
+        // A root-level ledger belongs to no identity, so an identified caller never sees it and
+        // neither does a sibling's copy.
+        assert_eq!(
+            mgr.read_memory_file_utf8(&alice, "memory/2026-01-01.md")
+                .await,
+            ""
+        );
+
+        let alice_file = mgr.resolve_runtime_data_path(&alice, "memory/2026-01-01.md");
+        std::fs::create_dir_all(alice_file.parent().unwrap()).unwrap();
+        std::fs::write(&alice_file, "alice ledger").unwrap();
+
+        assert_eq!(
+            mgr.read_memory_file_utf8(&alice, "memory/2026-01-01.md")
+                .await,
+            "alice ledger"
+        );
+        assert_eq!(
+            mgr.read_memory_file_utf8(&bob, "memory/2026-01-01.md")
+                .await,
+            ""
+        );
+        // A traversal is refused before any layer is consulted.
+        assert_eq!(mgr.read_memory_file_utf8(&alice, "../MEMORY.md").await, "");
+
+        // Nothing scopes an anonymous caller, so the root copy is its own.
+        let anonymous = RuntimeContext::new();
+        assert_eq!(
+            mgr.read_memory_file_utf8(&anonymous, "memory/2026-01-01.md")
+                .await,
+            "root ledger"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fs_root);
+    }
+
+    #[test]
+    fn the_isolation_scope_drives_the_workspace_namespace() {
+        use crate::agent::isolation_scope::IsolationScope;
+        let factory = IsolationScope::User;
+        assert_eq!(
+            NamespaceFactory::get_namespace(
+                &factory,
+                &RuntimeContext::new()
+                    .with_user_id("alice")
+                    .with_session_id("s1")
+            ),
+            vec!["alice".to_string()]
+        );
+        assert_eq!(
+            NamespaceFactory::get_namespace(&factory, &RuntimeContext::new().with_session_id("s1")),
+            vec!["s1".to_string()]
+        );
+        assert!(
+            NamespaceFactory::get_namespace(&IsolationScope::Global, &RuntimeContext::new())
+                .is_empty()
+        );
+        assert_eq!(
+            NamespaceFactory::get_namespace(
+                &IsolationScope::Session,
+                &RuntimeContext::new()
+                    .with_user_id("alice")
+                    .with_session_id("s1")
+            ),
+            vec!["s1".to_string()]
+        );
     }
 }

@@ -2635,9 +2635,10 @@ impl HarnessAgentBuilder {
         // Harness no longer opens or maintains a workspace index: workspace content is resolved
         // through the filesystem itself, so no replica-local `.index/workspace.db` is created
         // for any mode (#2182, Java bd308edb1).
-        let workspace_manager = Arc::new(WorkspaceManager::with_fs(
+        let workspace_manager = Arc::new(WorkspaceManager::with_namespace(
             resolved_workspace.clone(),
             Some(Arc::clone(&filesystem)),
+            Some(Arc::new(IsolationScope::User)),
         ));
         let _ = workspace_manager.validate();
 

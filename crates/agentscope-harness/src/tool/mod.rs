@@ -1,8 +1,10 @@
 //! Harness agent tools, mirroring `io.agentscope.harness.agent.tool`.
 //! Registers filesystem and shell-execution tools into the core `Toolkit`.
 
+use agentscope_core::agent::RuntimeContext;
 use agentscope_core::error::Result;
 use agentscope_core::message::JsonMap;
+use agentscope_core::tool::ToolExecutionContext;
 
 pub mod agent_generate;
 pub mod agent_spawn;
@@ -50,6 +52,33 @@ pub use task_tool::{TaskCancelTool, TaskListTool, TaskOutputTool, TaskTool};
 pub use team::TeamTool;
 pub use wait_async::WaitAsyncResultsTool;
 pub use web_tools::{register_web_tools, WebFetchTool, WebSearchTool};
+
+/// Rebuilds the caller's identity from the tool call's runtime map.
+///
+/// `ToolExecutionContext` hands a tool only the flat runtime map; the agent funnel writes the
+/// call-scoped `sessionId` / `userId` / `agentId` there (`ReActAgent::tool_runtime`). A tool that
+/// reads or writes per-identity runtime data (memory, tasks, offloaded artifacts) must rebuild
+/// a [`RuntimeContext`] from those ids, otherwise the workspace namespace comes out empty and the
+/// read lands on the shared root (or, worse, on an anonymous namespace the caller wrote before).
+pub(crate) fn runtime_from_ctx(ctx: &ToolExecutionContext) -> RuntimeContext {
+    let mut rt = RuntimeContext::default();
+    if let Some(session_id) = ctx.runtime.get("sessionId").and_then(|v| v.as_str()) {
+        if !session_id.trim().is_empty() {
+            rt = rt.with_session_id(session_id);
+        }
+    }
+    if let Some(user_id) = ctx.runtime.get("userId").and_then(|v| v.as_str()) {
+        if !user_id.trim().is_empty() {
+            rt = rt.with_user_id(user_id);
+        }
+    }
+    if let Some(agent_id) = ctx.runtime.get("agentId").and_then(|v| v.as_str()) {
+        if !agent_id.trim().is_empty() {
+            rt = rt.with_agent_id(agent_id);
+        }
+    }
+    rt
+}
 
 /// Extracts a required string argument.
 pub(crate) fn str_arg(args: &JsonMap, key: &str) -> Result<String> {
