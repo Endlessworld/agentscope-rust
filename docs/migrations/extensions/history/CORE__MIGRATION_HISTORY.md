@@ -226,3 +226,14 @@
 
 - `cargo test -p agentscope-core --lib -j 2` → 718 passed / 0 failed / 4 ignored。
 - `cargo test -p agentscope-core --test model_test -j 2` → 14 passed。
+
+## 2027-01-01 修复 `2b4a75ac6` 残留 drop 窗口（`WriterLeaseGuard`）
+
+- **背景**：CORE tracker §6 行 `2b4a75ac6`「acquisition 期间取消释放 writer」此前为部分：`InvocationRecorder::open_with_lease_and_baseline`（`crates/agentscope-core/src/journal/recorder.rs`，任务书写的 `session/recorder.rs`、`SessionRecorder` 为改名前旧名）在 `acquire_writer` 之后、构造 `InvocationRecorder` 之前的 replay 阶段若 future 被 drop，lease 只能等 TTL 过期。`WriterLeaseGuard` 已随 `3619a71` 落地（`journal/recorder.rs:544-577`，`acquire_writer` 成功即建，drop 时 `Handle::try_current()` → `spawn(release)`），但无离线回归，且两条错误路径先 `disarm()` 后 `release().await`、成功路径先 `disarm()` 后构造 `Self`，在「release 期间 / 构造期间」的 drop 仍留窗口。
+- **改动**（仅 `crates/agentscope-core/src/journal/recorder.rs`）：
+  - `head()` 失败路径与 `prepared` 失败路径：`disarm()` 挪到 `log.release(&writer).await` 之后（release 期间 drop 由守卫兜底）；显式 release 仍保留（同步完成，不依赖 spawn）。
+  - 成功路径：改为先 `let recorder = Self { … };`，再 `lease_guard.disarm(); Ok(recorder)`（构造期间 drop 由守卫兜底；构造为纯字段移动、无 await，成功语义不变）。
+  - `WriterLeaseGuard` 文档补注；未改 lease TTL、未改成功路径语义、未加依赖、未动其它 crate。
+- **测试**：`journal::recorder::tests::an_open_dropped_mid_replay_releases_the_writer` + 测试替身 `HeadGatedStorage`（`head_reads_left` 用尽后在首个 `head.json` 读处 `Notify` 挂起）：`tokio::spawn(InvocationRecorder::open(...))` → 挂起后断言另一 writer 拿不到 lease（仍持有）→ `abort()` → `yield_now` 轮询至 `head.owner.is_none() && lease_until == 0` → 立即 `acquire("run-2")` 成功。离线、无 `#[ignore]`。
+- **验证（2027-01-01，主线程）**：`cargo test -p agentscope-core --lib -j 2` → **719 passed / 0 failed / 4 ignored**（含 `journal::recorder::tests::an_open_dropped_mid_replay_releases_the_writer`）；`cargo fmt -p agentscope-core -- --check` 干净。
+- **口径**：tracker 行 `2b4a75ac6` 状态改「已完成」并同步 §6 新发现缺口 ②。

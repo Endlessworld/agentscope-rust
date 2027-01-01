@@ -540,7 +540,9 @@ impl Drop for InvocationRecorder {
 /// `InvocationRecorder::open_with_*` acquired the lease and relied on its error returns to
 /// release it; a future dropped mid-open (a cancelled run, a panic in the caller) never
 /// reached those returns, so the session stayed owned by a dead run for the whole lease and
-/// the next turn failed to acquire it.
+/// the next turn failed to acquire it. It also covers the error returns themselves: the
+/// explicit `release().await` is only disarmed once it lands, so a drop during it still
+/// leaves a live guard.
 struct WriterLeaseGuard {
     log: Arc<dyn ThreadJournal>,
     writer: Option<Writer>,
@@ -961,8 +963,10 @@ impl InvocationRecorder {
                 if let Some(heartbeat) = heartbeat {
                     heartbeat.shutdown().await;
                 }
-                lease_guard.disarm();
                 let _ = log.release(&writer).await;
+                // Disarm only after the release landed: a drop during `release().await` must
+                // still have the guard release the lease.
+                lease_guard.disarm();
                 return Err(error);
             }
         };
@@ -1115,8 +1119,8 @@ impl InvocationRecorder {
                     if let Some(heartbeat) = heartbeat {
                         heartbeat.shutdown().await;
                     }
-                    lease_guard.disarm();
                     let _ = log.release(&writer).await;
+                    lease_guard.disarm();
                     return Err(error);
                 }
             };
@@ -1134,11 +1138,7 @@ impl InvocationRecorder {
             None => CheckpointFields::default(),
         };
 
-        // The recorder now owns the lease and releases it from its own `Drop`;
-        // the guard must not release it as well.
-        lease_guard.disarm();
-
-        Ok(Self {
+        let recorder = Self {
             replay_ms,
             heartbeat: Mutex::new(heartbeat),
             lease,
@@ -1165,7 +1165,11 @@ impl InvocationRecorder {
             model_call_seq: Mutex::new(HashMap::new()),
             recorded_index: tokio::sync::OnceCell::new(),
             flush_lock: tokio::sync::Mutex::new(()),
-        })
+        };
+        // The recorder now owns the lease and releases it from its own `Drop`;
+        // the guard must not release it as well.
+        lease_guard.disarm();
+        Ok(recorder)
     }
 
     /// Returns the recorder carried by a runtime context, if any.
@@ -2841,6 +2845,44 @@ mod tests {
                     return Err(crate::error::Error::Other("head read failed".into()));
                 }
                 if left != usize::MAX {
+                    self.head_reads_left.store(left - 1, Ordering::SeqCst);
+                }
+            }
+            self.inner.read(path).await
+        }
+
+        async fn compare_and_set(
+            &self,
+            path: &str,
+            expected_version: u64,
+            bytes: &[u8],
+        ) -> crate::error::Result<bool> {
+            self.inner
+                .compare_and_set(path, expected_version, bytes)
+                .await
+        }
+    }
+
+    /// Storage whose head reads can be paused once, to drop an open mid-replay.
+    struct HeadGatedStorage {
+        inner: MemoryJournalStorage,
+        /// Head reads still allowed before the next one parks the caller.
+        head_reads_left: AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl AtomicJournalStorage for HeadGatedStorage {
+        async fn read(&self, path: &str) -> crate::error::Result<Option<StorageValue>> {
+            if path.ends_with("head.json") {
+                let left = self.head_reads_left.load(Ordering::SeqCst);
+                if left == 0 {
+                    // Park once; the test aborts the open task here and never resumes it.
+                    self.head_reads_left.store(usize::MAX, Ordering::SeqCst);
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                } else if left != usize::MAX {
                     self.head_reads_left.store(left - 1, Ordering::SeqCst);
                 }
             }
@@ -4578,6 +4620,50 @@ mod tests {
 
         // The lease is free again: another run takes the session without waiting for expiry.
         let next = log.acquire("run-2", LEASE).await.unwrap();
+        log.release(&next).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_dropped_mid_replay_releases_the_writer() {
+        // Regression: an open future dropped (a cancelled run, an aborted task) after
+        // `acquire()` and before the recorder exists left the lease to expire on its own, so
+        // the next turn waited for the whole lease. The guard must release it on drop.
+        let storage = Arc::new(HeadGatedStorage {
+            inner: MemoryJournalStorage::new(),
+            // `acquire` reads the head once; the recorder's own head read then parks.
+            head_reads_left: AtomicUsize::new(1),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let log: Arc<dyn ThreadJournal> = Arc::new(AtomicThreadJournal::new(
+            Arc::clone(&storage) as Arc<dyn AtomicJournalStorage>,
+            "s1",
+        ));
+
+        let opening = tokio::spawn(InvocationRecorder::open(Arc::clone(&log), Some("t1")));
+        storage.entered.notified().await;
+        // The lease is held by the parked open: another run cannot take the session.
+        let held = log.acquire("run-0", LEASE).await;
+        assert!(held.is_err(), "the parked open still owns the lease");
+
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+
+        // The guard hands the release to the runtime; wait for it to land.
+        let mut released = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            let head = log.head().await.unwrap();
+            if head.owner.is_none() && head.lease_until == 0 {
+                released = true;
+                break;
+            }
+        }
+        assert!(released, "the dropped open must have released the lease");
+        let next = log
+            .acquire("run-2", LEASE)
+            .await
+            .expect("the lease is free again without waiting for expiry");
         log.release(&next).await.unwrap();
     }
 
