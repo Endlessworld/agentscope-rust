@@ -108,8 +108,10 @@
 
 **现行结论（2026-10-31 全量对齐复核 + 汇总方裁定）**：逐文件复核对出 **P0 30 / P1 101 / P2 136**（裁定后补录优先级：`JDBC-12`/`OSS-09`/`TRAIN-10`/`TRAIN-11` = P1；`MODEL-12`/`MODEL-13`/`OSS-10`/`STUDIO-12`/`STUDIO-13` = P2）；`待裁定` 43 行已于 2026-10-31 全部处理完毕（**41 项裁定**：转 `待办` 36 项、转 `设计决定（不迁移）` 5 项；另 `HARNESS-16` 关闭为 `已完成`、`HARNESS-15` 去重退役），**`待裁定` 归零**，结论见 §3.3。**P0 清零前不得声称生产可用**。编号规范：`<MOD>-NN` = 缺口（状态取 `待办` / `进行中` / `已完成` / `设计决定（不迁移）` / `待裁定`）；`<MOD>-DNN` = 设计决定（不迁移）；`<MOD>-XNN` = 设计决定与已知差异。**存量历史清单保持原样未重编号**。
 
-### 3.1 各模块复核结果（2026-10-31，**裁定前快照**）
+### 3.1 各模块复核结果（2026-10-31，**裁定前归档快照**；现行状态以各模块 tracker §3.5 为准）
 
+> **归档快照声明（2026-10-31 复核，2027-01-01 标注）**：本节的汇总表是 **2026-10-31 裁定前的归档快照**，表中「待办 / 待裁定 / P0·P1·P2」各列**大量过时**（此后的裁定、执行批次与各轮补录均未回写到本表，也**不重算数字**：重算口径各异反而会引入错误）。**现行状态一律以各模块 `*__GAP_TRACKER.md` 的 §3.5（或该模块标注的现行清单章节）为准**；本节仅保留以追溯 2026-10-31 裁定的输入基线（裁定结论见 §3.3）。
+>
 > 口径：以各模块 tracker 的「2026-10-31 全量对齐复核清单」为准；数字仅计算带模块前缀的编号行（`已对齐` 行计入「已完成」列）；`PROTOCOL` 按子 crate 前缀 `PROTO-A2A-*` / `PROTO-AP-*` / `PROTO-AGUI-*` / `PROTO-CCW-*` 统计。
 > **本表为复核时点快照（裁定前）**：43 行 `待裁定`（41 项裁定 + `HARNESS-16` 关闭 + `HARNESS-15` 退役）已于 2026-10-31 全部处理完毕（§3.3）；原 ACP 行 `待办 7 / 待裁定 0` 是汇总口径错误（`ACP-03`/`ACP-04` 行内状态为 `待裁定`），已就地更正为 `待办 5 / 待裁定 2`（裁定后均转 `待办`）。
 
@@ -610,7 +612,7 @@ Round 2 §3.3.6「剩余 P1/P2」清单整体顺延（MODEL-05~08/10、SANDBOX-0
 | **合计** | — | 31（跨模块重复计入多行） | **20** | **10** | **5** | **7** | **42** |
 
 - **无 Rust 对应组件/纯文档（未入表）**：`aed3e8736`（service-gateway Host 头）、`88324388c`（日文 README）、`85fa9a602`/`9e98dfa76` 的 `docs/v1|v2/**` 部分，以及 `4af86c518`/`81b109c95` 的 `agentscope-*-spring-boot-starter/**` 部分（已在 PROTOCOL 行内注明 ❌）。
-- **仍待裁定/仍未接线**：①harness 侧 per-call 模型（`cffb72979`）与 `read_file` 行/字符分页口径（`e40a11a98`）；②A2A 传输池关闭与 `consumptionCompletionTimeoutSeconds`（`81b109c95`）无对应；③harness 需补 `EXEC_STATUS_UNKNOWN` / `timed_out` 透传（与 sandbox 侧 124 约定配套）；④controlplane `committed_export.rs` 仍原样转发含内联 base64 的 message JSON（体积风险）。
+- **仍待裁定/仍未接线**：①harness 侧 per-call 模型（`cffb72979`）与 `read_file` 行/字符分页口径（`e40a11a98`）；②A2A 传输池关闭与 `consumptionCompletionTimeoutSeconds`（`81b109c95`）无对应；③harness 需补 `EXEC_STATUS_UNKNOWN` / `timed_out` 透传（与 sandbox 侧 124 约定配套）→ **已完成（2027-01-01，HARNESS-79）**：harness `ExecuteResponse.exit_code: Option<i32>` + `timed_out: bool` + `shell_execute_tool` 错误元数据/`executable_scope`，`extensions-sandbox/src/fs_spec.rs` 映射 `ExecStatusUnknown`→`None`、`ExecTimeout`→`124 + timed_out`（残留：远端 `Ok` 路径仍以 124 推 timed_out，见 SANDBOX tracker §3.5.3 遗留 3）；④controlplane `committed_export.rs` 仍原样转发含内联 base64 的 message JSON（体积风险）。
 - **实现共性**：文档引用一律复用 core `agentscope_core::formatter`（无 crate 内平行渲染器）；但 a2a-client / mem / studio / controlplane / harness 多处 import 依赖该 core 改动一起合入。
 
 ## 4. 状态与下一步

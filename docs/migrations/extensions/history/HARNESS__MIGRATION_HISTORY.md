@@ -74,7 +74,7 @@
 - **改动位置**：`crates/agentscope-harness/src/agent/harness_agent.rs`：`HarnessAgentBuilder` 新增 `max_incomplete_task_continuations: Option<i32>`（默认 `None`）与 `max_incomplete_task_continuations(i32)` 方法；`build()` 转发到 `ReActAgentBuilder::max_incomplete_task_continuations`；`HarnessAgent::max_incomplete_task_continuations() -> i32` getter（无嵌入 agent 时返回 0）。
 - **测试**：`harness_agent::tests::max_incomplete_task_continuations_reaches_the_embedded_agent`。
 - **差异/简化**：Java `Builder.from(agent)` 复制项在 Rust 无对应落点（无「从既有 agent 复制 builder」入口）；子代理独立构建，不继承该配置。
-- **验证**：待主线程执行 `cargo test -p agentscope-harness --lib agent::harness_agent -j 2`。
+- **验证（2027-01-01，主线程）**：`cargo test -p agentscope-harness --lib agent::harness_agent -j 2` → 26 passed（`a_per_call_model_id_reaches_the_embedded_agent` 通过）；`--lib` 全量 1011 passed / 7 ignored。
 - **审查补（2026-12-26）**：builder 负数 eager `assert!` + `#[should_panic]` 测试 `a_negative_continuation_bound_is_rejected_even_without_a_model`。
 
 ## 2026-12-28 第八批迁移（batch8）
@@ -141,3 +141,41 @@
 
 - `cargo test -p agentscope-harness --lib -j 2` → 971 passed / 0 failed / 7 ignored（compaction 32）。
 - `cargo check --workspace --all-targets -j 2` → EXIT=0。
+
+## 2027-01-01 续修：HARNESS `e5dd38983` memory 读取锚定调用方 namespace
+
+- **改动位置**：
+  - `crates/agentscope-harness/src/agent/workspace/manager.rs`：新增 `read_memory_file_utf8(ctx, relative_path)`（`require_safe_relative_path` → `read_namespaced_runtime_data`；空路径或穿越返回空串），`read_memory_md` 改为调用它（对齐 Java `readMemoryFileUtf8` 非路由分支）；`read_with_override` 文档明确只服务共享内容；`read_namespaced_runtime_data` 与 `resolve_runtime_data_path` 复用同一 `namespace_of` / `resolve_in_namespace`；task record / sweep marker 读已走 namespaced 读。
+  - `crates/agentscope-harness/src/agent/workspace/namespace.rs`：新增 `impl NamespaceFactory for IsolationScope`（`get_namespace` 委派 `IsolationScope::namespace(user_id, session_id)`；`User` = userId 优先否则 sessionId，`Global` 空），主 WorkspaceManager 可 `with_namespace(..., Some(Arc::new(IsolationScope::User)))`。
+  - `crates/agentscope-harness/src/tool/mod.rs`：新增共享 `pub(crate) fn runtime_from_ctx(&ToolExecutionContext) -> RuntimeContext`（读 `sessionId` / `userId` / `agentId`，非空才设）。
+  - `crates/agentscope-harness/src/tool/memory_get.rs`、`memory_save.rs`、`memory_search.rs`：改用 `let rc = runtime_from_ctx(&ctx)`（原为 `RuntimeContext::default()`）；get / search 改 `read_memory_file_utf8(&rc, ..)`，search 列举 `list_memory_file_paths(&rc)`，save 仍 `append_utf8_workspace_relative(&rc, ..)`。
+  - `crates/agentscope-harness/tests/harness_memory_tool_test.rs`：新增 `ctx_for` / `run_in` / `UserStoreNamespace` helper 与 2 个集成测试。
+- **测试**：`agent::workspace::manager::tests::{memory_file_reads_anchor_on_the_callers_namespace, the_isolation_scope_drives_the_workspace_namespace}`；`harness_memory_tool_test::{memory_tools_anchor_on_the_callers_namespace, memory_tools_forward_the_whole_call_identity_to_the_namespace}`。
+- **验证（2027-01-01，主线程）**：`cargo test -p agentscope-harness --lib -j 2` → **1011 passed / 0 failed / 7 ignored**；`--test harness_memory_tool_test` → **8 passed**；`cargo check --workspace --all-targets -j 2` EXIT=0；`cargo fmt --all -- --check` 干净。
+- **残留（需主 agent 兜底）**：`crates/agentscope-harness/src/agent/harness_agent.rs`（约 L2638）主 `WorkspaceManager` 仍 `with_fs`，需改 `with_namespace(..., Some(Arc::new(IsolationScope::User)))`（对齐 Java `HarnessAgent.java:3105`）。
+
+
+## 2027-01-01 续修：HARNESS-79 harness 侧 `EXEC_STATUS_UNKNOWN` / `timed_out` 透传
+
+- **改动位置**：
+  - `crates/agentscope-harness/src/filesystem/mod.rs`：`ExecuteResponse.exit_code: i32` → `Option<i32>`（`None` = 结果未知，镜像 Java `Integer exitCode` null）；`is_success() = !timed_out && exit_code == Some(0)`。
+  - `crates/agentscope-harness/src/filesystem/sandbox.rs`：本地超时分支 `exit_code: Some(ExecuteResponse::TIMEOUT_EXIT_CODE)`；正常退出 `exit_status.code()`（被信号杀死 → `None`，不再伪造 `-1`；`ProcessEvents::exited` 仍记 `-1`）。
+  - `crates/agentscope-harness/src/tool/shell_execute_tool.rs`：`format_execute_output(exit_code: Option<i32>, …, command: &str, compact: &CompactConfig)` 渲染 `Exit code: null`（对齐 Java `Integer` 打印 null）；`outcome = None → Unknown / is_success → Succeeded / 其余 Failed`；显式 `with_state(Success|Error)`；失败时写 `ToolErrorMetadata::of(kind, executable_scope(command), Some(kind == Timeout))`（`timed_out → timeout`（retriable=true）、`None → internal_error`、非零 → `command_failed`），成功无错误元数据；新增 `executable_scope` / `skip_launcher` / `executable_basename` / `is_assignment` / `shell_tokens`（完整移植 Java `ShellExecuteTool#execute` 的 tokenizer）。
+  - `crates/agentscope-extensions-sandbox/src/fs_spec.rs`：`run` 捕获 `Sandbox::exec` 的错误——`sandbox runtime error [EXEC_STATUS_UNKNOWN]` → `ExecuteResponse{exit_code: None, timed_out: false}`；`[EXEC_TIMEOUT]` → `{exit_code: Some(124), timed_out: true}`（Java `ExecStatusUnknownException` / `ExecTimeoutException`）；其它错误仍 `Err`；`Ok` 路径 `exit_code: Some(result.exit_code)`；`execute_failure_message` 的 null exit code 渲染 `exit code null`；`run_checked` / `grep` / `glob` / `exists` 改 Option 语义。
+  - `crates/agentscope-harness/tests/harness_filesystem_test.rs`、`crates/agentscope-harness/tests/shell_execute_contract_test.rs`：既有断言改 `Some(..)`。
+  - 未改 `crates/agentscope-harness/src/agent/harness_agent.rs`。
+- **差异（记录不改）**：`ExecResult` 无 `timed_out` 位，远端 `Ok` 路径仍以 `exit_code == 124` 推 `timed_out`（普通 `exit 124` 仍误标）；`SandboxBackedFilesystem` 本地 spawn 失败仍 `Err`（Java 为 `Internal sandbox error: -1`）；`cancelled` 分支按 `is_success` 公式置 Error/Failed + `command_failed`（Java 无 cancel 分支）；不迁 `agentscope_output_sha256` 输出 digest（HARNESS-43 已裁定）；截断提示文案保持 Rust 既有 `(output was truncated)`。
+- **测试**：`shell_execute_tool::tests` 新增 7（`a_missing_exit_code_is_not_success_and_reports_an_unknown_outcome`、`a_nonzero_exit_classifies_the_failure_as_command_failed`、`a_timed_out_run_is_not_success_even_when_the_runtime_reported_exit_zero`、`exit_zero_with_traceback_output_is_an_explicit_success`、`failure_scope_recognizes_simple_prefixes_without_including_arguments`、`env_options_after_assignments_do_not_expose_arguments_in_failure_metadata`、`failure_scope_is_none_for_ambiguous_or_unsupported_syntax`）+ 增强 1（`a_confirmed_timeout_is_reported_to_the_model` 增 kind=timeout / scope=sleep / retriable=true / state=Error）；`fs_spec::tests` 新增 5（`adapter_execute_maps_an_unknown_outcome_to_a_null_exit_code`、`adapter_execute_maps_a_runtime_timeout_error_to_the_timeout_response`、`adapter_execute_keeps_other_runtime_errors_as_errors`、`execute_failure_message_renders_an_unknown_exit_code_as_null`、`exists_answers_false_when_the_exit_code_is_unknown`）；`FakeSandbox` 增 `error: Mutex<Option<(SandboxErrorCode, String)>>`。
+- **验证（2027-01-01，主线程）**：`cargo test -p agentscope-harness --lib -j 2` → **1011 passed / 0 failed / 7 ignored**（含 `tool::shell_execute_tool` 新增 7 + 增强 1）；`--test shell_execute_contract_test` → **27 passed**；`--test harness_filesystem_test` → **18 passed / 1 ignored**；`cargo test -p agentscope-extensions-sandbox --lib fs_spec` → 56 passed（全 crate **331 passed**）；`cargo check --workspace --all-targets -j 2` EXIT=0；`cargo fmt --all -- --check` 干净。
+- **文档**：`HARNESS__GAP_TRACKER.md` 新增 HARNESS-79 行并订正 `7ad4939f4` 行与遗留 1；`SANDBOX__GAP_TRACKER.md` §3.5.3 遗留 3 改为已接（记剩余差异）、`7ad4939f4` 行注 HARNESS-79；`EXTENSIONS_GAP_TRACKER.md` §3.5.3「仍待裁定/仍未接线」③ 标记已完成。
+
+## 2027-01-01 续修：HARNESS `cffb72979` per-call 模型（harness 侧接线）
+
+- **改动位置**：
+  - `crates/agentscope-harness/src/agent/middleware/memory_flush.rs`：`MemoryFlushMiddleware.model` 改为 `Option<Arc<dyn Model>>`（专用 flush 模型，可为空），新增 `default_model: Option<Arc<dyn Model>>` + `with_default_model()` + `effective_model(ctx)`（专用 > `ctx.pinned_model()` > build 期主模型，对齐 Java `effectiveFlushModel`）；无模型时跳过 flush 但 offload 仍执行；`pre_compaction_memory` 改收 `Option<&Arc<dyn Model>>`，offload 不再依赖模型（`offload_messages` 改收 fs + agent/session）。
+  - `crates/agentscope-harness/src/agent/memory/flush.rs`：新增 `pub(crate) fn offload_path(agent_id, session_id)`，`MemoryFlushManager::resolve_offload_path` 改为委派（行为不变）。
+  - `crates/agentscope-harness/src/agent/harness_agent.rs`：记忆装配改用 `memory_config.model.clone()`（专用）+ `.with_default_model(self.model)`；embedded `ReActAgent` 转发 `model_resolver`（串接 builder 的 resolver，供 core 的 per-call 模型解析使用）；主 `WorkspaceManager` 改 `with_namespace(..., Some(Arc::new(IsolationScope::User)))`（补 `e5dd38983` 主线程兜底项）。
+  - 文档：`HARNESS__GAP_TRACKER.md` 的 `cffb72979` 行改「已完成（2027-01-01，主线程落地）」。
+- **差异 / 未做**：`MemoryConsolidator` 仍用 `memory_config.model.or(主模型)`（对齐 Java）；未为 `HarnessAgent` 新增公开的 `call_with_model` 方法（core `ReActAgent::call_with_model` 与 `MODEL_ID_CONTEXT_KEY` 已可用）；子上下文无需要 `stripCallerModel`（`react_agent::tool_runtime` 不写 model_id，`agent_spawn::ctx_runtime` 只重建 identity）。
+- **测试**：`memory_flush::tests::{a_dedicated_flush_model_wins_over_the_per_call_model, without_a_dedicated_model_the_pinned_per_call_model_is_used, a_model_less_middleware_without_a_run_model_resolves_nothing}`；`harness_agent::tests::a_per_call_model_id_reaches_the_embedded_agent`。
+- **验证**：见本轮统一验证段（主 agent 跑）。

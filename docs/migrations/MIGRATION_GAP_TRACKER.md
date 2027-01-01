@@ -561,6 +561,13 @@
    - Agent 协作（ObservableAgent observe、SubagentEventBus）
    - AgentStateMemoryView（视图语义）/ LegacyStateLoader（v1→v2 迁移）
 
+**2027-01-01 现行口径（本节 1–7 为历史记录，现行剩余以下列为准）**：
+
+- **待立项**：MODEL-51（Gemini Interactions，切片 A 在推进）、SANDBOX-31（OpenSandbox）、SCHED-27（调度 skill repositories）、DURABLE-14（跨语言契约向量 + 公共交互契约文档，P2 独立立项，需 Java 侧生成资产）。
+- **未接线批**：DURABLE-19 `recover_one`（未接入 `harness_adapter::execute` 的 `settle_stranded` 流程）、harness per-call model、memory namespace 锚定、SessionRecorder drop-guard、JDBC native lock 宿主挂载。
+- **验收 §7 未闭环**：7.3 错误映射；7.4 工具调用 e2e / 结构化输出 fallback / 状态持久化 demo；7.5 harness e2e（需 live provider）。
+- 各项现行状态以对应模块 `*__GAP_TRACKER.md` 为准（extensions 侧另见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md`）。
+
 > 下一步开工前请先读 `MIGRATION_GAP_TRACKER.md` 4.1/4.2，并确认 `cargo test -p agentscope-harness` 全绿（lib 266 + 集成）。
 
 ## 5. 执行状态约定（所有会话必须遵守）

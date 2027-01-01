@@ -387,3 +387,7 @@ cargo test  -p agentscope-extensions-skills --features mysql-driver      # 预�
 > **2026-10-31 裁定（汇总方已确认）**：本文件的 `待裁定` 项已全部裁定，状态列更新为 `待办` / `设计决定（不迁移）` / `已完成`；裁定结论、依据与执行批次见 `docs/migrations/extensions/EXTENSIONS_GAP_TRACKER.md` §3.3。
 > 正文其它位置出现的旧「待裁定 N 项」为复核时点快照，一律以 §3.5/§3.6 表格的状态列为准。
 > 规模基线（源码静态统计，本轮未跑 cargo）：Rust 11 个 `.rs`，测试模块 **116** 个 `#[test]`（git 37 / mysql 30 / postgresql 22 / repository 7 / sql 11 / util 9）＋ feature 门控驱动用例 9 个（driver/mod 3、driver/postgres 4、driver/mysql 2）⇒ 既有实测口径 116（默认）/ 123（`postgres-driver`）/ 118（`mysql-driver`）/ 125（双开）；Java **192** 个 `@Test`（git 23 / mysql 61 / pg 108）。
+
+## 2027-01-01 裁定确认：P2-09（仅文档）
+
+- **确认裁定**：`SKILLS P2-09` 为 **设计决定（不迁移）**（原 2026-10-31 裁定 A 的结论：保留 `Result` 签名、`GitSkillRepository::close` 只 warn 并返回 `Ok(())`，与 Java 语义等价）。tracker §4.2 第 4 条的「待汇总方确认」改为「已裁定（2027-01-01，汇总方）」。无代码改动、未跑 cargo。
