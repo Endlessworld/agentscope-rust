@@ -207,6 +207,10 @@ pub struct RuntimeAgentConfig {
     model: Option<Arc<dyn Model>>,
     toolkit: Option<Toolkit>,
     middleware: Vec<Arc<dyn Middleware>>,
+    /// Ordered skill repositories (low-to-high priority), read by scheduled runs through
+    /// the tool-only `HarnessSkillMiddleware` (Java `RuntimeAgentConfig.skillRepositories`).
+    #[cfg(feature = "harness")]
+    skill_repositories: Vec<Arc<dyn agentscope_harness::agent::SkillRepository>>,
 }
 
 impl RuntimeAgentConfig {
@@ -243,6 +247,12 @@ impl RuntimeAgentConfig {
     pub fn middleware(&self) -> &[Arc<dyn Middleware>] {
         &self.middleware
     }
+    /// The ordered skill repositories attached to this config (empty unless
+    /// [`Self::with_skill_repositories`] was used; mirrors Java `getSkillRepositories`).
+    #[cfg(feature = "harness")]
+    pub fn skill_repositories(&self) -> &[Arc<dyn agentscope_harness::agent::SkillRepository>] {
+        &self.skill_repositories
+    }
 
     /// Returns a copy of this config with `middleware` appended.
     ///
@@ -263,6 +273,17 @@ impl RuntimeAgentConfig {
         next.model = Some(model);
         next
     }
+
+    /// Returns a copy with the skill repository list replaced.
+    #[cfg(feature = "harness")]
+    pub fn with_skill_repositories(
+        &self,
+        repositories: impl IntoIterator<Item = Arc<dyn agentscope_harness::agent::SkillRepository>>,
+    ) -> Self {
+        let mut next = self.clone();
+        next.skill_repositories = repositories.into_iter().collect();
+        next
+    }
 }
 
 impl From<AgentConfig> for RuntimeAgentConfig {
@@ -272,6 +293,8 @@ impl From<AgentConfig> for RuntimeAgentConfig {
             model: None,
             toolkit: None,
             middleware: Vec::new(),
+            #[cfg(feature = "harness")]
+            skill_repositories: Vec::new(),
         }
     }
 }
@@ -286,6 +309,8 @@ pub struct RuntimeAgentConfigBuilder {
     model: Option<Arc<dyn Model>>,
     toolkit: Option<Toolkit>,
     middleware: Vec<Arc<dyn Middleware>>,
+    #[cfg(feature = "harness")]
+    skill_repositories: Vec<Arc<dyn agentscope_harness::agent::SkillRepository>>,
 }
 
 impl RuntimeAgentConfigBuilder {
@@ -325,6 +350,26 @@ impl RuntimeAgentConfigBuilder {
         self
     }
 
+    /// Appends one skill repository (Java `RuntimeAgentConfig.Builder.skillRepository`).
+    #[cfg(feature = "harness")]
+    pub fn skill_repository(
+        mut self,
+        repository: Arc<dyn agentscope_harness::agent::SkillRepository>,
+    ) -> Self {
+        self.skill_repositories.push(repository);
+        self
+    }
+
+    /// Replaces the skill repository list (Java `skillRepositories`, which clears first).
+    #[cfg(feature = "harness")]
+    pub fn skill_repositories(
+        mut self,
+        repositories: impl IntoIterator<Item = Arc<dyn agentscope_harness::agent::SkillRepository>>,
+    ) -> Self {
+        self.skill_repositories = repositories.into_iter().collect();
+        self
+    }
+
     /// Builds and validates the [`RuntimeAgentConfig`].
     pub fn build(self) -> Result<RuntimeAgentConfig, AgentConfigError> {
         let meta = match self.meta {
@@ -340,6 +385,8 @@ impl RuntimeAgentConfigBuilder {
             model: self.model,
             toolkit: self.toolkit,
             middleware: self.middleware,
+            #[cfg(feature = "harness")]
+            skill_repositories: self.skill_repositories,
         })
     }
 }
@@ -450,5 +497,89 @@ mod tests {
             base.middleware().is_empty(),
             "with_middleware must not mutate the original config"
         );
+    }
+
+    #[cfg(feature = "harness")]
+    #[test]
+    fn skill_repositories_follow_the_java_append_and_replace_semantics() {
+        use agentscope_harness::agent::skill::{AgentSkill, SkillRepo};
+        use agentscope_harness::agent::SkillRepository;
+
+        struct StubRepo(&'static str);
+
+        impl SkillRepository for StubRepo {
+            fn repo_id(&self) -> String {
+                self.0.to_string()
+            }
+            fn source(&self) -> String {
+                self.0.to_string()
+            }
+            fn repo_kind(&self) -> SkillRepo {
+                SkillRepo::External {
+                    source: self.0.to_string(),
+                }
+            }
+            fn load(&self) -> Vec<AgentSkill> {
+                Vec::new()
+            }
+        }
+
+        let a: Arc<dyn SkillRepository> = Arc::new(StubRepo("a"));
+        let b: Arc<dyn SkillRepository> = Arc::new(StubRepo("b"));
+        let c: Arc<dyn SkillRepository> = Arc::new(StubRepo("c"));
+
+        // A config from metadata carries no repositories.
+        let from_meta = RuntimeAgentConfig::from(
+            AgentConfig::builder()
+                .name("A")
+                .model_name("m")
+                .build()
+                .unwrap(),
+        );
+        assert!(from_meta.skill_repositories().is_empty());
+
+        // `skill_repository` appends in order, keeping the caller's copy untouched.
+        let one = RuntimeAgentConfig::builder()
+            .name("A")
+            .model_name("m")
+            .skill_repository(a.clone())
+            .skill_repository(b.clone())
+            .build()
+            .unwrap();
+        let ids = |cfg: &RuntimeAgentConfig| -> Vec<String> {
+            cfg.skill_repositories()
+                .iter()
+                .map(|repo| repo.repo_id())
+                .collect()
+        };
+        assert_eq!(ids(&one), vec!["a", "b"]);
+
+        // `skill_repositories` replaces the list (Java clears first).
+        let two = RuntimeAgentConfig::builder()
+            .name("A")
+            .model_name("m")
+            .skill_repository(a.clone())
+            .skill_repositories(vec![c.clone(), b.clone()])
+            .build()
+            .unwrap();
+        assert_eq!(ids(&two), vec!["c", "b"]);
+
+        // An empty replacement clears the list.
+        let cleared = RuntimeAgentConfig::builder()
+            .name("A")
+            .model_name("m")
+            .skill_repository(a.clone())
+            .skill_repositories(Vec::<Arc<dyn SkillRepository>>::new())
+            .build()
+            .unwrap();
+        assert!(cleared.skill_repositories().is_empty());
+
+        // Copy helpers carry the repositories along; `with_skill_repositories` replaces them.
+        let with_mw = one.with_middleware(Arc::new(NoopMiddleware));
+        assert_eq!(ids(&with_mw), vec!["a", "b"]);
+        assert_eq!(ids(&one), vec!["a", "b"], "original config untouched");
+        let replaced = with_mw.with_skill_repositories(vec![c.clone()]);
+        assert_eq!(ids(&replaced), vec!["c"]);
+        assert_eq!(ids(&with_mw), vec!["a", "b"]);
     }
 }

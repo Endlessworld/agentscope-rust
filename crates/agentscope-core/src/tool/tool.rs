@@ -115,6 +115,11 @@ impl std::fmt::Debug for ToolExecutionContext {
 pub trait Tool: Send + Sync {
     /// The tool name (snake_case).
     fn name(&self) -> &str;
+    /// Type-erased view for framework code that must recognise a concrete tool (`instanceof`
+    /// in Java, e.g. the runtime `load_skill_through_path` loader identity). Default `None`.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
     /// The tool description shown to the model.
     fn description(&self) -> &str;
     /// Human-readable title meant **for display purposes** (e.g. rendering a

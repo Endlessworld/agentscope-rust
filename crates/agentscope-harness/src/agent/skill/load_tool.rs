@@ -1,6 +1,6 @@
 //! `load_skill_through_path` tool, mirroring `SkillLoadTool`. Resolves a skill id
 //! to its on-disk directory and reads a file inside it (defaults to `SKILL.md`).
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -9,9 +9,10 @@ use agentscope_core::error::Result;
 use agentscope_core::message::{JsonMap, ToolResultBlock};
 use agentscope_core::tool::{Tool, ToolExecutionContext};
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde_json::json;
 
-use super::model::SkillCatalogSnapshot;
+use super::model::{AgentSkill, SkillCatalogSnapshot};
 
 /// Upper bound on tracked load receipts. Process-wide; a long-lived host serves many sessions
 /// from one process, so the set needs a ceiling (FIFO eviction).
@@ -75,6 +76,8 @@ pub struct LoadSkillTool {
     /// `skillId -> skill name`, so a name-based grant (one entry covering every copy) can be
     /// applied to a load request that only carries an id.
     names: HashMap<String, String>,
+    /// Tool-only mode: `skillId -> skill`, whose resource map is read instead of the disk.
+    skills: HashMap<String, AgentSkill>,
 }
 
 impl LoadSkillTool {
@@ -85,12 +88,19 @@ impl LoadSkillTool {
         Self {
             index,
             names: HashMap::new(),
+            skills: HashMap::new(),
         }
     }
 
     /// Attaches the `skillId -> name` map used by the capability gate.
     pub fn with_names(mut self, names: HashMap<String, String>) -> Self {
         self.names = names;
+        self
+    }
+
+    /// Attaches the in-memory resources read in tool-only mode (no disk copy exists).
+    pub fn with_skills(mut self, skills: HashMap<String, AgentSkill>) -> Self {
+        self.skills = skills;
         self
     }
 
@@ -136,6 +146,7 @@ impl LoadSkillTool {
         let mut available: Vec<&String> = self
             .index
             .keys()
+            .chain(self.skills.keys())
             .filter(|id| self.granted(id, ctx))
             .collect();
         available.sort();
@@ -145,6 +156,64 @@ impl LoadSkillTool {
             .collect::<Vec<_>>()
             .join(", ");
         format!("Unknown skillId '{skill_id}'. Available skills: {listed}")
+    }
+
+    /// Reads a resource from the skill's in-memory resource map (tool-only mode, no disk
+    /// copy). Mirrors the disk path: directory listing, text body with the repeated-load
+    /// notice, binary placeholder.
+    fn read_memory_resource(
+        &self,
+        skill_id: &str,
+        skill: &AgentSkill,
+        rel: &str,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResultBlock {
+        let resources = skill.resources();
+        if let Some(content) = resources.get(rel) {
+            if let Some(encoded) = content.strip_prefix("base64:") {
+                let byte_len = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(encoded.len());
+                return ToolResultBlock::text(format!(
+                    "[binary file {rel} in skill '{skill_id}', {byte_len} bytes \u{2014} use the shell/filesystem tools to process it]"
+                ));
+            }
+            if !note_loaded(ctx, skill_id, Path::new(rel)) {
+                return ToolResultBlock::text(format!(
+                    "Already loaded {rel} of skill '{skill_id}' in this session; \
+                     content omitted (identical to the earlier read)."
+                ));
+            }
+            return ToolResultBlock::text(content.clone());
+        }
+        // A prefix of nested keys reads as a directory listing, like the disk path.
+        let prefix = if rel == "." {
+            String::new()
+        } else {
+            format!("{rel}/")
+        };
+        let mut listing: BTreeSet<String> = BTreeSet::new();
+        for key in resources.keys() {
+            if let Some(rest) = key.strip_prefix(&prefix) {
+                match rest.find('/') {
+                    Some(cut) => {
+                        listing.insert(format!("{}/", &rest[..cut]));
+                    }
+                    None if !rest.is_empty() => {
+                        listing.insert(rest.to_string());
+                    }
+                    None => {}
+                }
+            }
+        }
+        if !listing.is_empty() {
+            return ToolResultBlock::text(format!(
+                "Directory listing of {rel}:\n{}",
+                listing.into_iter().collect::<Vec<_>>().join("\n")
+            ));
+        }
+        ToolResultBlock::error(format!("No such file: {rel} in skill '{skill_id}'"))
     }
 }
 
@@ -199,9 +268,11 @@ impl Tool for LoadSkillTool {
         // An id no repository published is a not-found answer whatever the grants say: the
         // grant check below only tells an authorization gap from a typo for skills that exist
         // (#2169).
-        let Some(dir) = self.index.get(&skill_id) else {
+        let memory_skill = self.skills.get(&skill_id);
+        let dir = self.index.get(&skill_id);
+        if memory_skill.is_none() && dir.is_none() {
             return Ok(ToolResultBlock::error(self.unknown_skill(&skill_id, &ctx)));
-        };
+        }
 
         // Capability gate (defense in depth on top of the grant-filtered catalog): a skill the
         // caller is not granted is refused as an authorization gap, not as a missing id. The
@@ -219,6 +290,10 @@ impl Tool for LoadSkillTool {
                 "path must be a relative path within the skill; '..' and absolute paths are not allowed.",
             ));
         }
+        if let Some(skill) = memory_skill {
+            return Ok(self.read_memory_resource(&skill_id, skill, &rel_normalized, &ctx));
+        }
+        let dir = dir.expect("checked above: disk or memory skill present");
         let target = dir.join(&rel_normalized);
         if !target.starts_with(dir) {
             return Ok(ToolResultBlock::error("path escapes the skill directory."));
@@ -310,6 +385,10 @@ impl Tool for LazyLoadSkillTool {
         true
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -322,6 +401,15 @@ impl Tool for LazyLoadSkillTool {
     }
 
     async fn call(&self, args: JsonMap, ctx: ToolExecutionContext) -> Result<ToolResultBlock> {
+        if self.middleware.is_tool_only() {
+            let skills = self.middleware.load_resources();
+            let names = self.middleware.load_name_index();
+            return LoadSkillTool::new(HashMap::new())
+                .with_names(names)
+                .with_skills(skills)
+                .call(args, ctx)
+                .await;
+        }
         let index = self.middleware.load_index();
         let names = self.middleware.load_name_index();
         LoadSkillTool::new(index)

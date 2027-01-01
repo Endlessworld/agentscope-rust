@@ -172,6 +172,19 @@ impl BaseScheduleAgentTask {
         } else {
             Arc::new(self.agent_config.with_model(model))
         };
+        // Java `BaseScheduleAgentTask#createAgent`: non-empty skill repositories attach a
+        // fresh tool-only `DynamicSkillMiddleware` per run (no staging, loader-only access).
+        #[cfg(feature = "harness")]
+        let config = if self.agent_config.skill_repositories().is_empty() {
+            config
+        } else {
+            let skill_mw: Arc<dyn agentscope_core::middleware::Middleware> = Arc::new(
+                agentscope_harness::agent::middleware::HarnessSkillMiddleware::tool_only(
+                    self.agent_config.skill_repositories().to_vec(),
+                ),
+            );
+            Arc::new(config.with_middleware(skill_mw))
+        };
         let result = self.factory.run(&config, messages).await;
         self.increment_execution_count();
         result
@@ -459,5 +472,106 @@ mod tests {
             "the factory-resolved model must be injected into the config handed to `run`"
         );
         assert_eq!(task.execution_count(), 1);
+    }
+
+    #[cfg(feature = "harness")]
+    #[tokio::test]
+    async fn skill_repositories_attach_a_tool_only_skill_middleware_per_run() {
+        use agentscope_core::middleware::Middleware as _;
+        use agentscope_harness::agent::middleware::HarnessSkillMiddleware;
+        use agentscope_harness::agent::skill::{AgentSkill, SkillRepo};
+        use agentscope_harness::agent::SkillRepository;
+
+        struct OneSkillRepo;
+
+        impl SkillRepository for OneSkillRepo {
+            fn repo_id(&self) -> String {
+                "sched".to_string()
+            }
+            fn source(&self) -> String {
+                "sched".to_string()
+            }
+            fn repo_kind(&self) -> SkillRepo {
+                SkillRepo::External {
+                    source: "sched".to_string(),
+                }
+            }
+            fn load(&self) -> Vec<AgentSkill> {
+                vec![AgentSkill::builder()
+                    .name("report")
+                    .source("sched")
+                    .description("Scheduled report")
+                    .add_resource("SKILL.md", "# report")
+                    .add_resource("data.txt", "repository content")
+                    .build()]
+            }
+        }
+
+        /// Records, for every `run`, whether the config carried a tool-only skill middleware.
+        struct SkillProbeFactory {
+            calls: AtomicUsize,
+            tool_only_seen: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AgentFactory for SkillProbeFactory {
+            async fn run(&self, config: &RuntimeAgentConfig, _messages: Vec<Msg>) -> Result<Msg> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let is_tool_only = config.middleware().iter().any(|mw| {
+                    mw.as_any()
+                        .and_then(|any| any.downcast_ref::<HarnessSkillMiddleware>())
+                        .is_some_and(|skill| skill.is_tool_only())
+                });
+                if is_tool_only {
+                    self.tool_only_seen.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Msg::assistant("ok"))
+            }
+        }
+
+        let repo: Arc<dyn SkillRepository> = Arc::new(OneSkillRepo);
+        let cfg = RuntimeAgentConfig::builder()
+            .name("SkillAgent")
+            .model_name("m")
+            .sys_prompt("sys")
+            .model(crate::test_support::stub_model("ok"))
+            .skill_repository(repo)
+            .build()
+            .unwrap();
+        assert_eq!(cfg.skill_repositories().len(), 1);
+        let base_mw = RuntimeAgentConfig::builder()
+            .name("Plain")
+            .model_name("m")
+            .model(crate::test_support::stub_model("ok"))
+            .build()
+            .unwrap();
+
+        let factory = Arc::new(SkillProbeFactory {
+            calls: AtomicUsize::new(0),
+            tool_only_seen: AtomicUsize::new(0),
+        });
+        let task =
+            BaseScheduleAgentTask::new(Arc::new(cfg), ScheduleConfig::none(), factory.clone());
+
+        // Every execution builds its own tool-only middleware; the stored config is untouched.
+        task.run_empty().await.unwrap();
+        task.run_empty().await.unwrap();
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(factory.tool_only_seen.load(Ordering::SeqCst), 2);
+        assert!(
+            task.agent_config().middleware().is_empty(),
+            "the skill middleware is attached to the per-run config only"
+        );
+
+        // Without skill repositories the config reaches the factory unchanged.
+        let factory = Arc::new(SkillProbeFactory {
+            calls: AtomicUsize::new(0),
+            tool_only_seen: AtomicUsize::new(0),
+        });
+        let plain =
+            BaseScheduleAgentTask::new(Arc::new(base_mw), ScheduleConfig::none(), factory.clone());
+        plain.run_empty().await.unwrap();
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(factory.tool_only_seen.load(Ordering::SeqCst), 0);
     }
 }

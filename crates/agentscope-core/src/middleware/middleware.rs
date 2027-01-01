@@ -36,6 +36,13 @@ pub trait Middleware: Send + Sync {
         1
     }
 
+    /// Type-erased view for framework code that must recognise a concrete middleware
+    /// (`instanceof` in Java, e.g. a chain-level check that only one dynamic-skill
+    /// instance carries tool-only repositories). Default `None`: participants stay opaque.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Intercepts the entire agent invocation.
     fn on_agent(
         &self,

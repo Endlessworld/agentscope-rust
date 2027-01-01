@@ -12,6 +12,9 @@ categories.workspace = true
 
 [dependencies]
 agentscope-core = { workspace = true }
+# Optional: `RuntimeAgentConfig::skill_repository` / the tool-only `HarnessSkillMiddleware`
+# wiring only exist with the `harness` feature.
+agentscope-harness = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -27,3 +30,8 @@ futures = { workspace = true }
 # `test-util`: the misfire / first-firing tests drive `tokio::time` with a paused
 # clock instead of sleeping real time, so cadence assertions stay deterministic.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[features]
+# Mirrors Java `RuntimeAgentConfig.skillRepositories` + `DynamicSkillMiddleware.toolOnly`
+# wiring (SCHED-27). Off by default so the crate keeps its core-only dependency surface.
+harness = ["dep:agentscope-harness"]
